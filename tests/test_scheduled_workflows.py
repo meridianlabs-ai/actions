@@ -234,7 +234,30 @@ def test_no_input_tests_the_head_of_main(workflow, job, step_id, upstream, input
     r, outputs, calls = resolve(tmp_path, workflow, job, step_id, upstream, "")
     assert r.returncode == 0, r.stdout + r.stderr
     assert outputs == {"sha": MAIN, "short_sha": MAIN[:7], "ref": "main"}
-    assert calls == [["git", "ls-remote", f"https://github.com/{upstream}", "refs/heads/main", "refs/tags/main", "refs/tags/main^{}"]]
+    assert calls == [["git", "ls-remote", f"https://github.com/{upstream}", "refs/heads/main"]]
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+def test_no_input_ignores_a_tag_named_main(workflow, job, step_id, upstream, input_name, tmp_path):
+    r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, "", refs={"refs/heads/main": MAIN, "refs/tags/main": TAG})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert outputs["sha"] == MAIN
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+@pytest.mark.parametrize(
+    "ref, expected, patterns",
+    [
+        ("refs/heads/v1", BRANCH, ["refs/heads/v1"]),
+        ("refs/tags/v1", TAG, ["refs/tags/v1", "refs/tags/v1^{}"]),
+    ],
+    ids=["branch", "tag"],
+)
+def test_a_qualified_name_picks_the_branch_or_the_tag(workflow, job, step_id, upstream, input_name, ref, expected, patterns, tmp_path):
+    r, outputs, calls = resolve(tmp_path, workflow, job, step_id, upstream, ref, refs={"refs/heads/main": MAIN, "refs/heads/v1": BRANCH, "refs/tags/v1": TAG_OBJECT, "refs/tags/v1^{}": TAG})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert outputs == {"sha": expected, "short_sha": expected[:7], "ref": ref}
+    assert calls == [["git", "ls-remote", f"https://github.com/{upstream}", *patterns]]
 
 
 @pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
@@ -255,7 +278,7 @@ def test_a_branch_or_tag_of_the_upstream_repository_is_tested_at_its_commit(work
 
 
 @pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
-@pytest.mark.parametrize("ref", ["pull/7/head", "refs/pull/7/head", "7/head", "nope"])
+@pytest.mark.parametrize("ref", ["pull/7/head", "refs/pull/7/head", "7/head", "nope", "refs/heads/pull/7/head", "refs/tags/nope", "refs/remotes/origin/main"])
 def test_a_pull_request_ref_or_unknown_name_is_refused(workflow, job, step_id, upstream, input_name, ref, tmp_path):
     r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, ref)
     refused(r, outputs, f"{ref} is not a branch, tag or main commit of {upstream}")
@@ -264,11 +287,11 @@ def test_a_pull_request_ref_or_unknown_name_is_refused(workflow, job, step_id, u
 @pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
 def test_a_name_that_is_both_a_branch_and_a_tag_is_refused(workflow, job, step_id, upstream, input_name, tmp_path):
     r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, "v1", refs={"refs/heads/v1": BRANCH, "refs/tags/v1": TAG})
-    refused(r, outputs, f"v1 names both a branch and a tag of {upstream}")
+    refused(r, outputs, f"v1 names both a branch and a tag of {upstream}; give refs/heads/v1 or refs/tags/v1")
 
 
 @pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
-@pytest.mark.parametrize("ref", [BRANCH, BRANCH[:12], BRANCH[:7]], ids=["full", "short", "shortest"])
+@pytest.mark.parametrize("ref", [BRANCH, BRANCH[:12], BRANCH[:7], "B" * 40], ids=["full", "short", "shortest", "uppercase"])
 @pytest.mark.parametrize("status", ["identical", "ahead"])
 def test_a_commit_on_main_is_tested(workflow, job, step_id, upstream, input_name, ref, status, tmp_path):
     api = {f"commits/{ref}": {"sha": BRANCH}, f"compare/{BRANCH}...main": {"status": status}}
@@ -279,7 +302,7 @@ def test_a_commit_on_main_is_tested(workflow, job, step_id, upstream, input_name
 
 
 @pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
-@pytest.mark.parametrize("status", ["behind", "diverged", None])
+@pytest.mark.parametrize("status", ["behind", "diverged"])
 def test_a_commit_off_main_is_refused(workflow, job, step_id, upstream, input_name, status, tmp_path):
     # A fork's commit resolves through the upstream URL (the commits API finds
     # it) but is not on main. For a PR head built on main, compare reports
@@ -296,8 +319,14 @@ def test_a_commit_off_main_is_refused(workflow, job, step_id, upstream, input_na
 def test_a_commit_the_api_does_not_resolve_to_a_full_sha_is_refused(workflow, job, step_id, upstream, input_name, sha, tmp_path):
     api = {} if sha is None else {f"commits/{FORK[:12]}": {"sha": sha}}
     r, outputs, calls = resolve(tmp_path, workflow, job, step_id, upstream, FORK[:12], api=api)
-    refused(r, outputs, f"commit {FORK[:12]} is not on {upstream} main")
+    refused(r, outputs, f"could not look up commit {FORK[:12]} in {upstream}")
     assert not any("compare/" in " ".join(c) for c in calls)
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+def test_a_failed_comparison_says_so(workflow, job, step_id, upstream, input_name, tmp_path):
+    r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, FORK, api={f"commits/{FORK}": {"sha": FORK}})
+    refused(r, outputs, f"could not compare commit {FORK} with {upstream} main")
 
 
 @pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
@@ -315,6 +344,20 @@ def test_the_test_jobs_check_out_the_resolved_commit():
     [checkout] = [s for s in nightly["nightly-tests"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
     assert checkout["with"]["ref"] == "${{ needs.resolve.outputs.sha }}"
     assert nightly["resolve"]["outputs"] == {k: f"${{{{ steps.swe_commit.outputs.{k} }}}}" for k in ("sha", "short_sha", "ref")}
+    assert nightly["resolve"]["timeout-minutes"] == 5
+    # The checkout is pinned to the SHA, which fetches no tag, and inspect_swe
+    # takes its version from git tags (hatch-vcs): without them a release tag's
+    # commit installs as a 0.1.dev version.
+    assert checkout["with"]["fetch-tags"] is True
+
+
+def test_the_nightly_report_skips_a_dispatch_the_resolver_refused():
+    # A refused dispatch fails in the dispatcher's own view; paging the channel
+    # with "tests failed" for it would be a false alarm. A scheduled run that
+    # cannot resolve main still reports.
+    report = workflow_jobs(NIGHTLY)["report"]
+    assert report["needs"] == ["resolve", "nightly-tests"]
+    assert report["if"] == "always() && needs.nightly-tests.result != 'cancelled' && (needs.resolve.result == 'success' || github.event_name == 'schedule')"
 
 
 @pytest.mark.parametrize("workflow", [SCHEDULED, NIGHTLY], ids=REF_IDS)

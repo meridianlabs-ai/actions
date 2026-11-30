@@ -66,6 +66,7 @@ jobs:
   # nightly-tests, whose runner the closure can take over.
   resolve:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       sha: ${{ steps.swe_commit.outputs.sha }}
       short_sha: ${{ steps.swe_commit.outputs.short_sha }}
@@ -88,8 +89,10 @@ jobs:
       # The test jobs hand it the provider keys, and GitHub serves a fork's
       # commits, and every pull request's head, from the upstream URL too. So
       # only a commit of the upstream repository itself is accepted: the head
-      # of main; a branch or tag of the upstream repository, which only its
-      # writers can push (refs/pull/* never matches, and an annotated tag's
+      # of main (an empty input reads refs/heads/main alone); a branch or tag
+      # of the upstream repository, which only accounts with write access and
+      # their automation can push (refs/pull/* never matches, refs/heads/<x>
+      # or refs/tags/<x> picks one when a name is both, and an annotated tag's
       # ^{} line is its commit); or a full or abbreviated commit SHA that is
       # on main. The test jobs check out the SHA resolved here, so a ref moved
       # later changes nothing. Allowing upstream branches is a decision (Matt,
@@ -103,21 +106,36 @@ jobs:
         run: |
           fail() { echo "::error::$1"; exit 1; }
           ref="${REF:-main}"
-          lines="$(git ls-remote "https://github.com/$UPSTREAM" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}")" \
+          case "$REF" in
+            "") heads=refs/heads/main; tags="" ;;
+            refs/heads/*) heads="$REF"; tags="" ;;
+            refs/tags/*) heads=""; tags="$REF" ;;
+            *) heads="refs/heads/$REF"; tags="refs/tags/$REF" ;;
+          esac
+          patterns=()
+          if [ -n "$heads" ]; then patterns+=("$heads"); fi
+          if [ -n "$tags" ]; then patterns+=("$tags" "$tags^{}"); fi
+          lines="$(git ls-remote "https://github.com/$UPSTREAM" "${patterns[@]}")" \
             || fail "could not list the refs of $UPSTREAM"
           pick() { awk -v r="$1" '$2 == r { print $1 }' <<< "$lines"; }
-          branch="$(pick "refs/heads/$ref")"
-          tag="$(pick "refs/tags/$ref^{}")"
-          tag="${tag:-$(pick "refs/tags/$ref")}"
+          branch=""
+          tag=""
+          if [ -n "$heads" ]; then branch="$(pick "$heads")"; fi
+          if [ -n "$tags" ]; then
+            tag="$(pick "$tags^{}")"
+            tag="${tag:-$(pick "$tags")}"
+          fi
           if [ -n "$branch" ] && [ -n "$tag" ]; then
-            fail "$ref names both a branch and a tag of $UPSTREAM; give its commit SHA instead"
+            fail "$ref names both a branch and a tag of $UPSTREAM; give refs/heads/$ref or refs/tags/$ref"
           fi
           sha="${branch:-$tag}"
-          if [ -z "$sha" ] && [[ "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+          if [ -z "$sha" ] && [[ "$REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
             sha="$(gh api "repos/$UPSTREAM/commits/$REF" --jq .sha)" || sha=""
-            status=""
-            if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-              status="$(gh api "repos/$UPSTREAM/compare/$sha...main" --jq .status)" || status=""
+            if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              fail "could not look up commit $REF in $UPSTREAM"
+            fi
+            if ! status="$(gh api "repos/$UPSTREAM/compare/$sha...main" --jq .status)"; then
+              fail "could not compare commit $sha with $UPSTREAM main"
             fi
             if [ "$status" != identical ] && [ "$status" != ahead ]; then
               fail "commit $REF is not on $UPSTREAM main; name a branch or tag of $UPSTREAM to test other code"
@@ -141,6 +159,10 @@ jobs:
         with:
           repository: meridianlabs-ai/inspect_swe
           ref: ${{ needs.resolve.outputs.sha }}
+          # A checkout of a SHA fetches no tag, and inspect_swe takes its
+          # version from git tags (hatch-vcs): without them a release tag's
+          # commit installs as a 0.1.dev version.
+          fetch-tags: true
           # The dependency closure and the tests run in this tree; the job
           # token stays out of its .git/config.
           persist-credentials: false
@@ -235,7 +257,9 @@ jobs:
 
   report:
     needs: [resolve, nightly-tests]
-    if: always() && needs.nightly-tests.result != 'cancelled'
+    # A dispatch the resolver refused fails in the dispatcher's own view, so
+    # it posts nothing; a scheduled run that cannot resolve main still reports.
+    if: always() && needs.nightly-tests.result != 'cancelled' && (needs.resolve.result == 'success' || github.event_name == 'schedule')
     runs-on: ubuntu-latest
 
     steps:

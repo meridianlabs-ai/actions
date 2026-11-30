@@ -193,13 +193,15 @@ guarantee, and what is by design. To report a vulnerability, see
   the `main` commit its `resolve` job read;
   Meridian maintains those repositories, so a compromise there is a larger
   incident than these workflows. A dispatch of a scheduled suite may also
-  name a branch or tag of the upstream repository, which only its writers
-  can push, or a commit on its `main`; the suite resolves it to a SHA in a
+  name a branch or tag of the upstream repository, which only accounts with
+  write access and their automation (Dependabot, agents) can push, or a
+  commit on its `main`; the suite resolves it to a SHA in a
   job that runs no upstream code and refuses anything else, so a pull
   request's head or a fork's commit, which GitHub serves from the upstream
-  URL too, never runs with the keys. Unlike ci-perf (below), the suites
-  trust upstream branches, so maintainers can test a branch before it merges
-  (decision: Matt, 2026-11-30).
+  URL too, never runs with the keys. This is a deliberate exception to the
+  tier-2 rule ci-perf follows (see "ci-perf analyzes upstream `main` only"
+  below): the suites trust upstream branches, so maintainers can test a
+  branch before it merges (decision: Matt, 2026-11-30).
 - **PR and issue text** that the stubs react to follows the shared model in
   `meridianlabs-ai/agents`; this repo only decides which events reach it.
 

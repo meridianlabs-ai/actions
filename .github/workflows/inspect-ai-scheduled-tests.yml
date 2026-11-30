@@ -159,7 +159,7 @@ jobs:
                && unzip -o -q .last-inspect-ai-sha/artifact.zip last_sha.txt -d .last-inspect-ai-sha; then
               echo "Successfully downloaded artifact from run $RUN_ID"
 
-              # Read the SHA immediately and store it as output (before checkout wipes it).
+              # Read the SHA immediately and store it as output.
               # The content is only a step output if it is exactly a 40-hex SHA;
               # anything else is dropped without being echoed, so a crafted file
               # can neither add outputs nor reach a later shell.
@@ -206,8 +206,10 @@ jobs:
       # The test jobs hand it the provider keys, and GitHub serves a fork's
       # commits, and every pull request's head, from the upstream URL too. So
       # only a commit of the upstream repository itself is accepted: the head
-      # of main; a branch or tag of the upstream repository, which only its
-      # writers can push (refs/pull/* never matches, and an annotated tag's
+      # of main (an empty input reads refs/heads/main alone); a branch or tag
+      # of the upstream repository, which only accounts with write access and
+      # their automation can push (refs/pull/* never matches, refs/heads/<x>
+      # or refs/tags/<x> picks one when a name is both, and an annotated tag's
       # ^{} line is its commit); or a full or abbreviated commit SHA that is
       # on main. The test jobs check out the SHA resolved here, so a ref moved
       # later changes nothing. Allowing upstream branches is a decision (Matt,
@@ -221,21 +223,36 @@ jobs:
         run: |
           fail() { echo "::error::$1"; exit 1; }
           ref="${REF:-main}"
-          lines="$(git ls-remote "https://github.com/$UPSTREAM" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}")" \
+          case "$REF" in
+            "") heads=refs/heads/main; tags="" ;;
+            refs/heads/*) heads="$REF"; tags="" ;;
+            refs/tags/*) heads=""; tags="$REF" ;;
+            *) heads="refs/heads/$REF"; tags="refs/tags/$REF" ;;
+          esac
+          patterns=()
+          if [ -n "$heads" ]; then patterns+=("$heads"); fi
+          if [ -n "$tags" ]; then patterns+=("$tags" "$tags^{}"); fi
+          lines="$(git ls-remote "https://github.com/$UPSTREAM" "${patterns[@]}")" \
             || fail "could not list the refs of $UPSTREAM"
           pick() { awk -v r="$1" '$2 == r { print $1 }' <<< "$lines"; }
-          branch="$(pick "refs/heads/$ref")"
-          tag="$(pick "refs/tags/$ref^{}")"
-          tag="${tag:-$(pick "refs/tags/$ref")}"
+          branch=""
+          tag=""
+          if [ -n "$heads" ]; then branch="$(pick "$heads")"; fi
+          if [ -n "$tags" ]; then
+            tag="$(pick "$tags^{}")"
+            tag="${tag:-$(pick "$tags")}"
+          fi
           if [ -n "$branch" ] && [ -n "$tag" ]; then
-            fail "$ref names both a branch and a tag of $UPSTREAM; give its commit SHA instead"
+            fail "$ref names both a branch and a tag of $UPSTREAM; give refs/heads/$ref or refs/tags/$ref"
           fi
           sha="${branch:-$tag}"
-          if [ -z "$sha" ] && [[ "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+          if [ -z "$sha" ] && [[ "$REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
             sha="$(gh api "repos/$UPSTREAM/commits/$REF" --jq .sha)" || sha=""
-            status=""
-            if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-              status="$(gh api "repos/$UPSTREAM/compare/$sha...main" --jq .status)" || status=""
+            if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              fail "could not look up commit $REF in $UPSTREAM"
+            fi
+            if ! status="$(gh api "repos/$UPSTREAM/compare/$sha...main" --jq .status)"; then
+              fail "could not compare commit $sha with $UPSTREAM main"
             fi
             if [ "$status" != identical ] && [ "$status" != ahead ]; then
               fail "commit $REF is not on $UPSTREAM main; name a branch or tag of $UPSTREAM to test other code"
