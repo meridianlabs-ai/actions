@@ -68,7 +68,7 @@ name: Inspect AI Scheduled Tests
         default: false
         type: boolean
       inspect_ai_ref:
-        description: "inspect_ai branch/tag/commit to checkout"
+        description: "A branch or tag of UKGovernmentBEIS/inspect_ai, or a commit on its main (full or short SHA). Empty: main."
         required: false
         default: ""
         type: string
@@ -190,9 +190,9 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         continue-on-error: true
 
-      # Fail before the checkout so an invalid ref gets this message rather
-      # than a fetch error, and so the ref that later becomes a step output
-      # (and a Slack payload field) can hold nothing but ref characters.
+      # Fail first so an invalid ref gets this message, and so the ref that
+      # later becomes a step output (and a Slack payload field) can hold
+      # nothing but ref characters.
       - name: Validate inspect_ai_ref input
         env:
           INSPECT_AI_REF: ${{ inputs.inspect_ai_ref }}
@@ -202,23 +202,51 @@ jobs:
             exit 1
           fi
 
-      - name: Checkout inspect_ai repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: UKGovernmentBEIS/inspect_ai
-          ref: ${{ inputs.inspect_ai_ref || '' }}
-          fetch-depth: 0
-          # Public repository, local git only from here on.
-          persist-credentials: false
-
-      - name: Get inspect_ai commit info
+      # Resolve the commit to test here, in a job that runs no upstream code.
+      # The test jobs hand it the provider keys, and GitHub serves a fork's
+      # commits, and every pull request's head, from the upstream URL too. So
+      # only a commit of the upstream repository itself is accepted: the head
+      # of main; a branch or tag of the upstream repository, which only its
+      # writers can push (refs/pull/* never matches, and an annotated tag's
+      # ^{} line is its commit); or a full or abbreviated commit SHA that is
+      # on main. The test jobs check out the SHA resolved here, so a ref moved
+      # later changes nothing. Allowing upstream branches is a decision (Matt,
+      # 2026-11-30): maintainers test branches before they merge.
+      - name: Resolve the commit to test
         id: inspect_commit
         env:
-          INSPECT_AI_REF: ${{ inputs.inspect_ai_ref }}
+          REF: ${{ inputs.inspect_ai_ref }}
+          UPSTREAM: UKGovernmentBEIS/inspect_ai
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
-          echo "short_sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-          echo "ref=${INSPECT_AI_REF:-main}" >> "$GITHUB_OUTPUT"
+          fail() { echo "::error::$1"; exit 1; }
+          ref="${REF:-main}"
+          lines="$(git ls-remote "https://github.com/$UPSTREAM" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}")" \
+            || fail "could not list the refs of $UPSTREAM"
+          pick() { awk -v r="$1" '$2 == r { print $1 }' <<< "$lines"; }
+          branch="$(pick "refs/heads/$ref")"
+          tag="$(pick "refs/tags/$ref^{}")"
+          tag="${tag:-$(pick "refs/tags/$ref")}"
+          if [ -n "$branch" ] && [ -n "$tag" ]; then
+            fail "$ref names both a branch and a tag of $UPSTREAM; give its commit SHA instead"
+          fi
+          sha="${branch:-$tag}"
+          if [ -z "$sha" ] && [[ "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+            sha="$(gh api "repos/$UPSTREAM/commits/$REF" --jq .sha)" || sha=""
+            status=""
+            if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              status="$(gh api "repos/$UPSTREAM/compare/$sha...main" --jq .status)" || status=""
+            fi
+            if [ "$status" != identical ] && [ "$status" != ahead ]; then
+              fail "commit $REF is not on $UPSTREAM main; name a branch or tag of $UPSTREAM to test other code"
+            fi
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            fail "$ref is not a branch, tag or main commit of $UPSTREAM"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - name: Check if commit was already tested
         id: check_commit_artifact

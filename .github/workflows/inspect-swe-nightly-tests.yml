@@ -39,7 +39,7 @@ name: Inspect SWE Nightly Tests
   workflow_dispatch:
     inputs:
       inspect_swe_ref:
-        description: "inspect_swe branch/tag/commit to checkout"
+        description: "A branch or tag of meridianlabs-ai/inspect_swe, or a commit on its main (full or short SHA). Empty: main."
         required: false
         default: ""
         type: string
@@ -60,18 +60,21 @@ permissions:
 cache-mode: read
 
 jobs:
-  nightly-tests:
+  # Resolves the commit to test (see the step) and runs no upstream code, so
+  # its outputs are this repository's to trust: the test job checks out the
+  # SHA, and the Slack report reads the commit and ref from here, never from
+  # nightly-tests, whose runner the closure can take over.
+  resolve:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
     outputs:
       sha: ${{ steps.swe_commit.outputs.sha }}
       short_sha: ${{ steps.swe_commit.outputs.short_sha }}
       ref: ${{ steps.swe_commit.outputs.ref }}
 
     steps:
-      # Fail before the checkout so an invalid ref gets this message rather
-      # than a fetch error, and so the ref that later becomes a step output
-      # (and a Slack payload field) can hold nothing but ref characters.
+      # Fail first so an invalid ref gets this message, and so the ref that
+      # later becomes a step output (and a Slack payload field) can hold
+      # nothing but ref characters.
       - name: Validate inspect_swe_ref input
         env:
           INSPECT_SWE_REF: ${{ inputs.inspect_swe_ref }}
@@ -81,23 +84,66 @@ jobs:
             exit 1
           fi
 
+      # Resolve the commit to test here, in a job that runs no upstream code.
+      # The test jobs hand it the provider keys, and GitHub serves a fork's
+      # commits, and every pull request's head, from the upstream URL too. So
+      # only a commit of the upstream repository itself is accepted: the head
+      # of main; a branch or tag of the upstream repository, which only its
+      # writers can push (refs/pull/* never matches, and an annotated tag's
+      # ^{} line is its commit); or a full or abbreviated commit SHA that is
+      # on main. The test jobs check out the SHA resolved here, so a ref moved
+      # later changes nothing. Allowing upstream branches is a decision (Matt,
+      # 2026-11-30): maintainers test branches before they merge.
+      - name: Resolve the commit to test
+        id: swe_commit
+        env:
+          REF: ${{ inputs.inspect_swe_ref }}
+          UPSTREAM: meridianlabs-ai/inspect_swe
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          ref="${REF:-main}"
+          lines="$(git ls-remote "https://github.com/$UPSTREAM" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}")" \
+            || fail "could not list the refs of $UPSTREAM"
+          pick() { awk -v r="$1" '$2 == r { print $1 }' <<< "$lines"; }
+          branch="$(pick "refs/heads/$ref")"
+          tag="$(pick "refs/tags/$ref^{}")"
+          tag="${tag:-$(pick "refs/tags/$ref")}"
+          if [ -n "$branch" ] && [ -n "$tag" ]; then
+            fail "$ref names both a branch and a tag of $UPSTREAM; give its commit SHA instead"
+          fi
+          sha="${branch:-$tag}"
+          if [ -z "$sha" ] && [[ "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+            sha="$(gh api "repos/$UPSTREAM/commits/$REF" --jq .sha)" || sha=""
+            status=""
+            if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              status="$(gh api "repos/$UPSTREAM/compare/$sha...main" --jq .status)" || status=""
+            fi
+            if [ "$status" != identical ] && [ "$status" != ahead ]; then
+              fail "commit $REF is not on $UPSTREAM main; name a branch or tag of $UPSTREAM to test other code"
+            fi
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            fail "$ref is not a branch, tag or main commit of $UPSTREAM"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+  nightly-tests:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
       - name: Checkout inspect_swe repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: meridianlabs-ai/inspect_swe
-          ref: ${{ inputs.inspect_swe_ref || '' }}
+          ref: ${{ needs.resolve.outputs.sha }}
           # The dependency closure and the tests run in this tree; the job
           # token stays out of its .git/config.
           persist-credentials: false
-
-      - name: Get inspect_swe commit info
-        id: swe_commit
-        env:
-          INSPECT_SWE_REF: ${{ inputs.inspect_swe_ref }}
-        run: |
-          echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
-          echo "short_sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-          echo "ref=${INSPECT_SWE_REF:-main}" >> "$GITHUB_OUTPUT"
 
       # The same install as inspect_swe's PR CI (exactly uv.lock),
       # minus the Actions cache (`actions-cache: none`): see the header. The
@@ -188,7 +234,7 @@ jobs:
           docker volume prune -f
 
   report:
-    needs: nightly-tests
+    needs: [resolve, nightly-tests]
     if: always() && needs.nightly-tests.result != 'cancelled'
     runs-on: ubuntu-latest
 
@@ -223,7 +269,7 @@ jobs:
                     },
                     {
                       "type": "mrkdwn",
-                      "text": "*Tested:*\n<https://github.com/meridianlabs-ai/inspect_swe/commit/${{ needs.nightly-tests.outputs.sha }}|inspect_swe@${{ needs.nightly-tests.outputs.ref }}#${{ needs.nightly-tests.outputs.short_sha }}>"
+                      "text": "*Tested:*\n<https://github.com/meridianlabs-ai/inspect_swe/commit/${{ needs.resolve.outputs.sha }}|inspect_swe@${{ needs.resolve.outputs.ref }}#${{ needs.resolve.outputs.short_sha }}>"
                     }
                   ]
                 },
