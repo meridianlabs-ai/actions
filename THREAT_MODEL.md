@@ -17,7 +17,8 @@ guarantee, and what is by design. To report a vulnerability, see
 - **`workflow_dispatch` inputs are data, never syntax.** Only people with
   write access can dispatch, and no input reaches a shell script as
   syntax. Shape validation is per workflow: the scheduled suites validate
-  their ref characters and pytest arguments, ci-perf takes no ref: it
+  their ref characters and pytest arguments and test only a commit of the
+  upstream repository (see "Upstream `main` is trusted"), ci-perf takes no ref: it
   analyzes upstream `main`, resolved in a job that runs nothing else, and
   triage passes the selected run ID to `gh` as a quoted argument.
 - **Prior-run artifacts are trusted by provenance where a workflow checks
@@ -191,7 +192,16 @@ guarantee, and what is by design. To report a vulnerability, see
   tests need, and the ci-perf analysis runs upstream's tooling unpinned, at
   the `main` commit its `resolve` job read;
   Meridian maintains those repositories, so a compromise there is a larger
-  incident than these workflows.
+  incident than these workflows. A dispatch of a scheduled suite may also
+  name a branch or tag of the upstream repository, which only accounts with
+  write access and their automation (Dependabot, agents) can push, or a
+  commit on its `main`; the suite resolves it to a SHA in a
+  job that runs no upstream code and refuses anything else, so a pull
+  request's head or a fork's commit, which GitHub serves from the upstream
+  URL too, never runs with the keys. This is a deliberate exception to the
+  tier-2 rule ci-perf follows (see "ci-perf analyzes upstream `main` only"
+  below): the suites trust upstream branches, so maintainers can test a
+  branch before it merges (decision: Matt, 2026-11-30).
 - **PR and issue text** that the stubs react to follows the shared model in
   `meridianlabs-ai/agents`; this repo only decides which events reach it.
 

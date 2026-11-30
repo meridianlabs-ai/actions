@@ -4,7 +4,9 @@ Both workflows take free-form workflow_dispatch inputs (a ref and extra
 pytest arguments) in steps whose env: holds provider API keys, and the
 scheduled workflow trusts a `last-inspect-ai-sha` artifact from an earlier
 run. None of that text may be parsed as syntax: inputs reach bash through
-env: and are validated or split into an array, the artifact is accepted only
+env: and are validated or split into an array, the ref resolves to a commit
+of the upstream repository itself (never a pull request's head or a fork's
+commit) in a job that runs no upstream code, the artifact is accepted only
 from a scheduled run on the default branch and only when it is a 40-hex SHA,
 and step outputs travel to later steps through env:, never through `${{ }}`
 inside a script. The jobs that run the day's dependency closure and the test
@@ -96,18 +98,18 @@ def test_no_input_output_or_event_expression_inside_a_run_script(workflow):
 
 
 @pytest.mark.parametrize(
-    "workflow, job, validate, checkout",
-    [(SCHEDULED, "check-commit", "Validate inspect_ai_ref input", "Checkout inspect_ai repository"), (NIGHTLY, "nightly-tests", "Validate inspect_swe_ref input", "Checkout inspect_swe repository")],
+    "workflow, job, validate",
+    [(SCHEDULED, "check-commit", "Validate inspect_ai_ref input"), (NIGHTLY, "resolve", "Validate inspect_swe_ref input")],
     ids=["scheduled", "nightly"],
 )
-def test_the_ref_is_validated_before_it_is_checked_out(workflow, job, validate, checkout):
+def test_the_ref_is_validated_before_it_is_resolved(workflow, job, validate):
     names = [s.get("name") for s in steps(workflow, job)]
-    assert names.index(validate) < names.index(checkout)
+    assert names.index(validate) < names.index(RESOLVE)
 
 
 # --- Ref inputs --------------------------------------------------------------------
 
-REF_STEPS = [(SCHEDULED, "check-commit", "Validate inspect_ai_ref input", "INSPECT_AI_REF"), (NIGHTLY, "nightly-tests", "Validate inspect_swe_ref input", "INSPECT_SWE_REF")]
+REF_STEPS = [(SCHEDULED, "check-commit", "Validate inspect_ai_ref input", "INSPECT_AI_REF"), (NIGHTLY, "resolve", "Validate inspect_swe_ref input", "INSPECT_SWE_REF")]
 REF_IDS = ["scheduled", "nightly"]
 
 
@@ -129,25 +131,246 @@ def test_ref_validation_rejects_anything_but_ref_characters(workflow, job, name,
     assert ref not in r.stdout
 
 
-def git_repo(tmp_path: Path) -> str:
-    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], cwd=tmp_path, check=True)
-    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True, capture_output=True, check=True).stdout.strip()
+# --- Only a commit of the upstream repository is tested ----------------------------
+#
+# The test jobs hand the provider keys to the commit they test. GitHub serves a
+# fork's commits, and every pull request's head (refs/pull/*), from the
+# upstream repository's own URL, so a ref that merely resolves there may be an
+# outsider's code. The commit is resolved in a job that runs no upstream code:
+# the head of main, a branch or tag of the upstream repository itself (its
+# writers push those; decision: Matt, 2026-11-30, so maintainers can test a
+# branch before it merges), or a commit SHA that is on main.
+
+RESOLVE = "Resolve the commit to test"
+RESOLVERS = [(SCHEDULED, "check-commit", "inspect_commit", "UKGovernmentBEIS/inspect_ai", "inspect_ai_ref"), (NIGHTLY, "resolve", "swe_commit", "meridianlabs-ai/inspect_swe", "inspect_swe_ref")]
+MAIN = "a" * 40
+BRANCH = "b" * 40
+TAG = "c" * 40
+TAG_OBJECT = "d" * 40
+FORK = "e" * 40
+
+FAKE_GIT = r'''#!/usr/bin/env python3
+"""Stand-in for `git ls-remote <url> <pattern>...`: prints the refs of $FAKE_REFS that a pattern
+matches the way git does (the ref is the pattern or ends in "/<pattern>"). Logs each call."""
+import json, os, sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps(["git", *args]) + "\n")
+if args[:1] != ["ls-remote"] or len(args) < 3:
+    sys.exit("unexpected git call: " + " ".join(args))
+if os.environ.get("FAKE_GIT_FAIL"):
+    sys.exit("fatal: unable to access the repository")
+for ref, sha in json.loads(os.environ["FAKE_REFS"]).items():
+    if any(ref == p or ref.endswith("/" + p) for p in args[2:]):
+        print(f"{sha}\t{ref}")
+'''
+
+FAKE_GH_API = r'''#!/usr/bin/env python3
+"""Stand-in for `gh api repos/<upstream>/<path> --jq <filter>`: serves $FAKE_API (keyed by <path>)
+through jq, and fails like gh, printing the error body, for a path it doesn't hold. Logs each call."""
+import json, os, subprocess, sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps(["gh", *args]) + "\n")
+prefix = "repos/" + os.environ["UPSTREAM"] + "/"
+if args[:1] != ["api"] or len(args) != 4 or not args[1].startswith(prefix) or args[2] != "--jq":
+    sys.exit("unexpected gh call: " + " ".join(args))
+body = json.loads(os.environ["FAKE_API"]).get(args[1][len(prefix):])
+if body is None:
+    print(json.dumps({"message": "Not Found", "status": "404"}))
+    sys.exit("gh: Not Found (HTTP 404)")
+sys.exit(subprocess.run(["jq", "-r", args[3]], input=json.dumps(body), text=True).returncode)
+'''
 
 
+def resolve(tmp_path: Path, workflow: Path, job: str, step_id: str, upstream: str, ref: str, *, refs: dict | None = None, api: dict | None = None, git_fails: bool = False) -> tuple[subprocess.CompletedProcess, dict, list[list[str]]]:
+    path = bin_dir(tmp_path, git=FAKE_GIT, gh=FAKE_GH_API)
+    out, log = tmp_path / "output.txt", tmp_path / "calls.log"
+    out.touch()
+    log.touch()
+    refs = {"refs/heads/main": MAIN, "refs/pull/7/head": FORK} if refs is None else refs
+    env = {
+        "PATH": f"{path}:{os.environ['PATH']}",
+        "REF": ref,
+        "UPSTREAM": upstream,
+        "GITHUB_OUTPUT": str(out),
+        "FAKE_LOG": str(log),
+        "FAKE_REFS": json.dumps(refs),
+        "FAKE_API": json.dumps(api or {}),
+        **({"FAKE_GIT_FAIL": "1"} if git_fails else {}),
+    }
+    r = run_bash(step(workflow, job, step_id)["run"], cwd=tmp_path, env=env)
+    return r, parse_outputs(out.read_text()), [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def refused(r: subprocess.CompletedProcess, outputs: dict, error: str) -> None:
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert f"::error::{error}" in r.stdout, r.stdout
+    assert outputs == {}
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+def test_the_commit_is_resolved_from_the_upstream_repository_in_a_job_without_keys(workflow, job, step_id, upstream, input_name):
+    s = step(workflow, job, step_id)
+    assert s["name"] == RESOLVE
+    assert s["env"] == {"REF": f"${{{{ inputs.{input_name} }}}}", "UPSTREAM": upstream, "GH_TOKEN": "${{ github.token }}"}
+    jobs = workflow_jobs(workflow)
+    assert not runs_third_party_code(jobs[job])
+    # No secret but the job token (check-commit's artifact download reads it as secrets.GITHUB_TOKEN).
+    assert set(re.findall(r"secrets\.(\w+)", yaml.safe_dump(jobs[job]))) <= {"GITHUB_TOKEN"}
+    # Nothing in the resolving job checks out upstream code.
+    assert not [x for x in jobs[job]["steps"] if str(x.get("uses", "")).startswith("actions/checkout@")]
+
+
+def test_both_suites_resolve_with_the_same_script():
+    (a, *_), (b, *_) = [(step(w, j, i)["run"],) for w, j, i, _, _ in RESOLVERS]
+    assert a == b
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+def test_no_input_tests_the_head_of_main(workflow, job, step_id, upstream, input_name, tmp_path):
+    r, outputs, calls = resolve(tmp_path, workflow, job, step_id, upstream, "")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert outputs == {"sha": MAIN, "short_sha": MAIN[:7], "ref": "main"}
+    assert calls == [["git", "ls-remote", f"https://github.com/{upstream}", "refs/heads/main"]]
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+def test_no_input_ignores_a_tag_named_main(workflow, job, step_id, upstream, input_name, tmp_path):
+    r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, "", refs={"refs/heads/main": MAIN, "refs/tags/main": TAG})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert outputs["sha"] == MAIN
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
 @pytest.mark.parametrize(
-    "workflow, job, step_id, var",
-    [(SCHEDULED, "check-commit", "inspect_commit", "INSPECT_AI_REF"), (NIGHTLY, "nightly-tests", "swe_commit", "INSPECT_SWE_REF")],
-    ids=REF_IDS,
+    "ref, expected, patterns",
+    [
+        ("refs/heads/v1", BRANCH, ["refs/heads/v1"]),
+        ("refs/tags/v1", TAG, ["refs/tags/v1", "refs/tags/v1^{}"]),
+    ],
+    ids=["branch", "tag"],
 )
-@pytest.mark.parametrize("ref, expected", [("", "main"), ("feature/x", "feature/x")])
-def test_commit_info_takes_the_ref_from_env_and_defaults_to_main(workflow, job, step_id, var, ref, expected, tmp_path):
-    head = git_repo(tmp_path)
-    gh_out = tmp_path / "output.txt"
-    gh_out.touch()
-    r = run_bash(step(workflow, job, step_id)["run"], cwd=tmp_path, env={var: ref, "GITHUB_OUTPUT": str(gh_out)})
-    assert r.returncode == 0, r.stderr
-    assert parse_outputs(gh_out.read_text()) == {"sha": head, "short_sha": head[:7], "ref": expected}
+def test_a_qualified_name_picks_the_branch_or_the_tag(workflow, job, step_id, upstream, input_name, ref, expected, patterns, tmp_path):
+    r, outputs, calls = resolve(tmp_path, workflow, job, step_id, upstream, ref, refs={"refs/heads/main": MAIN, "refs/heads/v1": BRANCH, "refs/tags/v1": TAG_OBJECT, "refs/tags/v1^{}": TAG})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert outputs == {"sha": expected, "short_sha": expected[:7], "ref": ref}
+    assert calls == [["git", "ls-remote", f"https://github.com/{upstream}", *patterns]]
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+@pytest.mark.parametrize(
+    "refs, expected",
+    [
+        ({"refs/heads/brandly/x": BRANCH}, BRANCH),
+        ({"refs/tags/brandly/x": TAG}, TAG),
+        ({"refs/tags/brandly/x": TAG_OBJECT, "refs/tags/brandly/x^{}": TAG}, TAG),
+    ],
+    ids=["branch", "lightweight-tag", "annotated-tag"],
+)
+def test_a_branch_or_tag_of_the_upstream_repository_is_tested_at_its_commit(workflow, job, step_id, upstream, input_name, refs, expected, tmp_path):
+    r, outputs, calls = resolve(tmp_path, workflow, job, step_id, upstream, "brandly/x", refs={"refs/heads/main": MAIN, **refs})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert outputs == {"sha": expected, "short_sha": expected[:7], "ref": "brandly/x"}
+    assert [c[0] for c in calls] == ["git"]
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+@pytest.mark.parametrize("ref", ["pull/7/head", "refs/pull/7/head", "7/head", "nope", "refs/heads/pull/7/head", "refs/tags/nope", "refs/remotes/origin/main"])
+def test_a_pull_request_ref_or_unknown_name_is_refused(workflow, job, step_id, upstream, input_name, ref, tmp_path):
+    r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, ref)
+    refused(r, outputs, f"{ref} is not a branch, tag or main commit of {upstream}")
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+def test_a_name_that_is_both_a_branch_and_a_tag_is_refused(workflow, job, step_id, upstream, input_name, tmp_path):
+    r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, "v1", refs={"refs/heads/v1": BRANCH, "refs/tags/v1": TAG})
+    refused(r, outputs, f"v1 names both a branch and a tag of {upstream}; give refs/heads/v1 or refs/tags/v1")
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+@pytest.mark.parametrize("ref", [BRANCH, BRANCH[:12], BRANCH[:7], "B" * 40], ids=["full", "short", "shortest", "uppercase"])
+@pytest.mark.parametrize("status", ["identical", "ahead"])
+def test_a_commit_on_main_is_tested(workflow, job, step_id, upstream, input_name, ref, status, tmp_path):
+    api = {f"commits/{ref}": {"sha": BRANCH}, f"compare/{BRANCH}...main": {"status": status}}
+    r, outputs, calls = resolve(tmp_path, workflow, job, step_id, upstream, ref, api=api)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert outputs == {"sha": BRANCH, "short_sha": BRANCH[:7], "ref": ref}
+    assert [c[:2] for c in calls if c[0] == "gh"] == [["gh", "api"], ["gh", "api"]]
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+@pytest.mark.parametrize("status", ["behind", "diverged"])
+def test_a_commit_off_main_is_refused(workflow, job, step_id, upstream, input_name, status, tmp_path):
+    # A fork's commit resolves through the upstream URL (the commits API finds
+    # it) but is not on main. For a PR head built on main, compare reports
+    # main as "behind" it.
+    api: dict = {f"commits/{FORK}": {"sha": FORK}}
+    if status is not None:
+        api[f"compare/{FORK}...main"] = {"status": status}
+    r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, FORK, api=api)
+    refused(r, outputs, f"commit {FORK} is not on {upstream} main")
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+@pytest.mark.parametrize("sha", [None, "main", "E" * 40, "e" * 39])
+def test_a_commit_the_api_does_not_resolve_to_a_full_sha_is_refused(workflow, job, step_id, upstream, input_name, sha, tmp_path):
+    api = {} if sha is None else {f"commits/{FORK[:12]}": {"sha": sha}}
+    r, outputs, calls = resolve(tmp_path, workflow, job, step_id, upstream, FORK[:12], api=api)
+    refused(r, outputs, f"could not look up commit {FORK[:12]} in {upstream}")
+    assert not any("compare/" in " ".join(c) for c in calls)
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+def test_a_failed_comparison_says_so(workflow, job, step_id, upstream, input_name, tmp_path):
+    r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, FORK, api={f"commits/{FORK}": {"sha": FORK}})
+    refused(r, outputs, f"could not compare commit {FORK} with {upstream} main")
+
+
+@pytest.mark.parametrize("workflow, job, step_id, upstream, input_name", RESOLVERS, ids=REF_IDS)
+def test_a_failed_ref_listing_is_refused(workflow, job, step_id, upstream, input_name, tmp_path):
+    r, outputs, _ = resolve(tmp_path, workflow, job, step_id, upstream, "", git_fails=True)
+    refused(r, outputs, f"could not list the refs of {upstream}")
+
+
+def test_the_test_jobs_check_out_the_resolved_commit():
+    for job in ("slow-tests", "static-analysis"):
+        [checkout] = [s for s in steps(SCHEDULED, job) if str(s.get("uses", "")).startswith("actions/checkout@")]
+        assert checkout["with"]["ref"] == "${{ needs.check-commit.outputs.sha }}", job
+    nightly = workflow_jobs(NIGHTLY)
+    assert nightly["nightly-tests"]["needs"] == "resolve"
+    [checkout] = [s for s in nightly["nightly-tests"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert checkout["with"]["ref"] == "${{ needs.resolve.outputs.sha }}"
+    assert nightly["resolve"]["outputs"] == {k: f"${{{{ steps.swe_commit.outputs.{k} }}}}" for k in ("sha", "short_sha", "ref")}
+    assert nightly["resolve"]["timeout-minutes"] == 5
+    # The checkout is pinned to the SHA, which fetches no tag, and inspect_swe
+    # takes its version from git tags (hatch-vcs): without them a release tag's
+    # commit installs as a 0.1.dev version.
+    assert checkout["with"]["fetch-tags"] is True
+
+
+def test_the_nightly_report_skips_a_dispatch_the_resolver_refused():
+    # A refused dispatch fails in the dispatcher's own view; paging the channel
+    # with "tests failed" for it would be a false alarm. A scheduled run that
+    # cannot resolve main still reports.
+    report = workflow_jobs(NIGHTLY)["report"]
+    assert report["needs"] == ["resolve", "nightly-tests"]
+    assert report["if"] == "always() && needs.nightly-tests.result != 'cancelled' && (needs.resolve.result == 'success' || github.event_name == 'schedule')"
+
+
+@pytest.mark.parametrize("workflow", [SCHEDULED, NIGHTLY], ids=REF_IDS)
+def test_no_job_reads_an_output_of_a_job_that_runs_third_party_code(workflow):
+    # Those jobs run upstream's dependency closure on a runner it can take
+    # over, so the values they report are its to choose. The Slack payloads
+    # take the commit and ref from the resolving job instead.
+    jobs = workflow_jobs(workflow)
+    third_party = [name for name, job in jobs.items() if runs_third_party_code(job)]
+    text = workflow.read_text()
+    for name in third_party:
+        assert f"needs.{name}.outputs" not in text, name
+        assert "outputs" not in jobs[name], name
 
 
 # --- pytest_args --------------------------------------------------------------------
