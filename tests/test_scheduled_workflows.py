@@ -273,8 +273,8 @@ def test_the_nightly_installs_what_inspect_swe_pr_ci_installs():
     assert len(setups) == 1 and len(installs) == 1
     sha = installs[0]["uses"].removeprefix(INSTALL)
     assert re.fullmatch(r"[0-9a-f]{40}", sha) and setups[0]["uses"].endswith("@" + sha)
-    assert setups[0]["with"] == {"python-version": "3.11", "actions-cache": "none"}
-    assert installs[0]["with"] == {"versions": "locked", "python-version": "3.11", "extras": "dev", "actions-cache": "none"}
+    assert setups[0]["with"] == {"python-version": "3.14", "actions-cache": "none"}
+    assert installs[0]["with"] == {"versions": "locked", "python-version": "3.14", "extras": "dev", "actions-cache": "none"}
     names = [s.get("name") for s in ss]
     assert names.index("Set up uv") + 1 == names.index("Install from uv.lock")
     assert not any(str(s.get("uses", "")).startswith("actions/setup-python@") for s in ss)
