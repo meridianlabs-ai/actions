@@ -102,10 +102,9 @@ jobs:
       # The same install as inspect_swe's PR CI (exactly uv.lock),
       # minus the Actions cache (`actions-cache: none`): see the header. The
       # dev extra carries pytest-timeout, pytest-xdist and google-genai.
-      # Python 3.14, the newer of PR CI's two versions: PR CI already runs
-      # the fast tests on 3.11, the nightly watches for upstream drift,
-      # which the newer Python tracks more closely, and inspect-harbor
-      # (terminal-bench) installs only on 3.12+.
+      # Python 3.14, the newer of PR CI's two versions. PR CI already runs
+      # the fast tests on 3.11, and test_terminal_bench needs inspect-harbor
+      # (added to the dev extra by inspect_swe#287), which needs 3.12+.
       - name: Set up uv
         uses: meridianlabs-ai/actions/setup-uv@330f3df6492418d6b25dc2631fc31143489f4674 # self, re-pin after each change
         with:
@@ -148,9 +147,9 @@ jobs:
           read -ra extra_args <<< "$PYTEST_ARGS"
           # --runslow also keeps the fast suite in the same invocation, so
           # this is "CI tests + slow tests" in one pass. k8s tests skip via
-          # their conftest guards, as do terminal-bench tests when their
-          # optional dependency isn't installed; flaky tests stay excluded
-          # (no --runflaky).
+          # their conftest guards; terminal-bench tests skip until the dev
+          # extra installs inspect-harbor (inspect_swe#287); flaky tests stay
+          # excluded (no --runflaky).
           # --tb=short + log_level=warning keep failure dumps readable:
           # inspect_ai's TRACE-level subprocess logging (~3k lines in the
           # first run) otherwise lands in every failed test's captured-log
