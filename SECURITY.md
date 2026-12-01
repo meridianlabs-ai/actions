@@ -9,7 +9,7 @@ on this repository. It reaches the maintainers only. Do not open a public
 issue, a pull request, or a Slack thread for it: the fork issues, boards
 and channels these workflows write to are public or shared.
 
-A problem in the shared agent workflows this repo calls belongs to
+A problem in the shared agent actions this repo's workflows call belongs to
 [meridianlabs-ai/agents](https://github.com/meridianlabs-ai/agents/blob/main/SECURITY.md);
 one in `inspect_ai` itself belongs upstream.
 
