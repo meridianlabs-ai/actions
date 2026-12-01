@@ -10,9 +10,6 @@ name: tests
   push:
     branches: [main]
     paths:
-      - ".github/workflows/claude.yml"
-      - ".github/workflows/claude-review.yml"
-      - ".github/workflows/claude-auto.yml"
       - ".github/workflows/inspect-ai-scheduled-tests.yml"
       - ".github/workflows/inspect-swe-nightly-tests.yml"
       - ".github/workflows/docs-link-check.yml"

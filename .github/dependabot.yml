@@ -29,7 +29,7 @@ updates:
     commit-message:
       prefix: "ci"
 
-  # pytest and PyYAML in uv.lock (tests.yml, agent provisioning).
+  # pytest and PyYAML in uv.lock (tests.yml).
   - package-ecosystem: "uv"
     directory: "/"
     schedule:
