@@ -9,7 +9,7 @@ on this repository. It reaches the maintainers only. Do not open a public
 issue, a pull request, or a Slack thread for it: the fork issues, boards
 and channels these workflows write to are public or shared.
 
-A problem in the shared agent workflows this repo calls belongs to
+A problem in the shared agent actions this repo's workflows call belongs to
 [meridianlabs-ai/agents](https://github.com/meridianlabs-ai/agents/blob/main/SECURITY.md);
 one in `inspect_ai` itself belongs upstream.
 
@@ -31,9 +31,6 @@ and its satellites, and nothing that serves end users:
 - `release-please-*.yml`, `pr-title-lint.yml`, `slack-release-announce/`
   and `slack-approval-ping/`: the reusable release workflows and composite
   actions the Meridian repos call.
-- `claude.yml`, `claude-review.yml`, `claude-auto.yml`: stubs that call the
-  shared agent workflows in `meridianlabs-ai/agents` for this repo's own
-  issues and PRs.
 
 ## Threat model
 
