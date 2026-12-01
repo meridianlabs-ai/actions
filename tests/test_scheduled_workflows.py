@@ -15,8 +15,7 @@ no persisted checkout credential, no Actions cache and a token that cannot
 save one (`cache-mode: read`); and the report job, the
 only producer of the two artifacts later runs trust, refuses a name another
 job took and records the identity of the triage-context it uploaded for the
-triage consumer (tests/test_triage_workflow.py checks that consumer against
-this producer). The scripts are lifted from the YAML and executed under bash
+triage consumer. The scripts are lifted from the YAML and executed under bash
 with stand-ins for gh and pytest on PATH.
 
 Run with `python3 -m pytest` from the repo root (needs pytest, PyYAML and jq;

@@ -31,12 +31,12 @@
 #   by the report job, which runs only after those jobs have finished. Their
 #   names are claimable by any job of the run attempt (a re-run is a new
 #   attempt and legitimately uploads the names again), so the report job
-#   refuses a name taken since its attempt started (no `overwrite`), and the
-#   triage consumer trusts only the artifact id and digest this job records
-#   in its own log (triage-test-failures.yml, "Resolve the trusted triage
-#   context"). The skip-cache consumer (check-commit) takes
-#   `last-inspect-ai-sha` only from a run whose conclusion is success, which
-#   a refused upload prevents, and the newest of that name in it.
+#   refuses a name taken since its attempt started (no `overwrite`), and it
+#   records the id and digest of the `triage-context` it uploaded in its own
+#   log, for a triage consumer to bind to. The skip-cache consumer
+#   (check-commit) takes `last-inspect-ai-sha` only from a run whose
+#   conclusion is success, which a refused upload prevents, and the newest of
+#   that name in it.
 #
 # tests/test_scheduled_workflows.py checks the permissions, checkout and
 # cache contract and runs the scripts below.
@@ -481,9 +481,9 @@ jobs:
       # job's, and is refused as tampering before the upload would fail on
       # it; one created before this attempt started is a previous attempt's
       # and is noted, not refused. What the consumers make of it differs:
-      # triage is fail-closed, accepting only the `triage-context` artifact
-      # whose id and digest the step after the upload records in this job's
-      # log; check-commit accepts `last-inspect-ai-sha` from a run whose
+      # a triage consumer can bind to the `triage-context` artifact whose id
+      # and digest the step after the upload records in this job's log;
+      # check-commit accepts `last-inspect-ai-sha` from a run whose
       # conclusion is success (which this step's failure prevents for the
       # attempt it runs in) and takes the newest of that name, which does not
       # authenticate the producer when a later successful attempt skipped
@@ -646,16 +646,14 @@ jobs:
           path: .triage/slack_thread.json
           retention-days: 7
 
-      # Triage's proof that this job produced the context: the id and digest
-      # of the artifact the step above uploaded, on one line of this job's log,
-      # which no other job of the run can write to. Triage
-      # (triage-test-failures.yml, "Resolve the trusted triage context") finds
-      # this job through the jobs API for the attempt it triages, reads the
-      # line from the job's log, downloads that artifact id and checks the
-      # digest of what it got; a same-named artifact with another id, or a
-      # run whose report job wrote no line, gives it no context. The runner
-      # echoes this script into the log too, with `$ARTIFACT_ID` unexpanded,
-      # which the consumer's pattern (digits, 64 hex) does not match.
+      # A triage consumer's proof that this job produced the context: the id
+      # and digest of the artifact the step above uploaded, on one line of
+      # this job's log, which no other job of the run can write to. A
+      # consumer finds this job through the jobs API for the attempt it
+      # triages, reads the line from the job's log, downloads that artifact
+      # id and checks the digest of what it got. The runner echoes this
+      # script into the log too, with `$ARTIFACT_ID` unexpanded, which a
+      # pattern of digits and 64 hex does not match.
       - name: Record the triage-context artifact identity
         if: always() && steps.triage_context.outcome == 'success'
         env:
