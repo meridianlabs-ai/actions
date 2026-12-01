@@ -1,8 +1,7 @@
 # Threat model
 
-What the workflows and actions in this repository trust, what they
-guarantee, and what is by design. To report a vulnerability, see
-[`SECURITY.md`](SECURITY.md).
+What the workflows and actions in this repository trust and guarantee. To
+report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 
 ## Trust boundaries specific to this repo
 
@@ -129,10 +128,11 @@ guarantee, and what is by design. To report a vulnerability, see
   job that runs no upstream code and refuses anything else, so a pull
   request's head or a fork's commit, which GitHub serves from the upstream
   URL too, never runs with the keys. This is a deliberate exception to the
-  tier-2 rule of `meridianlabs-ai/agents`' THREAT_MODEL.md, which restricts
-  a credentialed workflow a person runs on a chosen ref to trusted refs:
-  the suites trust upstream branches, so maintainers can test a
-  branch before it merges (decision: Matt, 2026-11-30).
+  tier-2 rule of `meridianlabs-ai/agents`'
+  [`THREAT_MODEL.md`](https://github.com/meridianlabs-ai/agents/blob/main/THREAT_MODEL.md),
+  which restricts a credentialed workflow a person runs on a chosen ref to
+  trusted refs: the suites trust upstream branches, so maintainers can test
+  a branch before it merges (decision: Matt, 2026-11-30).
 - **PR and issue text** that the stubs react to follows the shared model in
   `meridianlabs-ai/agents`; this repo only decides which events reach it.
 

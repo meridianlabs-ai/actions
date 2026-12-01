@@ -28,5 +28,5 @@ and its satellites, and nothing that serves end users:
 
 ## Threat model
 
-What these workflows trust, what they guarantee and what is by design is
-in [`THREAT_MODEL.md`](THREAT_MODEL.md).
+What these workflows trust and guarantee is in
+[`THREAT_MODEL.md`](THREAT_MODEL.md).
