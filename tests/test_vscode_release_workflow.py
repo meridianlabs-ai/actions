@@ -1293,12 +1293,26 @@ class ExistingRun:
     gh_calls: list[list[str]]
 
 
-def api(tag: str = TAG, *, release: dict | None = None, sha: str = TAG_SHA, protected: bool = True, head: str = HEAD_SHA, compare: str | None = "ahead") -> dict:
+def release_pr(sha: str = TAG_SHA, branch: str = BRANCH, **fields) -> dict:
+    """The merged Release Please PR whose merge commit a release tags, as commits/{sha}/pulls lists it."""
+    return {
+        "number": 250,
+        "user": {"login": APP},
+        "merged_at": "2026-11-18T20:00:00Z",
+        "merge_commit_sha": sha,
+        "base": {"ref": branch},
+        "head": {"ref": f"release-please--branches--{branch}--components--inspect-ai", "repo": {"full_name": REPO}},
+        **fields,
+    }
+
+
+def api(tag: str = TAG, *, release: dict | None = None, sha: str = TAG_SHA, protected: bool = True, head: str = HEAD_SHA, compare: str | None = "ahead", pulls: list | None = None, branch: str = BRANCH) -> dict:
     """The API answers for a publish-tag run; pass None (or override a field) to break one."""
     paths: dict = {
-        f"releases/tags/{tag}": {"tag_name": tag, "draft": False, "author": {"login": APP}, "target_commitish": sha, **(release or {})},
+        f"releases/tags/{tag}": {"tag_name": tag, "draft": False, "immutable": True, "author": {"login": APP}, "target_commitish": sha, **(release or {})},
         f"commits/refs/tags/{tag}": {"sha": sha},
-        f"branches/{BRANCH}": {"name": BRANCH, "protected": protected, "commit": {"sha": head}},
+        f"branches/{branch}": {"name": branch, "protected": protected, "commit": {"sha": head}},
+        f"commits/{sha}/pulls?per_page=100": [release_pr(sha, branch)] if pulls is None else pulls,
     }
     if compare is not None:
         paths[f"compare/{sha}...{head}"] = {"status": compare}
@@ -1369,8 +1383,7 @@ def test_existing_release_tag_on_the_branch_is_output_with_its_commit(tmp_path, 
 
 
 def test_hotfix_branch_with_a_slash_is_looked_up_by_its_full_name(tmp_path):
-    paths = {k.replace(f"branches/{BRANCH}", "branches/hotfix/1.4.x"): v for k, v in api().items()}
-    run = run_existing(tmp_path, TAG, paths, branch="hotfix/1.4.x")
+    run = run_existing(tmp_path, TAG, api(branch="hotfix/1.4.x"), branch="hotfix/1.4.x")
     assert run.result.returncode == 0, run.result.stdout + run.result.stderr
 
 
@@ -1391,7 +1404,7 @@ def test_release_branch_that_is_not_a_plain_name_is_refused(tmp_path, branch):
 def test_tag_and_branch_reach_gh_only_inside_an_api_path(tmp_path):
     run = run_existing(tmp_path, TAG)
     assert run.result.returncode == 0, run.result.stdout + run.result.stderr
-    assert [argv[1].split("/", 3)[3].split("/")[0] for argv in run.gh_calls] == ["commits", "releases", "branches", "compare"]
+    assert [argv[1].split("/", 3)[3].split("/")[0] for argv in run.gh_calls] == ["commits", "releases", "branches", "compare", "commits"]
     for argv in run.gh_calls:
         assert argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/") and argv[2] == "--jq"
 
@@ -1422,6 +1435,59 @@ def test_publish_tag_is_refused_when_this_run_created_a_release(tmp_path):
 def test_publish_tag_that_does_not_resolve_to_a_commit_is_refused(tmp_path, sha):
     paths = without(api(), "commits/") if sha is None else api(sha=sha)
     refused(run_existing(tmp_path, TAG, paths), "could not resolve publish-tag")
+
+
+@pytest.mark.parametrize("immutable", [False, None])
+def test_publish_tag_whose_release_is_not_immutable_is_refused(tmp_path, immutable):
+    # A mutable release's tag and target_commitish can be edited by anyone with
+    # write access at any time; an immutable one is fixed once published.
+    run = run_existing(tmp_path, TAG, api(release={"immutable": immutable}))
+    refused(run, f"publish-tag '{TAG}' names a mutable release; turn on immutable releases for this repository, then publish the release again (set it to draft and publish it)")
+
+
+@pytest.mark.parametrize("hotfix", [False, True], ids=["main", "hotfix"])
+@pytest.mark.parametrize("suffix", ["", "--components--inspect-ai", "--groups--extension"], ids=["plain", "component", "group"])
+def test_publish_tag_must_tag_the_merge_commit_of_a_release_please_pr(tmp_path, hotfix, suffix):
+    branch = "hotfix/1.4.x" if hotfix else BRANCH
+    pr = release_pr(branch=branch, head={"ref": f"release-please--branches--{branch}{suffix}", "repo": {"full_name": REPO}})
+    run = run_existing(tmp_path, TAG, api(branch=branch, pulls=[pr]), branch=branch)
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert "merged in #250" in run.summary
+
+
+@pytest.mark.parametrize(
+    "pulls",
+    [
+        [],
+        [release_pr(merged_at=None)],
+        [release_pr(merge_commit_sha="c" * 40)],
+        [release_pr(base={"ref": "other"})],
+        [release_pr(head={"ref": "feature/x", "repo": {"full_name": REPO}})],
+        [release_pr(head={"ref": "release-please--branches--mainx", "repo": {"full_name": REPO}})],
+        [release_pr(head={"ref": "release-please--branches--other", "repo": {"full_name": REPO}})],
+        [release_pr(head={"ref": f"release-please--branches--{BRANCH}", "repo": {"full_name": "someone/fork"}})],
+        [release_pr(head={"ref": f"release-please--branches--{BRANCH}", "repo": None})],
+        [release_pr(user={"login": "someone"})],
+        [release_pr(user={"login": "other-app[bot]"})],
+        [release_pr(head={"ref": f"release-please--branches--{BRANCH}--other--x", "repo": {"full_name": REPO}})],
+    ],
+    ids=["no-pr", "unmerged", "other-merge-commit", "other-base", "feature-branch", "prefix-only", "other-branch", "fork", "deleted-fork", "opened-by-a-person", "opened-by-another-app", "other-suffix"],
+)
+def test_publish_tag_not_on_a_release_please_merge_commit_is_refused(tmp_path, pulls):
+    # A commit inside a merged PR's history, or any reviewed commit that wasn't a
+    # release, is on the branch but was never what Release Please released.
+    refused(run_existing(tmp_path, TAG, api(pulls=pulls)), f"publish-tag '{TAG}' points at {TAG_SHA}, which is not the merge commit of a Release Please PR into {BRANCH}")
+
+
+def test_publish_tag_accepts_the_release_pr_among_others_for_the_commit(tmp_path):
+    other = release_pr(number=12, head={"ref": "feature/x", "repo": {"full_name": REPO}})
+    run = run_existing(tmp_path, TAG, api(pulls=[other, release_pr()]))
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+
+
+def test_a_failed_pull_request_lookup_is_refused(tmp_path):
+    paths = {k: v for k, v in api().items() if "/pulls" not in k}
+    refused(run_existing(tmp_path, TAG, paths), f"publish-tag '{TAG}' points at {TAG_SHA}, which is not the merge commit of a Release Please PR into {BRANCH}")
 
 
 @pytest.mark.parametrize("paths", [api(protected=False), without(api(), "branches/"), api(head="not-a-sha")], ids=["unprotected", "missing", "bad-head"])

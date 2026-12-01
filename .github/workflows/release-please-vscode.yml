@@ -58,13 +58,16 @@ name: Release Please — VS Code extension (reusable)
 #
 # `publish-tag` (from the caller's workflow_dispatch input): publish an
 # EXISTING release tag that never reached the marketplaces. The release-please
-# job then also outputs that tag as created (after checking that it names a
-# published GitHub release the Release Please App created at the tag's current
-# commit, that the commit is on the run's release branch, which must be
+# job then also outputs that tag as created (after checking that it names an
+# immutable, published GitHub release the Release Please App created at the
+# tag's current commit, that the commit is the merge commit of a Release
+# Please PR the App opened into the run's release branch, which must be
 # protected, and that this run created no other), and the build job checks out
-# the tag's commit, as it does for a release this run creates. Leave it empty
-# for normal runs. A hotfix tag is retried from its hotfix branch, which must
-# be protected for the retry to pass.
+# the tag's commit, as it does for a release this run creates. The caller must
+# turn on immutable releases; a release published before that passes only once
+# it is republished (set it to draft and publish it). Leave it empty for normal
+# runs. A hotfix tag is retried from its hotfix branch, which must be
+# protected for the retry to pass.
 #
 # Caller (in a consuming repo, .github/workflows/release.yml):
 #   name: Release
@@ -291,19 +294,25 @@ jobs:
       # publish-tag: hand an existing release tag to the build and the caller's
       # publish job. Anyone with contents: write can create or move a tag and
       # create a release, so neither proves a release. The step requires:
-      # - a published (non-draft) release of exactly this tag, authored by the
-      #   Release Please App, whose recorded commit (target_commitish, a SHA
-      #   for Release Please's releases) is the commit the tag points at now,
-      #   so a moved tag is refused. The author check rules out a release made
-      #   by hand; a workflow holding the App key could still make one, so the
-      #   branch check below is the one that bounds what gets built;
+      # - a published (non-draft), immutable release of exactly this tag,
+      #   authored by the Release Please App, whose recorded commit
+      #   (target_commitish, a SHA for Release Please's releases) is the commit
+      #   the tag points at now, so a moved tag is refused. Immutability stops
+      #   later edits to a release published while the setting is on. Neither
+      #   it nor the author check stops a release made with the App key, or an
+      #   old mutable release edited and republished, so the checks below
+      #   bound what gets built;
       # - that commit reachable from the branch Release Please manages in this
-      #   run, which must be a protected branch.
+      #   run, which must be a protected branch;
+      # - that commit the merge commit of a merged PR into that branch that the
+      #   Release Please App opened from its release branch, so a commit from
+      #   inside a merged PR's history, or any other reviewed commit, is
+      #   refused.
       # The tag and the branch are caller inputs: each is validated against a
       # shape that starts with a letter or digit, and reaches gh only inside an
       # API path. The build checks out the commit checked here. The job summary
-      # names the tag, the commit and the branch; the approval ping names the
-      # tag and the commit.
+      # names the tag, the commit, the branch and the release PR; the approval
+      # ping names the tag and the commit.
       - name: Existing release tag
         id: existing
         if: ${{ inputs.publish-tag != '' }}
@@ -334,9 +343,18 @@ jobs:
             echo "::error::could not resolve publish-tag '$PUBLISH_TAG' to a commit"
             exit 1
           fi
-          release="$(gh api "repos/$GH_REPO/releases/tags/$PUBLISH_TAG" --jq '"\(.tag_name) \(.draft) \(.author.login) \(.target_commitish)"')" || true
-          if [ "$release" != "$PUBLISH_TAG false $RELEASE_AUTHOR $sha" ]; then
+          # A release's tag and target_commitish can be edited by anyone with
+          # write access unless the release is immutable. A release published
+          # before the setting went on stays mutable until republished, and a
+          # republished one can carry edited fields, so the merge-commit check
+          # below, not this one, bounds what gets built.
+          release="$(gh api "repos/$GH_REPO/releases/tags/$PUBLISH_TAG" --jq '"\(.tag_name) \(.draft) \(.author.login) \(.target_commitish) \(.immutable)"')" || true
+          if [ "${release% *}" != "$PUBLISH_TAG false $RELEASE_AUTHOR $sha" ]; then
             echo "::error::publish-tag '$PUBLISH_TAG' does not name a published GitHub release created by $RELEASE_AUTHOR at $sha"
+            exit 1
+          fi
+          if [ "${release##* }" != "true" ]; then
+            echo "::error::publish-tag '$PUBLISH_TAG' names a mutable release; turn on immutable releases for this repository, then publish the release again (set it to draft and publish it)"
             exit 1
           fi
           branch="$(gh api "repos/$GH_REPO/branches/$RELEASE_BRANCH" --jq '"\(.protected) \(.commit.sha)"')" || true
@@ -351,13 +369,31 @@ jobs:
             echo "::error::publish-tag '$PUBLISH_TAG' points at $sha, which is not on $RELEASE_BRANCH"
             exit 1
           fi
+          # Being on the branch isn't enough: a commit from inside a merged PR's
+          # history, or any reviewed commit, is on it too. The commit must be
+          # the merge commit of a merged PR into the branch that the Release
+          # Please App opened from this repository's
+          # release-please--branches--<branch> head (plain, --components-- or
+          # --groups--, the forms Release Please 17 names).
+          pr=""
+          prefix="release-please--branches--$RELEASE_BRANCH"
+          while read -r number author merge_sha base head_repo head_ref; do
+            if [ "$author" = "$RELEASE_AUTHOR" ] && [ "$merge_sha" = "$sha" ] && [ "$base" = "$RELEASE_BRANCH" ] && [ "$head_repo" = "$GH_REPO" ] \
+                && { [ "$head_ref" = "$prefix" ] || [[ "$head_ref" == "$prefix--components--"* || "$head_ref" == "$prefix--groups--"* ]]; }; then
+              pr="$number"
+            fi
+          done < <(gh api "repos/$GH_REPO/commits/$sha/pulls?per_page=100" --jq '.[] | select(.merged_at != null) | "\(.number) \(.user.login) \(.merge_commit_sha) \(.base.ref) \(.head.repo.full_name // "-") \(.head.ref)"' || true)
+          if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
+            echo "::error::publish-tag '$PUBLISH_TAG' points at $sha, which is not the merge commit of a Release Please PR into $RELEASE_BRANCH"
+            exit 1
+          fi
           {
             echo "release_created<<EOF"; echo "true"; echo "EOF"
             echo "tag_name<<EOF"; echo "$PUBLISH_TAG"; echo "EOF"
             echo "sha<<EOF"; echo "$sha"; echo "EOF"
           } >> "$GITHUB_OUTPUT"
           echo "Publishing existing release $PUBLISH_TAG at $sha"
-          echo "Publishing existing release \`$PUBLISH_TAG\` at \`$sha\`, on \`$RELEASE_BRANCH\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "Publishing existing release \`$PUBLISH_TAG\` at \`$sha\`, on \`$RELEASE_BRANCH\`, merged in #$pr." >> "$GITHUB_STEP_SUMMARY"
 
       # The commit the build checks out and the ping names: the publish-tag's
       # commit, or the one Release Please released in this run (its `sha`
