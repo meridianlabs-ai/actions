@@ -176,11 +176,13 @@ guarantee, and what is by design. To report a vulnerability, see
   Release Please App created at the tag's current commit, that commit must be
   the merge commit of a Release Please PR into the run's release branch,
   which must be protected, and it goes through the same environment
-  approval. Immutability stops an edit that re-points a release, and the
-  author check a release made by hand, but neither stops a release made by a
-  workflow that reads the App key, which is an org secret; the merge-commit
-  check bounds what such a release can build to a commit that was the
-  branch's head when a Release Please PR merged. That PR was reviewed only
+  approval. Immutability stops later edits to a release published while the
+  setting is on, and the author check a release made by hand. Neither stops
+  a release made by a workflow that reads the App key, which is an org
+  secret, or a release published before the setting, edited and published
+  again. The merge-commit check is the bound for all of these: the commit
+  must be the merge of a PR the App opened from its release branch, so it
+  was the branch's head when a Release Please PR merged. That PR was reviewed only
   as far as the branch's rules require review: `main` in inspect_vscode
   requires an approval, and a hotfix branch may not.
 - **A built docs site is repo output.** In `publish-docs.yml` the `build`

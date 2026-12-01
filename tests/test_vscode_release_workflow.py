@@ -1297,6 +1297,7 @@ def release_pr(sha: str = TAG_SHA, branch: str = BRANCH, **fields) -> dict:
     """The merged Release Please PR whose merge commit a release tags, as commits/{sha}/pulls lists it."""
     return {
         "number": 250,
+        "user": {"login": APP},
         "merged_at": "2026-11-18T20:00:00Z",
         "merge_commit_sha": sha,
         "base": {"ref": branch},
@@ -1311,7 +1312,7 @@ def api(tag: str = TAG, *, release: dict | None = None, sha: str = TAG_SHA, prot
         f"releases/tags/{tag}": {"tag_name": tag, "draft": False, "immutable": True, "author": {"login": APP}, "target_commitish": sha, **(release or {})},
         f"commits/refs/tags/{tag}": {"sha": sha},
         f"branches/{branch}": {"name": branch, "protected": protected, "commit": {"sha": head}},
-        f"commits/{sha}/pulls": [release_pr(sha, branch)] if pulls is None else pulls,
+        f"commits/{sha}/pulls?per_page=100": [release_pr(sha, branch)] if pulls is None else pulls,
     }
     if compare is not None:
         paths[f"compare/{sha}...{head}"] = {"status": compare}
@@ -1439,18 +1440,19 @@ def test_publish_tag_that_does_not_resolve_to_a_commit_is_refused(tmp_path, sha)
 @pytest.mark.parametrize("immutable", [False, None])
 def test_publish_tag_whose_release_is_not_immutable_is_refused(tmp_path, immutable):
     # A mutable release's tag and target_commitish can be edited by anyone with
-    # write access, so its metadata proves nothing about what Release Please made.
+    # write access at any time; an immutable one is fixed once published.
     run = run_existing(tmp_path, TAG, api(release={"immutable": immutable}))
-    refused(run, f"publish-tag '{TAG}' names a mutable release; turn on immutable releases for this repository and publish a new release")
+    refused(run, f"publish-tag '{TAG}' names a mutable release; turn on immutable releases for this repository, then publish the release again (set it to draft and publish it)")
 
 
 @pytest.mark.parametrize("hotfix", [False, True], ids=["main", "hotfix"])
-def test_publish_tag_must_tag_the_merge_commit_of_a_release_please_pr(tmp_path, hotfix):
+@pytest.mark.parametrize("suffix", ["", "--components--inspect-ai", "--groups--extension"], ids=["plain", "component", "group"])
+def test_publish_tag_must_tag_the_merge_commit_of_a_release_please_pr(tmp_path, hotfix, suffix):
     branch = "hotfix/1.4.x" if hotfix else BRANCH
-    pr = release_pr(branch=branch, head={"ref": f"release-please--branches--{branch}", "repo": {"full_name": REPO}})
+    pr = release_pr(branch=branch, head={"ref": f"release-please--branches--{branch}{suffix}", "repo": {"full_name": REPO}})
     run = run_existing(tmp_path, TAG, api(branch=branch, pulls=[pr]), branch=branch)
     assert run.result.returncode == 0, run.result.stdout + run.result.stderr
-    assert f"merged in #250" in run.summary
+    assert "merged in #250" in run.summary
 
 
 @pytest.mark.parametrize(
@@ -1465,8 +1467,11 @@ def test_publish_tag_must_tag_the_merge_commit_of_a_release_please_pr(tmp_path, 
         [release_pr(head={"ref": "release-please--branches--other", "repo": {"full_name": REPO}})],
         [release_pr(head={"ref": f"release-please--branches--{BRANCH}", "repo": {"full_name": "someone/fork"}})],
         [release_pr(head={"ref": f"release-please--branches--{BRANCH}", "repo": None})],
+        [release_pr(user={"login": "someone"})],
+        [release_pr(user={"login": "other-app[bot]"})],
+        [release_pr(head={"ref": f"release-please--branches--{BRANCH}--other--x", "repo": {"full_name": REPO}})],
     ],
-    ids=["no-pr", "unmerged", "other-merge-commit", "other-base", "feature-branch", "prefix-only", "other-branch", "fork", "deleted-fork"],
+    ids=["no-pr", "unmerged", "other-merge-commit", "other-base", "feature-branch", "prefix-only", "other-branch", "fork", "deleted-fork", "opened-by-a-person", "opened-by-another-app", "other-suffix"],
 )
 def test_publish_tag_not_on_a_release_please_merge_commit_is_refused(tmp_path, pulls):
     # A commit inside a merged PR's history, or any reviewed commit that wasn't a
@@ -1481,7 +1486,7 @@ def test_publish_tag_accepts_the_release_pr_among_others_for_the_commit(tmp_path
 
 
 def test_a_failed_pull_request_lookup_is_refused(tmp_path):
-    paths = {k: v for k, v in api().items() if not k.endswith("/pulls")}
+    paths = {k: v for k, v in api().items() if "/pulls" not in k}
     refused(run_existing(tmp_path, TAG, paths), f"publish-tag '{TAG}' points at {TAG_SHA}, which is not the merge commit of a Release Please PR into {BRANCH}")
 
 
