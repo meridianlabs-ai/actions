@@ -1200,12 +1200,7 @@ test needs network, Docker or a model: `gh` and `git` are stand-ins on
   `inspect-ai-ci-perf.yml` and `triage-test-failures.yml` only: in each,
   exactly one job has `id-token: write` (`analyze`, triage `agent`), and
   that job's claude-code-action step passes `github_token: ${{
-  github.token }}`. The five existing reusable-workflow caller jobs keep
-  their grants and are outside this test: `claude.yml` jobs `claude` and
-  `claude-auto`, `claude-review.yml` job `review`, and `claude-auto.yml`
-  jobs `ci-fix` and `review-fix`. They call agents' reusable workflows,
-  whose own jobs run WIF and pass `github_token` (agents steps 1 and 4);
-  removing their grant would break those workflows.
+  github.token }}`.
 - **Hosted proof, per workflow, after its migration step** (recorded in
   the step's PR):
   1. **It reaches the model.** For ci-perf: a `workflow_dispatch` on

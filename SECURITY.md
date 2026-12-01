@@ -31,9 +31,6 @@ and its satellites, and nothing that serves end users:
 - `release-please-*.yml`, `pr-title-lint.yml`, `slack-release-announce/`
   and `slack-approval-ping/`: the reusable release workflows and composite
   actions the Meridian repos call.
-- `claude.yml`, `claude-review.yml`, `claude-auto.yml`: stubs that call the
-  shared agent workflows in `meridianlabs-ai/agents` for this repo's own
-  issues and PRs.
 
 ## Threat model
 

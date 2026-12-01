@@ -202,8 +202,6 @@ guarantee, and what is by design. To report a vulnerability, see
   tier-2 rule ci-perf follows (see "ci-perf analyzes upstream `main` only"
   below): the suites trust upstream branches, so maintainers can test a
   branch before it merges (decision: Matt, 2026-11-30).
-- **PR and issue text** that the stubs react to follows the shared model in
-  `meridianlabs-ai/agents`; this repo only decides which events reach it.
 
 ## Guarantees (true on `main`)
 
@@ -385,8 +383,6 @@ guarantee, and what is by design. To report a vulnerability, see
   downloaded once it is uploaded, and the issue body and Slack text are
   posted by the later jobs. They are not screened for secrets because a screen
   on the agent's runner would be the agent's to defeat.
-- The stubs pass the shared workflows exactly the secrets they name, never
-  `secrets: inherit`.
 
 ## By design
 
@@ -402,9 +398,6 @@ guarantee, and what is by design. To report a vulnerability, see
   write-access holder pushed it. This replaces the 2026-09-08 decision to
   let a dispatcher analyze any upstream ref, which did not consider that
   the job holds the model key.
-- The reviewer stub runs on demand only, on an `@review` comment from a
-  collaborator or the machine account's hand-back; nothing reviews a PR on
-  open (decision: Ransom, 2026-09-14).
 - A triage-filed fix brief reaches the autonomous coding agent only when a
   maintainer labels the issue `auto` after reading it. Triage could carry
   an opt-in of its own (a `workflow_dispatch` input, an allow-list of
@@ -472,8 +465,8 @@ repo's files, and when to repeat them.
 ## Further reading
 
 - [`THREAT_MODEL.md`](https://github.com/meridianlabs-ai/agents/blob/main/THREAT_MODEL.md)
-  in `meridianlabs-ai/agents`: the shared model for the agent workflows the
-  stubs call, including how PR and issue text is trusted.
+  in `meridianlabs-ai/agents`: the shared model for the agent actions
+  these workflows call.
 - [`design/credential-separation.md`](https://github.com/meridianlabs-ai/agents/blob/main/design/credential-separation.md)
   in `meridianlabs-ai/agents`: the two-job pattern, the manifest contract
   and the GitHub App identity these workflows follow.

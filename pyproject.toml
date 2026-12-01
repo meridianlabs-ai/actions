@@ -1,6 +1,5 @@
-# Development tools for this repository's tests (tests.yml) and its agent
-# stubs' provisioning. Not a package: with no [build-system], uv installs
-# only the dependencies.
+# Development tools for this repository's tests (tests.yml). Not a package:
+# with no [build-system], uv installs only the dependencies.
 [project]
 name = "meridian-actions"
 version = "0"
