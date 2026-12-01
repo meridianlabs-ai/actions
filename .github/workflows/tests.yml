@@ -10,8 +10,6 @@ name: tests
   push:
     branches: [main]
     paths:
-      - ".github/workflows/inspect-ai-ci-perf.yml"
-      - ".github/workflows/triage-test-failures.yml"
       - ".github/workflows/inspect-ai-scheduled-tests.yml"
       - ".github/workflows/inspect-swe-nightly-tests.yml"
       - ".github/workflows/docs-link-check.yml"
