@@ -46,6 +46,11 @@ jobs:
   pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # pytest backs the check on every pull request, so it installs fresh and
+    # its token can neither restore nor save. No job in this repository that
+    # runs unreviewed code can save a cache today; this keeps the check safe
+    # if one ever does.
+    cache-mode: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,6 +61,7 @@ jobs:
           versions: locked
           python-version: "3.12"
           project-install: skip
+          actions-cache: none
       # The VS Code release tests run the publish job's cross-check step against
       # vsce's own reader: install the CLIs vscode-publish locks, the way its
       # install step does, on the Node its publish job uses by default (vsce 4
