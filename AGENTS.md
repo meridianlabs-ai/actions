@@ -55,7 +55,8 @@ change is held to its own file being clean. actionlint 1.7.12 also doesn't know 
 and the two release-please workflows use to read files from their own commit,
 or the `$/` form of `uses:` (rhysd/actionlint#711), which the remote-reference
 jobs of `self-test-python-actions.yml` use to load this repository's actions at
-the running commit; those findings don't count against a change.
+the running commit; those findings don't count against a change. Neither does
+`unexpected key "cache-mode"`: actionlint 1.7.12 predates that key.
 
 ## Rules the tests enforce
 

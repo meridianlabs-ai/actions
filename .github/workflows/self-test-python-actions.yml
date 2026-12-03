@@ -41,8 +41,11 @@ concurrency:
 # The fixtures' [build-system] requires an unpinned hatchling and their empty
 # [tool.uv] turns the cooldown off, so a job that builds a fixture runs build
 # code nobody reviewed. Such code could save any key in this branch's Actions
-# cache scope. So every job's token can restore but not save; only
-# locked-read-write, which builds nothing, may write.
+# cache scope. So every job's token can restore but not save. The three jobs
+# that check-action-save reads get a token that can save, so a regression in
+# setup-uv's save rule still shows, and they build nothing: each installs
+# uv.lock's hash-checked wheels alone (project-install: skip), UV_NO_BUILD
+# refuses a dependency without a wheel, and no other step runs uv.
 # tests/test_python_actions.py checks this.
 cache-mode: read
 
@@ -56,13 +59,15 @@ env:
 jobs:
   # A locked install with the default Actions cache rule (read-write). setup-uv
   # makes an Action save in its post step. Python 3.11 so its Actions cache key
-  # differs from the restore-only and none jobs below. The only job whose token
-  # may save, so it builds nothing: project-install: skip installs uv.lock's
-  # hash-checked wheels alone. The jobs below cover the editable install.
+  # differs from the restore-only and none jobs below. Its token can save, so it
+  # builds nothing (see the cache-mode comment above); remote-reference-install,
+  # script-install and two-calls-one-setup cover the editable install.
   locked-read-write:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     cache-mode: write
+    env:
+      UV_NO_BUILD: "1"
     outputs:
       started: ${{ steps.before-install.outputs.started }}
     steps:
@@ -96,10 +101,14 @@ jobs:
           "$LOCKED_PROJECT/.venv/bin/python" -c "import six, iniconfig"
 
   # The same locked install with restore-only: setup-uv restores but makes no
-  # Action save. Python 3.12 so its Actions cache key differs.
+  # Action save, although the token could. Python 3.12 so its Actions cache key
+  # differs.
   locked-restore-only:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    cache-mode: write
+    env:
+      UV_NO_BUILD: "1"
     outputs:
       started: ${{ steps.before-install.outputs.started }}
     steps:
@@ -120,16 +129,21 @@ jobs:
           versions: locked
           python-version: "3.12"
           project-dir: ${{ env.LOCKED_PROJECT }}
+          project-install: skip
           actions-cache: restore-only
       - name: The project installed
         shell: bash
-        run: '"$LOCKED_PROJECT/.venv/bin/python" -c "import six, ipd_fixture"'
+        run: '"$LOCKED_PROJECT/.venv/bin/python" -c "import six"'
 
   # The same locked install with none: setup-uv makes no restore and no Action
-  # save. Python 3.13 so its Actions cache key differs.
+  # save, although the token could. Python 3.13 so its Actions cache key
+  # differs.
   locked-none:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    cache-mode: write
+    env:
+      UV_NO_BUILD: "1"
     outputs:
       started: ${{ steps.before-install.outputs.started }}
     steps:
@@ -150,10 +164,11 @@ jobs:
           versions: locked
           python-version: "3.13"
           project-dir: ${{ env.LOCKED_PROJECT }}
+          project-install: skip
           actions-cache: none
       - name: The project installed
         shell: bash
-        run: '"$LOCKED_PROJECT/.venv/bin/python" -c "import six, ipd_fixture"'
+        run: '"$LOCKED_PROJECT/.venv/bin/python" -c "import six"'
 
   # A stale uv.lock fails a locked install: the fixture's pyproject.toml lists a
   # dependency the lock omits, so uv sync --locked stops. The action must pass

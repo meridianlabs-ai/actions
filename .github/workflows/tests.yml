@@ -46,9 +46,10 @@ jobs:
   pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # pytest backs the check on every pull request. Other jobs here run code
-    # nobody reviewed and could save entries in the cache scope it would
-    # restore, so it installs fresh and its token can't restore or save.
+    # pytest backs the check on every pull request, so it installs fresh and
+    # its token can neither restore nor save. No job in this repository that
+    # runs unreviewed code can save a cache today; this keeps the check safe
+    # if one ever does.
     cache-mode: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

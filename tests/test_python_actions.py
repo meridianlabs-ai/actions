@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -720,25 +721,37 @@ def install_steps(job: dict) -> list[dict]:
     return [s for s in job["steps"] if "install-python-dependencies" in str(s.get("uses", "")) or "setup-uv" in str(s.get("uses", ""))]
 
 
-def test_only_the_save_job_of_the_self_test_can_write_the_actions_cache():
+SAVE_CHECK_JOBS = {"locked-read-write", "locked-restore-only", "locked-none"}
+
+
+def test_only_the_jobs_check_action_save_reads_can_write_the_actions_cache():
     # The fixtures' [build-system] requires an unpinned hatchling, and their
     # empty [tool.uv] turns the cooldown off, so a job that builds a fixture
     # runs build code nobody reviewed. Such code can save any key in the
-    # branch's cache scope, which tests.yml and later self-test runs restore.
-    # So the workflow's token refuses a save, and the one job that must show
-    # an Action save gets write but builds nothing: it installs only uv.lock's
-    # hash-checked wheels (project-install: skip, no also-install-without-deps).
+    # branch's cache scope. So the workflow's token refuses a save, and only
+    # the three jobs check-action-save reads get one that can save (so a
+    # regression in setup-uv's save rule shows). Those build nothing: their
+    # installs skip the project, UV_NO_BUILD refuses a dependency sdist (uv
+    # still builds the project itself, hence the skip), and no other step
+    # runs uv.
     wf = yaml.safe_load(SELF_TEST.read_text())
     assert wf["cache-mode"] == "read"
     writers = {name: job["cache-mode"] for name, job in wf["jobs"].items() if job.get("cache-mode", "read") not in ("read", "none")}
-    assert writers == {"locked-read-write": "write"}
-    steps = install_steps(wf["jobs"]["locked-read-write"])
-    assert steps, "locked-read-write must still install"
-    for step in steps:
-        w = step.get("with", {})
-        assert w.get("versions") == "locked", w
-        assert w.get("project-install") == "skip", w
-        assert not w.get("also-install-without-deps"), w
+    assert writers == {name: "write" for name in SAVE_CHECK_JOBS}
+    assert set(wf["jobs"]["check-action-save"]["needs"]) == SAVE_CHECK_JOBS
+    for name in SAVE_CHECK_JOBS:
+        job = wf["jobs"][name]
+        assert job.get("env") == {"UV_NO_BUILD": "1"}, name
+        steps = install_steps(job)
+        assert steps, f"{name} must still install"
+        for step in steps:
+            w = step.get("with", {})
+            assert w.get("versions") == "locked", (name, w)
+            assert w.get("project-install") == "skip", (name, w)
+            assert not w.get("also-install-without-deps"), (name, w)
+        for step in job["steps"]:
+            for line in (step.get("run") or "").splitlines():
+                assert not re.search(r"\buv\b(?! --version)|\buvx\b|\bpip\b", line), (name, line)
 
 
 def test_the_pytest_job_restores_no_actions_cache():
