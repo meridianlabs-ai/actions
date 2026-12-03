@@ -38,6 +38,14 @@ concurrency:
   group: self-test-python-actions-${{ github.ref }}
   cancel-in-progress: false
 
+# The fixtures' [build-system] requires an unpinned hatchling and their empty
+# [tool.uv] turns the cooldown off, so a job that builds a fixture runs build
+# code nobody reviewed. Such code could save any key in this branch's Actions
+# cache scope. So every job's token can restore but not save; only
+# locked-read-write, which builds nothing, may write.
+# tests/test_python_actions.py checks this.
+cache-mode: read
+
 env:
   LOCKED_PROJECT: tests/fixtures/python-actions/locked-project
   HASHED_DIR: tests/fixtures/python-actions/hashed
@@ -48,10 +56,13 @@ env:
 jobs:
   # A locked install with the default Actions cache rule (read-write). setup-uv
   # makes an Action save in its post step. Python 3.11 so its Actions cache key
-  # differs from the restore-only and none jobs below.
+  # differs from the restore-only and none jobs below. The only job whose token
+  # may save, so it builds nothing: project-install: skip installs uv.lock's
+  # hash-checked wheels alone. The jobs below cover the editable install.
   locked-read-write:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    cache-mode: write
     outputs:
       started: ${{ steps.before-install.outputs.started }}
     steps:
@@ -77,11 +88,12 @@ jobs:
           versions: locked
           python-version: "3.11"
           project-dir: ${{ env.LOCKED_PROJECT }}
-      - name: uv is the pinned version and the project installed
+          project-install: skip
+      - name: uv is the pinned version and the locked dependencies installed
         shell: bash
         run: |
           uv --version | grep -F '0.13.5'
-          "$LOCKED_PROJECT/.venv/bin/python" -c "import six, iniconfig, ipd_fixture"
+          "$LOCKED_PROJECT/.venv/bin/python" -c "import six, iniconfig"
 
   # The same locked install with restore-only: setup-uv restores but makes no
   # Action save. Python 3.12 so its Actions cache key differs.

@@ -716,6 +716,44 @@ def test_every_unlocked_job_sets_a_safe_cache_mode_and_warns(workflow):
         assert "unlocked" in comment and "malicious" in comment, f"{workflow.name} / {name}: unlocked job needs the warning comment"
 
 
+def install_steps(job: dict) -> list[dict]:
+    return [s for s in job["steps"] if "install-python-dependencies" in str(s.get("uses", "")) or "setup-uv" in str(s.get("uses", ""))]
+
+
+def test_only_the_save_job_of_the_self_test_can_write_the_actions_cache():
+    # The fixtures' [build-system] requires an unpinned hatchling, and their
+    # empty [tool.uv] turns the cooldown off, so a job that builds a fixture
+    # runs build code nobody reviewed. Such code can save any key in the
+    # branch's cache scope, which tests.yml and later self-test runs restore.
+    # So the workflow's token refuses a save, and the one job that must show
+    # an Action save gets write but builds nothing: it installs only uv.lock's
+    # hash-checked wheels (project-install: skip, no also-install-without-deps).
+    wf = yaml.safe_load(SELF_TEST.read_text())
+    assert wf["cache-mode"] == "read"
+    writers = {name: job["cache-mode"] for name, job in wf["jobs"].items() if job.get("cache-mode", "read") not in ("read", "none")}
+    assert writers == {"locked-read-write": "write"}
+    steps = install_steps(wf["jobs"]["locked-read-write"])
+    assert steps, "locked-read-write must still install"
+    for step in steps:
+        w = step.get("with", {})
+        assert w.get("versions") == "locked", w
+        assert w.get("project-install") == "skip", w
+        assert not w.get("also-install-without-deps"), w
+
+
+def test_the_pytest_job_restores_no_actions_cache():
+    # pytest backs the check on every pull request. Other jobs in this
+    # repository run code nobody reviewed and can save cache entries in the
+    # scope pytest would restore, so it installs fresh and its token can
+    # neither restore nor save.
+    job = yaml.safe_load((ROOT / ".github" / "workflows" / "tests.yml").read_text())["jobs"]["pytest"]
+    assert job.get("cache-mode") == "none"
+    steps = install_steps(job)
+    assert steps
+    for step in steps:
+        assert step["with"].get("actions-cache") == "none", step
+
+
 def test_the_self_test_workflow_has_an_unlocked_job():
     # Guard the test above against passing because nothing is unlocked.
     wf = yaml.safe_load(SELF_TEST.read_text())
