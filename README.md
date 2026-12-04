@@ -52,7 +52,8 @@ description of these rules for all the Inspect repositories.
 
 ## Accepted-issue rule
 
-Shared labels and contribution policy text for the accepted-issue rule. Pin
+Shared labels for the accepted-issue rule, and the shared contribution policy
+text (accepted-issue and tests-run rules). Pin
 both actions by the full commit SHA with a version or branch comment;
 Dependabot bumps the pin. `tests/test_accepted_issue_rule.py` tests their
 scripts. Caller examples are in each `action.yml` header comment.

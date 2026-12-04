@@ -90,6 +90,10 @@ the running commit; those findings don't count against a change. Neither does
   the commit); allowed types are in `conventional-commit-types.json`.
 - Say why in the commit message and the PR body, and list adjacent
   problems you did not fix under "Not this PR" rather than fixing them.
+- **Tests run.** Before opening any PR, run the tests that cover your
+  change, including any opt-in suites (slow, API-key, Docker) that cover it.
+  The PR description must state that you ran them, name them, and give their
+  results. A PR without that statement is not ready for review.
 
 ## Reviewing other people's pull requests
 
