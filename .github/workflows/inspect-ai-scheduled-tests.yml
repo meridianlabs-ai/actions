@@ -37,6 +37,8 @@
 #   (check-commit) takes `last-inspect-ai-sha` only from a run whose
 #   conclusion is success, which a refused upload prevents, and the newest of
 #   that name in it.
+# - slow-tests uploads `test-durations-<mode>`, per-test timings for people
+#   to read. No job or later run consumes it.
 #
 # tests/test_scheduled_workflows.py checks the permissions, checkout and
 # cache contract and runs the scripts below.
@@ -394,7 +396,52 @@ jobs:
           # hyperthreaded 8-vCPU runner — while logical uses all 8.
           # The locked install above, then `uv run --no-sync` here, syncs
           # the project environment once.
-          uv run --no-sync pytest ${{ matrix.pytest_flags }} --runslow --runapi --ignore=tests/agent/test_agent_human.py -k "not test_mcp_sampling_fn" -n logical --timeout=${{ matrix.test_timeout }} --timeout-method=thread "${extra_args[@]}"
+          # --durations lists the slowest setup/call phases in this log, as
+          # in build.yml, so the live provider tests can be read against
+          # --timeout. A test's call time includes every flaky_retry attempt.
+          # The report log records every phase of every test with its worker
+          # and start time; the next step keeps only those timing fields.
+          # inspect_ai has the reportlog plugin in its lock since 0.3.259;
+          # an older ref runs without the report log.
+          report_log=()
+          if uv run --no-sync python -c 'import pytest_reportlog' 2>/dev/null; then
+            report_log=(--report-log=test-report-log.jsonl --report-log-exclude-logs-on-passed-tests)
+          else
+            echo "::notice::The reportlog plugin is not installed at this inspect_ai commit, so no per-test durations artifact is produced."
+          fi
+          uv run --no-sync pytest ${{ matrix.pytest_flags }} --runslow --runapi --ignore=tests/agent/test_agent_human.py -k "not test_mcp_sampling_fn" -n logical --durations=50 --durations-min=1 "${report_log[@]}" --timeout=${{ matrix.test_timeout }} --timeout-method=thread "${extra_args[@]}"
+
+      # The full report log also holds failed tests' tracebacks and captured
+      # output, which can include provider responses and are not masked in an
+      # artifact the way secrets are in this log. So only timing fields leave
+      # the job: one row per test phase, slowest first. A test that the
+      # timeout killed shows as phase `???` with duration 0 (its worker
+      # crashed). Nothing in a later run reads this artifact.
+      - name: Extract per-test durations (${{ matrix.mode }})
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -f test-report-log.jsonl ]; then
+            echo "No report log was written, so there are no durations to extract."
+            exit 0
+          fi
+          {
+            printf 'duration_s\tphase\toutcome\tworker\tstart_utc\tnodeid\n'
+            # fromjson? skips a line cut short when the run was stopped.
+            jq -rR 'fromjson? | select(."$report_type" == "TestReport")
+                    | [(.duration // 0 | . * 1000 | round / 1000), .when, .outcome, (.worker_id // ""),
+                       (if (.start // 0) > 0 then (.start | floor | todate) else "" end), .nodeid]
+                    | @tsv' test-report-log.jsonl \
+              | sort -t $'\t' -k1,1gr
+          } > test-durations.tsv
+          echo "Wrote $(($(wc -l < test-durations.tsv) - 1)) phase timings to the test-durations-${{ matrix.mode }} artifact."
+
+      - name: Upload per-test durations (${{ matrix.mode }})
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-durations-${{ matrix.mode }}
+          path: test-durations.tsv
+          if-no-files-found: ignore
 
       - name: Cleanup Docker resources
         if: always()

@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -386,15 +387,22 @@ shift 2
 exec "$@"
 """
 
+FAKE_PYTHON = """#!/usr/bin/env bash
+# Answer the slow-tests step's check for the reportlog plugin from $FAKE_REPORTLOG.
+[ "$*" = "-c import pytest_reportlog" ] || { echo "unexpected python call: $*" >&2; exit 2; }
+[ "$FAKE_REPORTLOG" = installed ]
+"""
+
 PYTEST_STEPS = [(SCHEDULED, "slow-tests", "Run slow tests", "--timeout-method=thread"), (NIGHTLY, "nightly-tests", "Run tests (fast + slow)", "log_level=warning")]
 MATRIX = {"mode": "asyncio", "pytest_flags": "", "test_timeout": 900}
 
 
-def run_pytest_step(tmp_path: Path, workflow: Path, job: str, name: str, pytest_args: str) -> tuple[subprocess.CompletedProcess, list[str] | None]:
+def run_pytest_step(tmp_path: Path, workflow: Path, job: str, name: str, pytest_args: str, *, reportlog: bool = True) -> tuple[subprocess.CompletedProcess, list[str] | None]:
     s = step(workflow, job, name)
     assert s["env"]["PYTEST_ARGS"] == "${{ inputs.pytest_args }}"
     argv = tmp_path / "argv"
-    env = {"PATH": f"{bin_dir(tmp_path, pytest=FAKE_PYTEST, uv=FAKE_UV)}:{os.environ['PATH']}", "FAKE_PYTEST_ARGV": str(argv), "PYTEST_ARGS": pytest_args}
+    path = bin_dir(tmp_path, pytest=FAKE_PYTEST, uv=FAKE_UV, python=FAKE_PYTHON)
+    env = {"PATH": f"{path}:{os.environ['PATH']}", "FAKE_PYTEST_ARGV": str(argv), "PYTEST_ARGS": pytest_args, "FAKE_REPORTLOG": "installed" if reportlog else "missing"}
     r = run_bash(render(s["run"], matrix=MATRIX), cwd=tmp_path, env=env)
     return r, argv.read_text().splitlines() if argv.exists() else None
 
@@ -418,6 +426,95 @@ def test_pytest_args_outside_the_allowlist_fail_before_pytest_runs(workflow, job
     assert "::error::pytest_args may only contain" in r.stdout
     assert "INJECTED" not in r.stdout + r.stderr
     assert argv is None
+
+
+# --- Per-test durations of the slow tests ------------------------------------------
+#
+# inspect_ai wraps each async test in a 300 s timeout per attempt and retries
+# live-provider tests up to 3 times, so a test can outlast the job's
+# --timeout. The slow-tests legs list their slowest phases in the log and
+# upload every phase's timing, but nothing else from the report log.
+
+DURATION_FLAGS = ["--durations=50", "--durations-min=1"]
+REPORT_LOG_FLAGS = ["--report-log=test-report-log.jsonl", "--report-log-exclude-logs-on-passed-tests"]
+
+
+def test_slow_tests_report_durations_and_write_a_report_log(tmp_path):
+    r, argv = run_pytest_step(tmp_path, SCHEDULED, "slow-tests", "Run slow tests", "")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert argv is not None
+    i = argv.index(DURATION_FLAGS[0])
+    assert argv[i : i + 4] == DURATION_FLAGS + REPORT_LOG_FLAGS
+    assert "::notice::" not in r.stdout
+
+
+def test_slow_tests_run_without_the_report_log_at_a_ref_that_lacks_the_plugin(tmp_path):
+    # inspect_ai locks pytest-reportlog since 0.3.259; an older tag still runs.
+    r, argv = run_pytest_step(tmp_path, SCHEDULED, "slow-tests", "Run slow tests", "", reportlog=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert argv is not None
+    i = argv.index(DURATION_FLAGS[0])
+    assert argv[i : i + 2] == DURATION_FLAGS
+    assert not any(a.startswith("--report-log") for a in argv), argv
+    assert "::notice::The reportlog plugin is not installed" in r.stdout
+
+
+def report(nodeid: str, when: str, outcome: str, duration: float, start: float, worker: str | None, longrepr=None, sections=()) -> dict:
+    return {"nodeid": nodeid, "when": when, "outcome": outcome, "duration": duration, "start": start, "stop": start + duration,
+            "worker_id": worker, "longrepr": longrepr, "sections": list(sections), "user_properties": [], "$report_type": "TestReport"}
+
+
+def utc(start: float) -> str:
+    return datetime.fromtimestamp(int(start), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_only_timing_fields_of_the_report_log_reach_the_artifact(tmp_path):
+    live = "tests/model/test_grok.py::test_grok_api[grok-4.5]"
+    killed = "tests/test_slow.py::test_killed"
+    start = 1796669345.56
+    lines = [json.dumps(d) for d in [
+        {"pytest_version": "8.4.2", "$report_type": "SessionStart"},
+        report(live, "setup", "passed", 0.0123, start, "gw4"),
+        report(live, "call", "failed", 612.34567, start + 1, "gw4", longrepr="TimeoutError SECRET-RESPONSE", sections=[["Captured stdout call", "SECRET-RESPONSE"]]),
+        report(live, "teardown", "passed", 0.5, start + 614, "gw4"),
+        # What xdist records for the test running when the timeout killed its worker.
+        report(killed, "???", "failed", 0, 0, None, longrepr="worker 'gw1' crashed while running 'tests/test_slow.py::test_killed'"),
+        {"message": "SECRET-RESPONSE", "$report_type": "WarningMessage"},
+        {"exitstatus": 1, "$report_type": "SessionFinish"},
+    ]]
+    lines.append('{"nodeid": "tests/test_cut.py::test_cut", "when')  # cut short when the run was stopped
+    (tmp_path / "test-report-log.jsonl").write_text("\n".join(lines))
+    s = step(SCHEDULED, "slow-tests", "Extract per-test durations")
+    r = run_bash(render(s["run"], matrix=MATRIX), cwd=tmp_path, env={})
+    assert r.returncode == 0, r.stdout + r.stderr
+    tsv = (tmp_path / "test-durations.tsv").read_text()
+    assert "SECRET" not in tsv
+    assert [row.split("\t") for row in tsv.splitlines()] == [
+        ["duration_s", "phase", "outcome", "worker", "start_utc", "nodeid"],
+        ["612.346", "call", "failed", "gw4", utc(start + 1), live],
+        ["0.5", "teardown", "passed", "gw4", utc(start + 614), live],
+        ["0.012", "setup", "passed", "gw4", utc(start), live],
+        ["0", "???", "failed", "", "", killed],
+    ]
+    assert "Wrote 4 phase timings to the test-durations-asyncio artifact." in r.stdout
+
+
+def test_no_report_log_extracts_nothing(tmp_path):
+    s = step(SCHEDULED, "slow-tests", "Extract per-test durations")
+    r = run_bash(render(s["run"], matrix=MATRIX), cwd=tmp_path, env={})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (tmp_path / "test-durations.tsv").exists()
+
+
+def test_the_durations_artifact_is_uploaded_after_a_failed_run_too():
+    names = [str(s.get("name", "")) for s in steps(SCHEDULED, "slow-tests")]
+    order = [next(i for i, n in enumerate(names) if n.startswith(prefix)) for prefix in ("Run slow tests", "Extract per-test durations", "Upload per-test durations")]
+    assert order == sorted(order), names
+    extract = step(SCHEDULED, "slow-tests", "Extract per-test durations")
+    upload = step(SCHEDULED, "slow-tests", "Upload per-test durations")
+    assert extract["if"] == upload["if"] == "${{ !cancelled() }}"
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    assert upload["with"] == {"name": "test-durations-${{ matrix.mode }}", "path": "test-durations.tsv", "if-no-files-found": "ignore"}
 
 
 def test_slow_tests_use_the_classic_compose_builder():
