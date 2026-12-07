@@ -417,8 +417,12 @@ jobs:
       # the job: one row per test phase, slowest first. A test that the
       # timeout killed shows as phase `???` with duration 0 (its worker
       # crashed). Nothing in a later run reads this artifact.
+      # Both durations steps are best effort (continue-on-error): a failure
+      # shows on the step but does not fail the leg, so it cannot raise the
+      # failure alert or hold back the tested SHA when the tests passed.
       - name: Extract per-test durations (${{ matrix.mode }})
         if: ${{ !cancelled() }}
+        continue-on-error: true
         run: |
           if [ ! -f test-report-log.jsonl ]; then
             echo "No report log was written, so there are no durations to extract."
@@ -437,6 +441,7 @@ jobs:
 
       - name: Upload per-test durations (${{ matrix.mode }})
         if: ${{ !cancelled() }}
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-durations-${{ matrix.mode }}

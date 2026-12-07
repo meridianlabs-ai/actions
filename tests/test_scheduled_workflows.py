@@ -471,12 +471,19 @@ def utc(start: float) -> str:
 def test_only_timing_fields_of_the_report_log_reach_the_artifact(tmp_path):
     live = "tests/model/test_grok.py::test_grok_api[grok-4.5]"
     killed = "tests/test_slow.py::test_killed"
+    passing = "tests/model/test_openai.py::test_openai_api"
+    quick = "tests/model/test_mistral.py::test_mistral_api"
+    skipped = "tests/model/test_meta.py::test_meta_api"
     start = 1796669345.56
     lines = [json.dumps(d) for d in [
         {"pytest_version": "8.4.2", "$report_type": "SessionStart"},
         report(live, "setup", "passed", 0.0123, start, "gw4"),
         report(live, "call", "failed", 612.34567, start + 1, "gw4", longrepr="TimeoutError SECRET-RESPONSE", sections=[["Captured stdout call", "SECRET-RESPONSE"]]),
         report(live, "teardown", "passed", 0.5, start + 614, "gw4"),
+        # Passing calls, 10 s before 2 s: numeric order, not lexical.
+        report(quick, "call", "passed", 2.0, start + 3, "gw2"),
+        report(passing, "call", "passed", 10.25, start + 2, "gw1"),
+        report(skipped, "setup", "skipped", 0.0009, start + 4, "gw3", longrepr=["tests/model/test_meta.py", 10, "Skipped: no META_API_KEY"]),
         # What xdist records for the test running when the timeout killed its worker.
         report(killed, "???", "failed", 0, 0, None, longrepr="worker 'gw1' crashed while running 'tests/test_slow.py::test_killed'"),
         {"message": "SECRET-RESPONSE", "$report_type": "WarningMessage"},
@@ -492,11 +499,14 @@ def test_only_timing_fields_of_the_report_log_reach_the_artifact(tmp_path):
     assert [row.split("\t") for row in tsv.splitlines()] == [
         ["duration_s", "phase", "outcome", "worker", "start_utc", "nodeid"],
         ["612.346", "call", "failed", "gw4", utc(start + 1), live],
+        ["10.25", "call", "passed", "gw1", utc(start + 2), passing],
+        ["2", "call", "passed", "gw2", utc(start + 3), quick],
         ["0.5", "teardown", "passed", "gw4", utc(start + 614), live],
         ["0.012", "setup", "passed", "gw4", utc(start), live],
+        ["0.001", "setup", "skipped", "gw3", utc(start + 4), skipped],
         ["0", "???", "failed", "", "", killed],
     ]
-    assert "Wrote 4 phase timings to the test-durations-asyncio artifact." in r.stdout
+    assert "Wrote 7 phase timings to the test-durations-asyncio artifact." in r.stdout
 
 
 def test_no_report_log_extracts_nothing(tmp_path):
@@ -506,13 +516,17 @@ def test_no_report_log_extracts_nothing(tmp_path):
     assert not (tmp_path / "test-durations.tsv").exists()
 
 
-def test_the_durations_artifact_is_uploaded_after_a_failed_run_too():
+def test_the_durations_artifact_is_uploaded_after_a_failed_run_too_and_cannot_fail_the_leg():
     names = [str(s.get("name", "")) for s in steps(SCHEDULED, "slow-tests")]
     order = [next(i for i, n in enumerate(names) if n.startswith(prefix)) for prefix in ("Run slow tests", "Extract per-test durations", "Upload per-test durations")]
     assert order == sorted(order), names
     extract = step(SCHEDULED, "slow-tests", "Extract per-test durations")
     upload = step(SCHEDULED, "slow-tests", "Upload per-test durations")
     assert extract["if"] == upload["if"] == "${{ !cancelled() }}"
+    # A durations failure must not read as a test failure in the report job;
+    # a pytest failure still fails the leg.
+    assert extract["continue-on-error"] is True and upload["continue-on-error"] is True
+    assert "continue-on-error" not in step(SCHEDULED, "slow-tests", "Run slow tests")
     assert upload["uses"].startswith("actions/upload-artifact@")
     assert upload["with"] == {"name": "test-durations-${{ matrix.mode }}", "path": "test-durations.tsv", "if-no-files-found": "ignore"}
 
