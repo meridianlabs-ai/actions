@@ -420,9 +420,13 @@ jobs:
       # Both durations steps are best effort (continue-on-error): a failure
       # shows on the step but does not fail the leg, so it cannot raise the
       # failure alert or hold back the tested SHA when the tests passed.
+      # `shell: bash` adds pipefail (the default shell has none), so a jq
+      # failure fails this step, and the table is renamed into place only
+      # when it is complete, so a partial one is never uploaded.
       - name: Extract per-test durations (${{ matrix.mode }})
         if: ${{ !cancelled() }}
         continue-on-error: true
+        shell: bash
         run: |
           if [ ! -f test-report-log.jsonl ]; then
             echo "No report log was written, so there are no durations to extract."
@@ -436,7 +440,8 @@ jobs:
                        (if (.start // 0) > 0 then (.start | floor | todate) else "" end), .nodeid]
                     | @tsv' test-report-log.jsonl \
               | sort -t $'\t' -k1,1gr
-          } > test-durations.tsv
+          } > test-durations.tsv.part
+          mv test-durations.tsv.part test-durations.tsv
           echo "Wrote $(($(wc -l < test-durations.tsv) - 1)) phase timings to the test-durations-${{ matrix.mode }} artifact."
 
       - name: Upload per-test durations (${{ matrix.mode }})

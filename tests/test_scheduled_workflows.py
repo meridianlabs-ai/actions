@@ -509,6 +509,24 @@ def test_only_timing_fields_of_the_report_log_reach_the_artifact(tmp_path):
     assert "Wrote 7 phase timings to the test-durations-asyncio artifact." in r.stdout
 
 
+FAILING_JQ = """#!/usr/bin/env bash
+# Write part of a table, then fail as jq does on an error.
+printf '1.0\\tcall\\tpassed\\tgw0\\t\\ttests/test_x.py::test_partial\\n'
+exit 5
+"""
+
+
+def test_a_failed_extraction_fails_the_step_and_leaves_no_table(tmp_path):
+    s = step(SCHEDULED, "slow-tests", "Extract per-test durations")
+    # GitHub runs `shell: bash` as `bash --noprofile --norc -eo pipefail`, as
+    # run_bash does; the default shell (`bash -e`) would let sort hide jq's exit.
+    assert s["shell"] == "bash"
+    (tmp_path / "test-report-log.jsonl").write_text("{}\n")
+    r = run_bash(render(s["run"], matrix=MATRIX), cwd=tmp_path, env={"PATH": f"{bin_dir(tmp_path, jq=FAILING_JQ)}:{os.environ['PATH']}"})
+    assert r.returncode != 0
+    assert not (tmp_path / "test-durations.tsv").exists()
+
+
 def test_no_report_log_extracts_nothing(tmp_path):
     s = step(SCHEDULED, "slow-tests", "Extract per-test durations")
     r = run_bash(render(s["run"], matrix=MATRIX), cwd=tmp_path, env={})
