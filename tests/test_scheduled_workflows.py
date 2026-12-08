@@ -556,6 +556,44 @@ def test_slow_tests_use_the_classic_compose_builder():
     assert step(SCHEDULED, "slow-tests", "Run slow tests")["env"]["COMPOSE_BAKE"] == "false"
 
 
+FAKE_DOCKER = """#!/usr/bin/env bash
+# Record the argument vector docker would have received, one per line.
+printf '%s\\n' "$@" > "$FAKE_DOCKER_ARGV"
+"""
+PROXY_COMPOSE = "tests/test_helpers/litellm_proxy/compose.yaml"
+
+
+def run_pull_step(tmp_path: Path) -> tuple[subprocess.CompletedProcess, list[str] | None]:
+    argv = tmp_path / "docker-argv"
+    path = bin_dir(tmp_path, docker=FAKE_DOCKER)
+    s = step(SCHEDULED, "slow-tests", "Pull the litellm-proxy test images")
+    r = run_bash(s["run"], cwd=tmp_path, env={"PATH": f"{path}:{os.environ['PATH']}", "FAKE_DOCKER_ARGV": str(argv)})
+    return r, argv.read_text().splitlines() if argv.exists() else None
+
+
+def test_slow_tests_pull_the_proxy_images_the_tested_commit_pins(tmp_path):
+    # inspect_ai's litellm-proxy tests skip when their images are absent.
+    (tmp_path / PROXY_COMPOSE).parent.mkdir(parents=True)
+    (tmp_path / PROXY_COMPOSE).write_text("services: {}\n")
+    r, argv = run_pull_step(tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert argv == ["compose", "-f", PROXY_COMPOSE, "pull"]
+
+
+def test_slow_tests_pull_nothing_at_a_ref_that_pins_no_proxy_images(tmp_path):
+    r, argv = run_pull_step(tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert argv is None
+    assert "::notice::This inspect_ai commit pins no litellm-proxy test images" in r.stdout
+
+
+def test_the_proxy_images_are_pulled_before_the_tests_by_a_step_without_keys():
+    names = [str(s.get("name", "")) for s in steps(SCHEDULED, "slow-tests")]
+    pull = next(i for i, n in enumerate(names) if n.startswith("Pull the litellm-proxy test images"))
+    assert pull < next(i for i, n in enumerate(names) if n.startswith("Run slow tests"))
+    assert "env" not in steps(SCHEDULED, "slow-tests")[pull]
+
+
 def test_static_analysis_runs_without_the_retired_tool_support_directory(tmp_path):
     checkout = tmp_path / "inspect_ai"
     checkout.mkdir()

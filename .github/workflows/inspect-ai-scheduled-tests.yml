@@ -358,6 +358,20 @@ jobs:
           actions-cache: none
           also-install-without-deps: ./tests/test_package
 
+      # inspect_ai's litellm-proxy tests run a LiteLLM proxy in Docker and
+      # skip when its image is absent; they never pull it. The compose file
+      # pins the images by digest, and the live tests hand provider keys to
+      # the proxy container. A commit from before the file has no pin, so its
+      # proxy tests skip.
+      - name: Pull the litellm-proxy test images
+        run: |
+          compose=tests/test_helpers/litellm_proxy/compose.yaml
+          if [ -f "$compose" ]; then
+            docker compose -f "$compose" pull
+          else
+            echo "::notice::This inspect_ai commit pins no litellm-proxy test images, so its litellm-proxy Docker tests skip."
+          fi
+
       - name: Run slow tests (${{ matrix.mode }})
         timeout-minutes: 180
         env:
