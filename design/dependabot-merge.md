@@ -154,15 +154,20 @@ use, so a workflow on any other branch can't read it. The App ID is the
 environment variable `DEPENDABOT_MERGER_APP_ID`. To revoke the job's access,
 delete the App's private key or uninstall the App.
 
-**The job installs nothing.** The job that holds the key checks out this
-repo, sets up Python 3.12 and runs `dependabot_merge.py` with `python3 -I`.
+**The job installs nothing.** The job that holds the key checks out this repo
+and runs `dependabot_merge.py` on the runner's own `python3`, with `-I -S`: no
+`PYTHON*` environment variables, no user site-packages, and no `site` module,
+so no `.pth` file in the runner's site-packages runs. The step fails if that
+Python is older than 3.11. The job does not use `setup-python`, because that
+action can fetch pip from the package index when its tool cache misses.
+
 The script uses only Python's standard library: it reads the policy with
 `tomllib` and parses each commit's `updated-dependencies` block itself. No
 `uv sync`, no `pip install`, no Actions cache. So no third-party package runs
 where the key is, and the job meets the write-credential rule in `AGENTS.md`
 with no exception. `tests/test_dependabot_merge.py` checks both: the job's
-steps and the script's imports. pytest and PyYAML in `uv.lock` run only in
-`tests.yml`, which never sees the key.
+steps and every import in the script. pytest and PyYAML in `uv.lock` run only
+in `tests.yml`, which never sees the key.
 
 **Dry mode limits the workflow, not the key.** Without `--live` the script
 writes nothing, and the workflow mints a read-only token. The key itself can
@@ -195,8 +200,10 @@ adds `dependabot-merge.yml` merges:
 
 1. Create the environment `dependabot-merger` and limit its deployment
    branches to `main`. Do this first. If the workflow merges before the
-   environment exists, its first scheduled run creates the environment with
-   no branch rule, and any branch could then read the key.
+   environment exists, its first scheduled run creates the environment with no
+   branch rule and no secret. That run has no key to read, but the environment
+   now looks set up: an admin who adds the key to it in step 2 without adding
+   the `main`-only rule lets a workflow on any branch read the key.
 2. Add the secret `DEPENDABOT_MERGER_PRIVATE_KEY` to that environment.
 3. Add the variable `DEPENDABOT_MERGER_APP_ID` to that environment.
 4. Delete the local `.pem`. A backup copy goes in 1Password, never in Slack

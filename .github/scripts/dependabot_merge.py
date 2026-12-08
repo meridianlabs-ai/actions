@@ -58,10 +58,13 @@ BUMPS = {
 # Check-run conclusions GitHub counts as passing for a required check.
 PASSING = frozenset({"success", "neutral", "skipped"})
 BRANCH_RE = re.compile(r"dependabot/([^/]+)/")
-METADATA_RE = re.compile(r"^---\nupdated-dependencies:\n(.*?)^\.\.\.$", re.M | re.S)
+METADATA_RE = re.compile(r"^---\nupdated-dependencies:\n(.*?)\n\.\.\.$", re.M | re.S)
 # One `key: value` line of an `updated-dependencies` entry; "- " starts an entry.
 FIELD_RE = re.compile(r"(- |  )([a-z][a-z-]*): (\S.*)")
-PLAIN_RE = re.compile(r"[\w.:/+-]+")
+# A plain value ends in no colon: YAML would read `name:` as a key.
+PLAIN_RE = re.compile(r"[\w.:/+-]*[\w./+-]")
+SINGLE_QUOTED_RE = re.compile(r"'(?:[^']|'')*'")
+DOUBLE_QUOTED_RE = re.compile(r'"[^"\\]*"')
 
 log_lines: list[str] = []
 
@@ -132,10 +135,10 @@ def scalar(text: str) -> str | None:
     """A YAML scalar as Dependabot writes one: plain with no space or YAML
     indicator, single-quoted, or double-quoted with no escapes. None for
     anything else."""
-    if text[0] == "'":
-        return text[1:-1].replace("''", "'") if len(text) > 1 and text[-1] == "'" else None
-    if text[0] == '"':
-        return text[1:-1] if len(text) > 1 and text[-1] == '"' and "\\" not in text else None
+    if SINGLE_QUOTED_RE.fullmatch(text):
+        return text[1:-1].replace("''", "'")
+    if DOUBLE_QUOTED_RE.fullmatch(text):
+        return text[1:-1]
     return text if PLAIN_RE.fullmatch(text) else None
 
 
@@ -143,18 +146,19 @@ def updated_dependencies(message: str) -> list[dict] | None:
     """The `updated-dependencies` entries of a Dependabot commit message, or
     None unless the message has exactly one such block and every line of it
     is a `key: value` field as Dependabot writes it, each entry naming its
-    dependency once."""
+    dependency once, by a name that is not empty. Lines split on "\\n" alone:
+    splitlines() would also split on characters YAML reads inside a line."""
     blocks = METADATA_RE.findall(message)
     if len(blocks) != 1:
         return None
-    fields = [FIELD_RE.fullmatch(line) for line in blocks[0].splitlines()]
+    fields = [FIELD_RE.fullmatch(line) for line in blocks[0].split("\n")]
     if not fields or None in fields or fields[0][1] != "- ":
         return None
     starts = [i for i, f in enumerate(fields) if f[1] == "- "]
     entries = [fields[a:b] for a, b in zip(starts, [*starts[1:], len(fields)])]
     deps = [{f[2]: scalar(f[3]) for f in entry} for entry in entries]
     valid = all(
-        len(dep) == len(entry) and None not in dep.values() and "dependency-name" in dep
+        len(dep) == len(entry) and None not in dep.values() and dep.get("dependency-name")
         for dep, entry in zip(deps, entries)
     )
     return deps if valid else None

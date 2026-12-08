@@ -67,11 +67,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
 
+      # The runner's own Python, with no site hooks: setup-python can fetch
+      # pip from the package index, and this job holds the key. tomllib
+      # needs 3.11.
       - name: Merge
         env:
           GH_TOKEN: ${{ steps.mint.outputs.token }}
-        run: python3 -I .github/scripts/dependabot_merge.py
+        run: |
+          python3 -I -S -c 'import sys; sys.version_info >= (3, 11) or sys.exit(f"Python {sys.version} is older than 3.11")'
+          python3 -I -S .github/scripts/dependabot_merge.py

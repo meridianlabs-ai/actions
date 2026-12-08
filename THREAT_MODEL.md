@@ -238,10 +238,11 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   repository setting). An admin creates the environment with that branch
   policy before the workflow merges. Otherwise the first scheduled run
   creates the environment with no branch policy.
-- The Dependabot merge job runs only Python's standard library and installs
-  no package, so no third-party code runs with the App key. It meets the
-  write-credential rule in `AGENTS.md` with no exception
-  (`tests/test_dependabot_merge.py`).
+- The Dependabot merge job runs only Python's standard library, on the
+  runner's own `python3` with `-I -S`, so no site hook runs. It installs no
+  package and does not use `setup-python`, which can fetch pip. So no
+  third-party code runs with the App key. It meets the write-credential rule
+  in `AGENTS.md` with no exception (`tests/test_dependabot_merge.py`).
 - Dry mode limits the merge workflow, not the App key. While the workflow
   runs dry it mints a read-only token, but the key can mint a write token
   for every repository the App is installed on.

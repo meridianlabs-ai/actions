@@ -8,9 +8,11 @@ Every `gh` call goes through the module's `gh()`, so the tests stand in a fake
 for it. Run with `python3 -m pytest` from the repo root.
 """
 
+import ast
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -179,6 +181,18 @@ def test_updated_dependencies_reads_quoted_values():
         # A quoted value that is not closed, or has an escape.
         ("- dependency-name: pandas", "- dependency-name: 'pandas"),
         ("- dependency-name: pandas", '- dependency-name: "pan\\u0064as"'),
+        # A quote that a comment, or an unpaired quote inside, would close.
+        ("- dependency-name: pandas", "- dependency-name: 'pandas' # it'"),
+        ("- dependency-name: pandas", "- dependency-name: 'fo'o'"),
+        ("- dependency-name: pandas", '- dependency-name: "pandas" # "x"'),
+        # A plain value YAML would read as a key.
+        ("- dependency-name: pandas", "- dependency-name: pandas:"),
+        # An empty name.
+        ("- dependency-name: pandas", "- dependency-name: ''"),
+        ("- dependency-name: pandas", '- dependency-name: ""'),
+        # A form feed between two fields: splitlines() would split there.
+        ("  dependency-version: 3.1.1\n", "  dependency-version: 3.1.1\f"),
+        ("  dependency-version: 3.1.1\n", "  dependency-version: '3.1.1'\f"),
         # The block must start with an entry.
         ("updated-dependencies:\n- dependency-name: pandas", "updated-dependencies:\n  dependency-name: pandas"),
     ],
@@ -606,9 +620,22 @@ def test_one_failed_pr_does_not_stop_the_others(fake):
 WORKFLOW_TEXT = WORKFLOW.read_text()
 
 
+MERGE_RUN = [s for s in yaml.safe_load(WORKFLOW_TEXT)["jobs"]["merge"]["steps"] if "run" in s]
+
+
 def test_workflow_runs_dry():
     assert "--live" not in WORKFLOW_TEXT.split("name: Merge", 1)[1]
-    assert re.search(r"^\s+run: python3 -I \.github/scripts/dependabot_merge\.py$", WORKFLOW_TEXT, re.M)
+    assert re.search(r"^\s+python3 -I -S \.github/scripts/dependabot_merge\.py$", WORKFLOW_TEXT, re.M)
+
+
+@pytest.mark.parametrize("minimum, ok", [("(3, 11)", True), ("(99, 0)", False)])
+def test_workflow_refuses_a_python_without_tomllib(minimum, ok):
+    # The job runs the runner's own python3, so it checks the version first.
+    check = MERGE_RUN[0]["run"].splitlines()[0]
+    assert "(3, 11)" in check
+    result = subprocess.run(["bash", "-c", check.replace("(3, 11)", minimum)], capture_output=True, text=True)
+    assert (result.returncode == 0) == ok
+    assert ok or "is older than 3.11" in result.stderr
 
 
 def test_workflow_installs_no_packages():
@@ -616,13 +643,20 @@ def test_workflow_installs_no_packages():
     # library alone: no package manager, no project install, no cache.
     steps = yaml.safe_load(WORKFLOW_TEXT)["jobs"]["merge"]["steps"]
     uses = [s["uses"].split("@")[0] for s in steps if "uses" in s]
-    assert uses == ["actions/create-github-app-token", "actions/checkout", "actions/setup-python"]
+    # setup-python can fetch pip from the package index on a tool-cache miss.
+    assert uses == ["actions/create-github-app-token", "actions/checkout"]
     runs = [s["run"] for s in steps if "run" in s]
-    assert runs == ["python3 -I .github/scripts/dependabot_merge.py"]
+    # -S: no site hooks, so no .pth file in the runner's site-packages runs.
+    commands = [line for run in runs for line in run.splitlines()]
+    assert commands and all(c.startswith("python3 -I -S ") for c in commands)
     assert not any("cache" in (s.get("with") or {}) for s in steps)
     assert not re.search(r"\b(uv|pip|npm|poetry)\b", "\n".join(runs))
-    imports = set(re.findall(r"^(?:import|from) (\w+)", SCRIPT.read_text(), re.M))
-    assert "tomllib" in imports and imports <= sys.stdlib_module_names
+    tree = ast.parse(SCRIPT.read_text())
+    imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    imported |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    assert all(n.level == 0 for n in ast.walk(tree) if isinstance(n, ast.ImportFrom))
+    top = {name.split(".")[0] for name in imported}
+    assert "tomllib" in top and top <= sys.stdlib_module_names
 
 
 def test_workflow_token_is_read_only_while_dry():
