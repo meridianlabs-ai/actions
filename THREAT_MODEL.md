@@ -235,9 +235,18 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `dependabot-merger` environment, which only `main` may use, and it is the
   job's only secret. A run on any other branch cannot read it
   (`tests/test_dependabot_merge.py`; the environment's branch policy is a
-  repository setting).
+  repository setting). An admin creates the environment with that branch
+  policy before the workflow merges. Otherwise the first scheduled run
+  creates the environment with no branch policy.
+- The Dependabot merge job runs only Python's standard library and installs
+  no package, so no third-party code runs with the App key. It meets the
+  write-credential rule in `AGENTS.md` with no exception
+  (`tests/test_dependabot_merge.py`).
+- Dry mode limits the merge workflow, not the App key. While the workflow
+  runs dry it mints a read-only token, but the key can mint a write token
+  for every repository the App is installed on.
 - The Dependabot merge job approves and merges only what the policy in
-  `.github/dependabot-merge-policy.yml` allows, pinned to the head commit
+  `.github/dependabot-merge-policy.toml` allows, pinned to the head commit
   it checked. It merges only once the repository's required checks pass,
   itself or through auto-merge (`tests/test_dependabot_merge.py`).
 
@@ -246,8 +255,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 - The merge job's App has no Workflows permission, so it cannot merge a
   change under `.github/workflows/`, and the policy leaves out GitHub
   Actions updates.
-- The App is never installed on this repository: the job would then merge
-  bumps of the code it runs with its own token.
+- The App is never installed on this repository, which holds the job, its
+  policy and its key.
 
 ## Adding or changing a workflow here
 

@@ -16,7 +16,7 @@ is left alone when:
   - anyone but Dependabot pushed to its branch, by the branch's activity
     record, or its head moved while the job read it;
   - the App already approved its current head and auto-merge is on;
-  - the policy file (.github/dependabot-merge-policy.yml) does not allow
+  - the policy file (.github/dependabot-merge-policy.toml) does not allow
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
     block of the commit messages, and a package in `always_ask` never
@@ -31,6 +31,8 @@ The job never updates a branch and does nothing about a failed check.
 
 Without `--live` (the default) the job writes nothing: it logs every
 decision and every write it would make. Every write goes through `write()`.
+
+The job runs with the App's key, so it uses only the standard library.
 """
 
 import argparse
@@ -39,16 +41,15 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
 DEPENDABOT = "dependabot[bot]"
 APP_BOT = "meridian-dependabot-merger[bot]"
 OPT_OUT_LABEL = "no-auto-merge"
-POLICY_PATH = Path(__file__).resolve().parents[1] / "dependabot-merge-policy.yml"
+POLICY_PATH = Path(__file__).resolve().parents[1] / "dependabot-merge-policy.toml"
 BUMPS = {
     "version-update:semver-patch": "patch",
     "version-update:semver-minor": "minor",
@@ -57,7 +58,10 @@ BUMPS = {
 # Check-run conclusions GitHub counts as passing for a required check.
 PASSING = frozenset({"success", "neutral", "skipped"})
 BRANCH_RE = re.compile(r"dependabot/([^/]+)/")
-METADATA_RE = re.compile(r"^---\n(updated-dependencies:\n.*?)^\.\.\.$", re.M | re.S)
+METADATA_RE = re.compile(r"^---\nupdated-dependencies:\n(.*?)^\.\.\.$", re.M | re.S)
+# One `key: value` line of an `updated-dependencies` entry; "- " starts an entry.
+FIELD_RE = re.compile(r"(- |  )([a-z][a-z-]*): (\S.*)")
+PLAIN_RE = re.compile(r"[\w.:/+-]+")
 
 log_lines: list[str] = []
 
@@ -107,10 +111,10 @@ def normalized(name: str) -> str:
 
 
 def load_policy(text: str) -> Policy:
-    data = yaml.safe_load(text)
-    if not isinstance(data, dict) or set(data) != {"allow", "always_ask"}:
+    data = tomllib.loads(text)
+    if set(data) != {"allow", "always_ask"}:
         raise ValueError("policy: the keys must be allow and always_ask")
-    allow, always_ask = data["allow"] or {}, data["always_ask"] or []
+    allow, always_ask = data["allow"], data["always_ask"]
     if not isinstance(allow, dict) or not all(map(is_str_list, allow.values())):
         raise ValueError("policy: allow must map each dependency type to a list of bump types")
     if not is_str_list(always_ask):
@@ -124,11 +128,36 @@ def load_policy(text: str) -> Policy:
     )
 
 
+def scalar(text: str) -> str | None:
+    """A YAML scalar as Dependabot writes one: plain with no space or YAML
+    indicator, single-quoted, or double-quoted with no escapes. None for
+    anything else."""
+    if text[0] == "'":
+        return text[1:-1].replace("''", "'") if len(text) > 1 and text[-1] == "'" else None
+    if text[0] == '"':
+        return text[1:-1] if len(text) > 1 and text[-1] == '"' and "\\" not in text else None
+    return text if PLAIN_RE.fullmatch(text) else None
+
+
 def updated_dependencies(message: str) -> list[dict] | None:
     """The `updated-dependencies` entries of a Dependabot commit message, or
-    None unless the message has exactly one such block."""
+    None unless the message has exactly one such block and every line of it
+    is a `key: value` field as Dependabot writes it, each entry naming its
+    dependency once."""
     blocks = METADATA_RE.findall(message)
-    return yaml.safe_load(blocks[0])["updated-dependencies"] if len(blocks) == 1 else None
+    if len(blocks) != 1:
+        return None
+    fields = [FIELD_RE.fullmatch(line) for line in blocks[0].splitlines()]
+    if not fields or None in fields or fields[0][1] != "- ":
+        return None
+    starts = [i for i, f in enumerate(fields) if f[1] == "- "]
+    entries = [fields[a:b] for a, b in zip(starts, [*starts[1:], len(fields)])]
+    deps = [{f[2]: scalar(f[3]) for f in entry} for entry in entries]
+    valid = all(
+        len(dep) == len(entry) and None not in dep.values() and "dependency-name" in dep
+        for dep, entry in zip(deps, entries)
+    )
+    return deps if valid else None
 
 
 def pushed_only_by_dependabot(activity: list[dict], sha: str) -> bool:
@@ -178,7 +207,7 @@ def skip_reason(
         return f"no dependency type in branch {pr['head']['ref']}"
     blocks = [updated_dependencies(c["commit"]["message"]) for c in commits]
     if None in blocks:
-        return "a commit has no updated-dependencies block"
+        return "a commit has no readable updated-dependencies block"
     reasons = [
         reason
         for block in blocks

@@ -75,7 +75,7 @@ scripts. Caller examples are in each `action.yml` header comment.
 
 ### Dependabot Merge
 
-Every hour, approves and merges the Dependabot version bumps that `.github/dependabot-merge-policy.yml` allows, in every repository the GitHub App `meridian-dependabot-merger` is installed on, once their required checks pass.
+Every hour, approves and merges the Dependabot version bumps that `.github/dependabot-merge-policy.toml` allows, in every repository the GitHub App `meridian-dependabot-merger` is installed on, once their required checks pass.
 
 - **File**: `.github/workflows/dependabot-merge.yml`, with the rules in `.github/scripts/dependabot_merge.py`
 - **Design**: [design/dependabot-merge.md](design/dependabot-merge.md)

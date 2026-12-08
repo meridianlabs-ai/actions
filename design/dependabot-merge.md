@@ -97,6 +97,9 @@ logs a failing merge call (see below).
 - It carries the `no-auto-merge` label.
 - The App has already approved its current head and auto-merge is on.
 - The merge policy doesn't allow every package it updates.
+- A commit message has no `updated-dependencies` block, or the job can't
+  read one line of it. The job reads only the plain and quoted `key: value`
+  lines that Dependabot writes, so anything else leaves the PR for a person.
 
 Running the job twice does no harm. A PR the App has already approved at its
 current head, with auto-merge on, is left as it is. With auto-merge off, the
@@ -151,9 +154,24 @@ use, so a workflow on any other branch can't read it. The App ID is the
 environment variable `DEPENDABOT_MERGER_APP_ID`. To revoke the job's access,
 delete the App's private key or uninstall the App.
 
-**Never install the App on actions.** The job's own dependencies live here
-(PyYAML, from `uv.lock`), so it would approve and merge bumps of the code it
-runs with that token.
+**The job installs nothing.** The job that holds the key checks out this
+repo, sets up Python 3.12 and runs `dependabot_merge.py` with `python3 -I`.
+The script uses only Python's standard library: it reads the policy with
+`tomllib` and parses each commit's `updated-dependencies` block itself. No
+`uv sync`, no `pip install`, no Actions cache. So no third-party package runs
+where the key is, and the job meets the write-credential rule in `AGENTS.md`
+with no exception. `tests/test_dependabot_merge.py` checks both: the job's
+steps and the script's imports. pytest and PyYAML in `uv.lock` run only in
+`tests.yml`, which never sees the key.
+
+**Dry mode limits the workflow, not the key.** Without `--live` the script
+writes nothing, and the workflow mints a read-only token. The key itself can
+still mint a write token for every repo the App is installed on. Anyone who
+can run code in the `dependabot-merger` environment on `main` can do that,
+dry or live. So the key gets the same care in dry mode as in live mode.
+
+**Never install the App on actions.** This repo holds the job, its policy
+and its key, so every change here waits for a person.
 
 ### Creating the App
 
@@ -168,37 +186,59 @@ A Meridian org owner does this once:
 2. Note the App ID, and generate a private key.
 3. Install the App on the participating repos only, with **Only select
    repositories**.
-4. In actions, create the environment `dependabot-merger`, limit its
-   deployment branches to `main`, and add the secret and variable named under
-   [The key](#identity-and-credentials).
-5. Delete the local `.pem`. A backup copy goes in 1Password, never in Slack
+4. Don't add the App to any ruleset's bypass list.
+
+### Setting up actions
+
+A repo admin of actions does these steps in this order, before the PR that
+adds `dependabot-merge.yml` merges:
+
+1. Create the environment `dependabot-merger` and limit its deployment
+   branches to `main`. Do this first. If the workflow merges before the
+   environment exists, its first scheduled run creates the environment with
+   no branch rule, and any branch could then read the key.
+2. Add the secret `DEPENDABOT_MERGER_PRIVATE_KEY` to that environment.
+3. Add the variable `DEPENDABOT_MERGER_APP_ID` to that environment.
+4. Delete the local `.pem`. A backup copy goes in 1Password, never in Slack
    or email.
-6. Don't add the App to any ruleset's bypass list.
+
+### Cutover from agents
+
+The agents copy runs live at minute 41 of each hour, the same minute as this
+one. Only one copy may write at a time, so the cutover goes in this order:
+
+1. Turn off the agents workflow.
+2. Let the agents run that is in progress at :41, if any, finish.
+3. Merge the PR here that adds `--live` and the two write permissions
+   (**Live mode**, under [Rollout](#rollout)).
+4. If the cutover used a new private key, delete the old key from the App.
 
 ## Merge policy
 
-The policy file, `.github/dependabot-merge-policy.yml`, sets which bump types
+The policy file, `.github/dependabot-merge-policy.toml`, sets which bump types
 may merge for each dependency type, and lists packages that always wait for a
 person:
 
-```yaml
+```toml
 # Which Dependabot bumps the job may auto-merge.
-# A dependency type left out here never auto-merges.
-allow:
-  uv:             [patch, minor, major]
-  pip:            [patch, minor, major]
-  npm_and_yarn:   [patch, minor, major]
-  # github_actions waits for a person until the App has Workflows: write.
-  # github_actions: [patch, minor, major]
+# The job reads this file with Python's tomllib.
 
 # Packages that always wait for a person, whatever the bump.
 # Covers packages Dependabot names, not others a lockfile update moves with them.
-always_ask: []
+always_ask = []
+
+# A dependency type left out here never auto-merges.
+[allow]
+uv           = ["patch", "minor", "major"]
+pip          = ["patch", "minor", "major"]
+npm_and_yarn = ["patch", "minor", "major"]
+# github_actions waits for a person until the App has Workflows: write.
+# github_actions = ["patch", "minor", "major"]
 ```
 
 Every bump type merges for Python and npm. To make major bumps wait for a
-person in every repo, change `[patch, minor, major]` to `[patch, minor]`. To
-hold back one package, add its name to `always_ask`.
+person in every repo, change `["patch", "minor", "major"]` to
+`["patch", "minor"]`. To hold back one package, add its name to `always_ask`.
 
 **How the job reads a PR.** The dependency type comes from Dependabot's branch
 name, such as `dependabot/uv/...`. The bump type comes from the

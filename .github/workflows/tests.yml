@@ -25,7 +25,7 @@ name: tests
       - ".github/workflows/build-python-dist.yml"
       - ".github/workflows/dependabot-merge.yml"
       - ".github/scripts/**"
-      - ".github/dependabot-merge-policy.yml"
+      - ".github/dependabot-merge-policy.toml"
       - "setup-uv/**"
       - "install-python-dependencies/**"
       - "slack-approval-ping/**"
