@@ -1,7 +1,9 @@
 # Dependabot merge job
 
-Status: accepted (Eric, 2026-11-10). Implemented in the same PR as this
-document. The job runs live: it makes the writes the policy allows.
+Status: accepted (Eric, 2026-11-10). The job moved here from
+meridianlabs-ai/agents, where it runs live. This copy runs dry and writes
+nothing until the agents copy is turned off. [Rollout](#rollout), under
+**Live mode**, says how it goes live.
 
 ## Goal
 
@@ -19,7 +21,7 @@ and inspect_ai on UKGovernmentBEIS.
 ```mermaid
 flowchart LR
     D[Dependabot<br/><i>opens version-bump PRs</i>]
-    subgraph agents [agents repo]
+    subgraph actions [actions repo]
         J[Scheduled job<br/><i>hourly, holds the App key</i>]
     end
     T[GitHub token exchange<br/><i>JWT in, 1-hour token out</i>]
@@ -149,7 +151,7 @@ use, so a workflow on any other branch can't read it. The App ID is the
 environment variable `DEPENDABOT_MERGER_APP_ID`. To revoke the job's access,
 delete the App's private key or uninstall the App.
 
-**Never install the App on agents.** The job's own dependencies live here
+**Never install the App on actions.** The job's own dependencies live here
 (PyYAML, from `uv.lock`), so it would approve and merge bumps of the code it
 runs with that token.
 
@@ -160,13 +162,13 @@ A Meridian org owner does this once:
 1. Create the App at
    `https://github.com/organizations/meridianlabs-ai/settings/apps/new`:
    name `meridian-dependabot-merger`, homepage
-   `https://github.com/meridianlabs-ai/agents`, webhook **Active** unchecked,
+   `https://github.com/meridianlabs-ai/actions`, webhook **Active** unchecked,
    the repository permissions in the table above and nothing else,
    installable **Only on this account**.
 2. Note the App ID, and generate a private key.
 3. Install the App on the participating repos only, with **Only select
    repositories**.
-4. In agents, create the environment `dependabot-merger`, limit its
+4. In actions, create the environment `dependabot-merger`, limit its
    deployment branches to `main`, and add the secret and variable named under
    [The key](#identity-and-credentials).
 5. Delete the local `.pem`. A backup copy goes in 1Password, never in Slack
@@ -248,7 +250,9 @@ flowchart TD
 **Live mode**: the workflow's run step passes `--live`, and the token is
 minted with `permission-pull-requests: write` and
 `permission-contents: write`. Without `--live` the script writes nothing: it
-logs every write it would make.
+logs every write it would make. This copy runs without `--live` until the
+agents copy of the workflow is turned off. Then one reviewed change adds
+`--live` and the two write permissions.
 
 "Require branches to be up to date" must stay off in participating repos, and
 the job skips a repo that turns it on in a ruleset. With it on, every merge

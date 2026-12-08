@@ -125,6 +125,13 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 - **Release notes are contributor text.** The announce action reads notes
   assembled from merged commit subjects in the calling repo and treats them
   as untrusted when it builds Slack mrkdwn.
+- **Dependabot's PRs are untrusted beyond the facts the merge job
+  checks.** The Dependabot merge job (`dependabot-merge.yml`) acts on every
+  repository the GitHub App `meridian-dependabot-merger` is installed on.
+  It trusts that App and accounts with write access. It reads a PR's
+  author, branch name, commit messages, push record and checks, and trusts
+  nothing else in the PR's content. Its rules are in
+  [`design/dependabot-merge.md`](design/dependabot-merge.md).
 - **Upstream `main` is trusted.** The scheduled suites run upstream
   `inspect_ai` and `inspect_swe` code unpinned with the provider keys the
   tests need; Meridian maintains those repositories, so a compromise there
@@ -224,6 +231,23 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   control). The checks do not defend against parser
   differentials beyond those they reject by name, and the marketplaces
   parse the uploaded package with their own readers.
+- The Dependabot merge job's App key is a secret of the
+  `dependabot-merger` environment, which only `main` may use, and it is the
+  job's only secret. A run on any other branch cannot read it
+  (`tests/test_dependabot_merge.py`; the environment's branch policy is a
+  repository setting).
+- The Dependabot merge job approves and merges only what the policy in
+  `.github/dependabot-merge-policy.yml` allows, pinned to the head commit
+  it checked. It merges only once the repository's required checks pass,
+  itself or through auto-merge (`tests/test_dependabot_merge.py`).
+
+## By design, not a finding
+
+- The merge job's App has no Workflows permission, so it cannot merge a
+  change under `.github/workflows/`, and the policy leaves out GitHub
+  Actions updates.
+- The App is never installed on this repository: the job would then merge
+  bumps of the code it runs with its own token.
 
 ## Adding or changing a workflow here
 

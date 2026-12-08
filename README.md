@@ -73,6 +73,14 @@ scripts. Caller examples are in each `action.yml` header comment.
 
 ## Workflows
 
+### Dependabot Merge
+
+Every hour, approves and merges the Dependabot version bumps that `.github/dependabot-merge-policy.yml` allows, in every repository the GitHub App `meridian-dependabot-merger` is installed on, once their required checks pass.
+
+- **File**: `.github/workflows/dependabot-merge.yml`, with the rules in `.github/scripts/dependabot_merge.py`
+- **Design**: [design/dependabot-merge.md](design/dependabot-merge.md)
+- Runs dry, logging what it would do, until its copy in meridianlabs-ai/agents is turned off.
+
 ### Docs Link Check
 
 Checks the published docs sites of inspect_ai, inspect_scout, inspect_viz, inspect_swe and inspect_flow for broken links and anchors every Monday at 12:00 UTC, and posts the result to Slack.

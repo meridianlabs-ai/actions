@@ -13,14 +13,17 @@
 # 1-approval rule, so its token can approve PRs. That is why the key is a
 # secret of the `dependabot-merger` environment, which only `main` may use:
 # a run on any other branch cannot read it. The App is never installed on
-# agents itself: the job would then merge bumps of the code it runs with
+# actions itself: the job would then merge bumps of the code it runs with
 # that token (PyYAML from uv.lock). The check-run and commit-status reads
 # work without Checks or Commit statuses permissions only because every
 # repository it serves is public; a private one needs both, read-only.
 #
-# LIVE: the run step passes `--live`, so the job makes the writes above and
-# logs every decision and every write. The token below has Pull requests
-# write and Contents write, which those writes need.
+# DRY RUN: the script runs without `--live`, so it logs every decision and
+# every write it would make and writes nothing, and the token below is minted
+# read-only. The job moved here from meridianlabs-ai/agents, where it runs
+# live; this copy stays dry until that one is turned off, so the two never
+# both write. Going live is one reviewed change: add `--live` to the run step
+# and mint `permission-pull-requests: write` and `permission-contents: write`.
 #
 # Failure handling is minimal on purpose: a failed PR or repository is
 # logged as an error and fails the run; there are no retries or alerts.
@@ -46,7 +49,7 @@ jobs:
     environment: dependabot-merger
     steps:
       # One-hour installation token for every repository the App is
-      # installed on, with the write permissions the live job needs.
+      # installed on. Read-only while the job runs dry.
       - name: Mint the App's token
         id: mint
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -55,8 +58,8 @@ jobs:
           private-key: ${{ secrets.DEPENDABOT_MERGER_PRIVATE_KEY }}
           owner: meridianlabs-ai
           permission-metadata: read
-          permission-pull-requests: write
-          permission-contents: write
+          permission-pull-requests: read
+          permission-contents: read
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,14 +67,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      # PyYAML from uv.lock, with no Actions cache.
+      # PyYAML from uv.lock (the `dev` group of pyproject.toml), with no
+      # Actions cache.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.5"
           enable-cache: false
-      - run: uv sync --locked --no-dev --python 3.12
+      - run: uv sync --locked --python 3.12
 
       - name: Merge
         env:
           GH_TOKEN: ${{ steps.mint.outputs.token }}
-        run: uv run --no-sync python3 .github/scripts/dependabot_merge.py --live
+        run: uv run --no-sync python3 .github/scripts/dependabot_merge.py
