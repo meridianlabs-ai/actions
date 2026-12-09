@@ -168,11 +168,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   job that runs no upstream code and refuses anything else, so a pull
   request's head or a fork's commit, which GitHub serves from the upstream
   URL too, never runs with the keys. This is a deliberate exception to the
-  tier-2 rule of `meridianlabs-ai/agents`'
-  [`THREAT_MODEL.md`](https://github.com/meridianlabs-ai/agents/blob/main/THREAT_MODEL.md),
-  which restricts a credentialed workflow a person runs on a chosen ref to
-  trusted refs: the suites trust upstream branches, so maintainers can test
-  a branch before it merges (decision: Matt, 2026-11-30).
+  rule that a credentialed workflow a person runs on a chosen ref trusts
+  only trusted refs: the suites trust upstream branches, so maintainers can
+  test a branch before it merges (decision: Matt, 2026-11-30).
 
 ## Guarantees (true on `main`)
 
@@ -280,8 +278,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `astral-sh/setup-uv` actions. This is a deliberate exception to the rule
   in `AGENTS.md` that keeps write credentials out of a job that runs
   third-party code. The job is a straight move from
-  `meridianlabs-ai/agents`, where it runs the same way (decision: Eric,
-  2026-12-09).
+  `meridianlabs-ai/agents`, where it ran the same way until agents#236
+  (decision: Eric, 2026-12-09).
 
 ## Adding or changing a workflow here
 
