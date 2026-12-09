@@ -132,6 +132,32 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   author, branch name, commit messages, push record and checks, and trusts
   nothing else in the PR's content. Its rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
+- **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
+  code never holds `id-token: write`.** The App is installed on the
+  repositories Claude Security scans and is not suspended between scans
+  (decision: Ransom, 2026-12-01). While it is installed, any job there with
+  `id-token: write` can exchange its OIDC token at Anthropic's endpoint for
+  an installation token with Contents, Pull requests and Workflows write.
+  GitHub cannot limit the audiences a job requests, and the exchange checks
+  only that the actor has write access. The scanner only reads, so any
+  push, comment, label, review or PR by `claude[bot]` is unexpected.
+  The reusable workflows and actions here run in their callers'
+  repositories, which the scanner may cover. Three jobs hold
+  `id-token: write`, and none runs the caller's code:
+  - the `deploy` job of `publish-docs.yml` runs only `actions/deploy-pages`;
+  - the caller's `publish` job that runs `vscode-publish` checks out
+    nothing and reads the `.vsix` as data. Besides pinned actions and the
+    action's own steps, it runs only vsce, ovsx and their dependencies,
+    installed by hash from the reviewed `vscode-publish/package-lock.json`
+    (see "A built `.vsix` is repo output" above);
+  - the caller's PyPI publish job, shown in the header of
+    `build-python-dist.yml`, runs only `actions/download-artifact` and
+    `pypa/gh-action-pypi-publish`.
+
+  The jobs that run the caller's code, the `build` jobs of
+  `publish-docs.yml`, `release-please-vscode.yml` and
+  `build-python-dist.yml`, hold no `id-token: write`, and those workflows'
+  tests check it.
 - **Upstream `main` is trusted.** The scheduled suites run upstream
   `inspect_ai` and `inspect_swe` code unpinned with the provider keys the
   tests need; Meridian maintains those repositories, so a compromise there
