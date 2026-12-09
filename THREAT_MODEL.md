@@ -158,6 +158,11 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `publish-docs.yml`, `release-please-vscode.yml` and
   `build-python-dist.yml`, hold no `id-token: write`, and those workflows'
   tests check it.
+
+  The three publishing jobs still trust the code they do run: the pinned
+  actions, and vsce, ovsx and their locked dependencies. That code runs
+  with the job's OIDC token, so where the App is installed it could obtain
+  the App's token.
 - **Upstream `main` is trusted.** The scheduled suites run upstream
   `inspect_ai` and `inspect_swe` code unpinned with the provider keys the
   tests need; Meridian maintains those repositories, so a compromise there
@@ -287,4 +292,5 @@ The rules and checks for a workflow change are in [`AGENTS.md`](AGENTS.md).
 
 ## Further reading
 
-- [`AGENTS.md`](AGENTS.md): the rules the tests enforce in this repo.
+- [`AGENTS.md`](AGENTS.md): the workflow security rules in this repo, and
+  which of them the tests check.

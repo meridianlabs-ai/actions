@@ -60,7 +60,7 @@ jobs of `self-test-python-actions.yml` use to load this repository's actions at
 the running commit; those findings don't count against a change. Neither does
 `unexpected key "cache-mode"`: actionlint 1.7.12 predates that key.
 
-## Rules the tests enforce
+## Workflow security rules
 
 - Untrusted text is never parsed as syntax: no `${{ inputs.* }}`, event
   text or step output appears inside a `run:` block. These, artifacts from
@@ -84,17 +84,19 @@ the running commit; those findings don't count against a change. Neither does
 - Write credentials (app secrets, tokens, webhooks) stay out of any job
   that runs an agent or third-party code; such a job gets the job token and
   nothing else, and its writes land in a separate job from what it
-  produced. Mint the narrowest token for a write, in the job that writes:
-  a GitHub App's token is minted by the job's first step, for only the
-  repositories (`owner` and `repositories`; by default the job's own) and
-  permissions (`permission-*`) the job uses, and later steps read it only
-  from that step's `outputs.token`. One exception: the
+  produced. Mint the narrowest token for a write, in the job that writes;
+  every App token step names its permissions (`permission-*`). One
+  exception: the
   Dependabot merge job installs and runs PyYAML from `uv.lock` in the job
   that holds its App key (see `THREAT_MODEL.md`).
 
 These rules hold as well. Review checks them; no test checks them in every
 workflow.
 
+- A GitHub App's token is minted by its job's first step, for only the
+  repositories the job uses (`owner` and `repositories`; by default the
+  job's own), and later steps read it only from that step's
+  `outputs.token`.
 - A step that fetches or pushes authenticates through a step-scoped
   credential helper defined in that step's `GIT_CONFIG_*` env, reading the
   token from `GIT_TOKEN`, under the key
