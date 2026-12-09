@@ -79,7 +79,7 @@ Every hour, approves and merges the Dependabot version bumps that `.github/depen
 
 - **File**: `.github/workflows/dependabot-merge.yml`, with the rules in `.github/scripts/dependabot_merge.py`
 - **Design**: [design/dependabot-merge.md](design/dependabot-merge.md)
-- Runs dry, logging what it would do, until its copy in meridianlabs-ai/agents is turned off.
+- Runs live: it logs every decision and every write it makes.
 
 ### Docs Link Check
 

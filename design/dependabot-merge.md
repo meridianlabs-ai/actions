@@ -1,9 +1,7 @@
 # Dependabot merge job
 
 Status: accepted (Eric, 2026-11-10). The job moved here from
-meridianlabs-ai/agents, where it runs live. This copy runs dry and writes
-nothing until the agents copy is turned off. [Rollout](#rollout), under
-**Live mode**, says how it goes live.
+meridianlabs-ai/agents, and runs live here.
 
 ## Goal
 
@@ -250,9 +248,7 @@ flowchart TD
 **Live mode**: the workflow's run step passes `--live`, and the token is
 minted with `permission-pull-requests: write` and
 `permission-contents: write`. Without `--live` the script writes nothing: it
-logs every write it would make. This copy runs without `--live` until the
-agents copy of the workflow is turned off. Then one reviewed change adds
-`--live` and the two write permissions.
+logs every write it would make.
 
 "Require branches to be up to date" must stay off in participating repos, and
 the job skips a repo that turns it on in a ruleset. With it on, every merge
