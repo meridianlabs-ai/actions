@@ -29,7 +29,7 @@ updates:
     commit-message:
       prefix: "ci"
 
-  # pytest and PyYAML in uv.lock (tests.yml).
+  # pytest and PyYAML in uv.lock (tests.yml and dependabot-merge.yml).
   - package-ecosystem: "uv"
     directory: "/"
     # Without `allow`, version updates bump only direct dependencies, so the

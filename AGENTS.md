@@ -9,8 +9,8 @@ it.
 `meridianlabs-ai/actions` holds the GitHub Actions shared by the Meridian
 repos: reusable release workflows and composite actions (`README.md`,
 `RELEASING.md`), the scheduled test runs of `inspect_ai` and `inspect_swe`
-(`INSPECT_AI_TESTS.md`), and a weekly link check of the published docs
-sites. It also holds
+(`INSPECT_AI_TESTS.md`), a weekly link check of the published docs
+sites, and the hourly Dependabot merge job (`design/dependabot-merge.md`). It also holds
 `DEPENDENCIES.md`, the one description of how the Inspect repositories
 install and change dependencies. The
 workflows are the product; there is no application code.
@@ -25,7 +25,9 @@ where the script calls them (`tests/test_scheduled_workflows.py`,
 `tests/test_slack_release_announce.py` covers the announce converter,
 `tests/test_slack_approval_ping.py` the approval pings' use of `slack-ids.json`,
 `tests/test_release_notes_heading.py` the release workflows' heading rename,
-`tests/test_build_python_dist_workflow.py` the shared build job's permissions and steps, and
+`tests/test_build_python_dist_workflow.py` the shared build job's permissions and steps,
+`tests/test_dependabot_merge.py` the Dependabot merge job's script and workflow,
+`tests/test_app_token_minting.py` that no workflow hardcodes the machine account's identity, and
 `tests/test_repository.py` checks that every App token step names its
 permissions and that `tests.yml` runs on every pull request).
 `.github/workflows/tests.yml` runs them in CI on every pull request, and on
@@ -82,7 +84,9 @@ the running commit; those findings don't count against a change. Neither does
   that runs an agent or third-party code; such a job gets the job token and
   nothing else, and its writes land in a separate job from what it
   produced. Mint the narrowest token for a write: one repository, only the
-  permissions the job uses, in the job that writes.
+  permissions the job uses, in the job that writes. One exception: the
+  Dependabot merge job installs and runs PyYAML from `uv.lock` in the job
+  that holds its App key (see `THREAT_MODEL.md`).
 
 ## PRs
 

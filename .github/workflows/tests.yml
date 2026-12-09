@@ -23,6 +23,9 @@ name: tests
       - ".github/workflows/self-test-python-actions.yml"
       - ".github/workflows/publish-docs.yml"
       - ".github/workflows/build-python-dist.yml"
+      - ".github/workflows/dependabot-merge.yml"
+      - ".github/scripts/**"
+      - ".github/dependabot-merge-policy.yml"
       - "setup-uv/**"
       - "install-python-dependencies/**"
       - "slack-approval-ping/**"
@@ -55,7 +58,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # pytest and PyYAML from uv.lock (the `dev` group of pyproject.toml).
+      # pytest and PyYAML from uv.lock (pyproject.toml).
       - uses: ./install-python-dependencies
         with:
           versions: locked
