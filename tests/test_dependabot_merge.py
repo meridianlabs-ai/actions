@@ -8,16 +8,13 @@ Every `gh` call goes through the module's `gh()`, so the tests stand in a fake
 for it. Run with `python3 -m pytest` from the repo root.
 """
 
-import ast
 import importlib.util
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github" / "scripts" / "dependabot_merge.py"
@@ -102,7 +99,7 @@ def review(user=dm.APP_BOT, state="APPROVED", commit_id=SHA):
     return {"user": {"login": user}, "state": state, "commit_id": commit_id}
 
 
-POLICY = dm.load_policy((ROOT / ".github" / "dependabot-merge-policy.toml").read_text())
+POLICY = dm.load_policy((ROOT / ".github" / "dependabot-merge-policy.yml").read_text())
 
 
 # --- the policy file -------------------------------------------------------
@@ -118,16 +115,15 @@ def test_policy_file_shape():
 @pytest.mark.parametrize(
     "text",
     [
-        'allow = { uv = ["patch"] }\nalways_ask = []\nextra = 1\n',
-        'allow = { uv = ["patch"] }\n',
-        'allow = { uv = ["semver-patch"] }\nalways_ask = []\n',
+        "allow: {uv: [patch]}\nalways_ask: []\nextra: 1\n",
+        "allow: {uv: [patch]}\n",
+        "allow: {uv: [semver-patch]}\nalways_ask: []\n",
         # A string would otherwise become a set of its letters.
-        'allow = { uv = ["patch"] }\nalways_ask = "requests"\n',
-        'allow = { uv = ["patch"] }\nalways_ask = { requests = 1 }\n',
-        'allow = { uv = "patch" }\nalways_ask = []\n',
-        'allow = ["uv"]\nalways_ask = []\n',
-        # The YAML form of the policy is not TOML.
-        "allow: {uv: [patch]}\nalways_ask: []\n",
+        "allow: {uv: [patch]}\nalways_ask: requests\n",
+        "allow: {uv: [patch]}\nalways_ask: {requests: 1}\n",
+        "allow: {uv: patch}\nalways_ask: []\n",
+        "allow: [uv]\nalways_ask: []\n",
+        "- allow\n",
     ],
 )
 def test_policy_rejects_bad_shape(text):
@@ -153,53 +149,6 @@ def test_updated_dependencies_needs_exactly_one_block():
 
 def test_updated_dependencies_absent():
     assert dm.updated_dependencies("Merge branch 'main' into dependabot/uv/x") is None
-
-
-def test_updated_dependencies_reads_quoted_values():
-    # Dependabot quotes a version that would read as a number, and a name
-    # that starts with `@`.
-    msg = GROUPED_MESSAGE.replace("3.1.1", "'3.1'").replace("name: pandas", 'name: "@types/node"')
-    deps = dm.updated_dependencies(msg)
-    assert (deps[0]["dependency-name"], deps[0]["dependency-version"]) == ("@types/node", "3.1")
-    msg = GROUPED_MESSAGE.replace("name: pandas", "name: 'it''s'")
-    assert dm.updated_dependencies(msg)[0]["dependency-name"] == "it's"
-
-
-@pytest.mark.parametrize(
-    "old, new",
-    [
-        # A line that is not a field Dependabot writes.
-        ("  dependency-group: python-packages\n- dependency-name: pydantic", "  - nested: x\n- dependency-name: pydantic"),
-        ("  update-type: version-update:semver-minor\n", "  update-type:\n"),
-        ("  dependency-group: python-packages\n- dependency-name: pydantic", "  x: [a, b\n- dependency-name: pydantic"),
-        # A plain value YAML would read otherwise, such as one with a comment.
-        ("- dependency-name: pandas\n", "- dependency-name: pandas # note\n"),
-        ("- dependency-name: pandas\n", "- dependency-name: &a pandas\n"),
-        # An entry that names no dependency, or a key twice.
-        ("- dependency-name: pandas\n", "- dependency-type: indirect\n"),
-        ("  dependency-version: 3.1.1\n", "  dependency-name: numpy\n"),
-        # A quoted value that is not closed, or has an escape.
-        ("- dependency-name: pandas", "- dependency-name: 'pandas"),
-        ("- dependency-name: pandas", '- dependency-name: "pan\\u0064as"'),
-        # A quote that a comment, or an unpaired quote inside, would close.
-        ("- dependency-name: pandas", "- dependency-name: 'pandas' # it'"),
-        ("- dependency-name: pandas", "- dependency-name: 'fo'o'"),
-        ("- dependency-name: pandas", '- dependency-name: "pandas" # "x"'),
-        # A plain value YAML would read as a key.
-        ("- dependency-name: pandas", "- dependency-name: pandas:"),
-        # An empty name.
-        ("- dependency-name: pandas", "- dependency-name: ''"),
-        ("- dependency-name: pandas", '- dependency-name: ""'),
-        # A form feed between two fields: splitlines() would split there.
-        ("  dependency-version: 3.1.1\n", "  dependency-version: 3.1.1\f"),
-        ("  dependency-version: 3.1.1\n", "  dependency-version: '3.1.1'\f"),
-        # The block must start with an entry.
-        ("updated-dependencies:\n- dependency-name: pandas", "updated-dependencies:\n  dependency-name: pandas"),
-    ],
-)
-def test_updated_dependencies_rejects_other_lines(old, new):
-    assert GROUPED_MESSAGE.count(old) == 1
-    assert dm.updated_dependencies(GROUPED_MESSAGE.replace(old, new)) is None
 
 
 # --- the rules and the policy, per PR --------------------------------------
@@ -303,20 +252,18 @@ def test_major_allowed_for_npm():
 
 
 def test_bump_type_limited_by_policy():
-    policy = dm.load_policy('allow = { uv = ["patch", "minor"] }\nalways_ask = []\n')
+    policy = dm.load_policy("allow: {uv: [patch, minor]}\nalways_ask: []\n")
     reason = skip(pr(), [commit(msg=message(("pandas", "major")))], [], policy)
     assert reason == "pandas: major bump not allowed for uv"
 
 
 def test_grouped_pr_needs_every_package_allowed():
-    policy = dm.load_policy('allow = { uv = ["patch", "minor", "major"] }\nalways_ask = ["pydantic"]\n')
+    policy = dm.load_policy("allow: {uv: [patch, minor, major]}\nalways_ask: [pydantic]\n")
     assert skip(pr(), [commit()], [], policy) == "pydantic is in always_ask"
 
 
 def test_always_ask_names_compare_as_pip_does():
-    policy = dm.load_policy(
-        'allow = { uv = ["patch", "minor", "major"] }\nalways_ask = ["Arize_Phoenix.Client"]\n'
-    )
+    policy = dm.load_policy("allow: {uv: [patch, minor, major]}\nalways_ask: [Arize_Phoenix.Client]\n")
     assert skip(pr(), [commit()], [], policy) == "arize-phoenix-client is in always_ask"
 
 
@@ -339,7 +286,7 @@ def test_missing_update_type_is_not_allowed():
 
 def test_commit_without_metadata():
     commits = [commit(sha=OLD_SHA), commit(msg="fix lockfile")]
-    assert skip(pr(), commits, [], POLICY) == "a commit has no readable updated-dependencies block"
+    assert skip(pr(), commits, [], POLICY) == "a commit has no updated-dependencies block"
 
 
 def test_branch_without_dependency_type():
@@ -620,43 +567,9 @@ def test_one_failed_pr_does_not_stop_the_others(fake):
 WORKFLOW_TEXT = WORKFLOW.read_text()
 
 
-MERGE_RUN = [s for s in yaml.safe_load(WORKFLOW_TEXT)["jobs"]["merge"]["steps"] if "run" in s]
-
-
 def test_workflow_runs_dry():
     assert "--live" not in WORKFLOW_TEXT.split("name: Merge", 1)[1]
-    assert re.search(r"^\s+python3 -I -S \.github/scripts/dependabot_merge\.py$", WORKFLOW_TEXT, re.M)
-
-
-@pytest.mark.parametrize("minimum, ok", [("(3, 11)", True), ("(99, 0)", False)])
-def test_workflow_refuses_a_python_without_tomllib(minimum, ok):
-    # The job runs the runner's own python3, so it checks the version first.
-    check = MERGE_RUN[0]["run"].splitlines()[0]
-    assert "(3, 11)" in check
-    result = subprocess.run(["bash", "-c", check.replace("(3, 11)", minimum)], capture_output=True, text=True)
-    assert (result.returncode == 0) == ok
-    assert ok or "is older than 3.11" in result.stderr
-
-
-def test_workflow_installs_no_packages():
-    # The job holds the App's key, so it runs the script on the standard
-    # library alone: no package manager, no project install, no cache.
-    steps = yaml.safe_load(WORKFLOW_TEXT)["jobs"]["merge"]["steps"]
-    uses = [s["uses"].split("@")[0] for s in steps if "uses" in s]
-    # setup-python can fetch pip from the package index on a tool-cache miss.
-    assert uses == ["actions/create-github-app-token", "actions/checkout"]
-    runs = [s["run"] for s in steps if "run" in s]
-    # -S: no site hooks, so no .pth file in the runner's site-packages runs.
-    commands = [line for run in runs for line in run.splitlines()]
-    assert commands and all(c.startswith("python3 -I -S ") for c in commands)
-    assert not any("cache" in (s.get("with") or {}) for s in steps)
-    assert not re.search(r"\b(uv|pip|npm|poetry)\b", "\n".join(runs))
-    tree = ast.parse(SCRIPT.read_text())
-    imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    imported |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-    assert all(n.level == 0 for n in ast.walk(tree) if isinstance(n, ast.ImportFrom))
-    top = {name.split(".")[0] for name in imported}
-    assert "tomllib" in top and top <= sys.stdlib_module_names
+    assert re.search(r"^\s+run: uv run --no-sync python3 \.github/scripts/dependabot_merge\.py$", WORKFLOW_TEXT, re.M)
 
 
 def test_workflow_token_is_read_only_while_dry():

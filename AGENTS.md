@@ -84,7 +84,9 @@ the running commit; those findings don't count against a change. Neither does
   that runs an agent or third-party code; such a job gets the job token and
   nothing else, and its writes land in a separate job from what it
   produced. Mint the narrowest token for a write: one repository, only the
-  permissions the job uses, in the job that writes.
+  permissions the job uses, in the job that writes. One exception: the
+  Dependabot merge job installs and runs PyYAML from `uv.lock` in the job
+  that holds its App key (see `THREAT_MODEL.md`).
 
 ## PRs
 

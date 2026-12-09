@@ -235,19 +235,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `dependabot-merger` environment, which only `main` may use, and it is the
   job's only secret. A run on any other branch cannot read it
   (`tests/test_dependabot_merge.py`; the environment's branch policy is a
-  repository setting). An admin creates the environment with that branch
-  policy before the workflow merges. Otherwise the first scheduled run
-  creates the environment with no branch policy.
-- The Dependabot merge job runs only Python's standard library, on the
-  runner's own `python3` with `-I -S`, so no site hook runs. It installs no
-  package and does not use `setup-python`, which can fetch pip. So no
-  third-party code runs with the App key. It meets the write-credential rule
-  in `AGENTS.md` with no exception (`tests/test_dependabot_merge.py`).
-- Dry mode limits the merge workflow, not the App key. While the workflow
-  runs dry it mints a read-only token, but the key can mint a write token
-  for every repository the App is installed on.
+  repository setting).
 - The Dependabot merge job approves and merges only what the policy in
-  `.github/dependabot-merge-policy.toml` allows, pinned to the head commit
+  `.github/dependabot-merge-policy.yml` allows, pinned to the head commit
   it checked. It merges only once the repository's required checks pass,
   itself or through auto-merge (`tests/test_dependabot_merge.py`).
 
@@ -256,8 +246,16 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 - The merge job's App has no Workflows permission, so it cannot merge a
   change under `.github/workflows/`, and the policy leaves out GitHub
   Actions updates.
-- The App is never installed on this repository, which holds the job, its
-  policy and its key.
+- The App is never installed on this repository: the job would then merge
+  bumps of the code it runs with its own token.
+- The Dependabot merge job (`dependabot-merge.yml`) installs and runs
+  third-party code in the job that holds the `meridian-dependabot-merger`
+  App key: PyYAML from `uv.lock`, and the `actions/setup-python` and
+  `astral-sh/setup-uv` actions. This is a deliberate exception to the rule
+  in `AGENTS.md` that keeps write credentials out of a job that runs
+  third-party code. The job is a straight move from
+  `meridianlabs-ai/agents`, where it runs the same way (decision: Eric,
+  2026-12-09).
 
 ## Adding or changing a workflow here
 
