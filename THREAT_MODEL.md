@@ -49,7 +49,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   from inspect_ai's uv.lock at the tested commit, and the inspect_swe
   nightly installs its dev closure from inspect_swe's uv.lock; either way the
   closure is code this repository does not review, and these jobs execute
-  it. Their job token is
+  it. The inspect_ai suites also run the two Docker images that inspect_ai
+  pins by digest for its litellm-proxy tests, and those tests pass the
+  provider keys to the LiteLLM container. Their job token is
   declared read-only in the workflow (`permissions: contents: read`, with
   `actions: read` only on the jobs that read this repository's run data),
   so its reach does not depend on the repository's default token setting;

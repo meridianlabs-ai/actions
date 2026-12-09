@@ -7,8 +7,10 @@
 # control: install-python-dependencies installs upstream's dev closure from
 # inspect_ai's uv.lock at the tested commit (`versions: locked`), and pytest,
 # ruff and mypy then run it with `uv run --no-sync` together with upstream's
-# tests. The canaries (meridianlabs-ai/canaries) run the unlocked, latest
-# dependencies.
+# tests. slow-tests also pulls the two Docker images upstream pins by digest
+# for its litellm-proxy tests, and those tests pass the provider keys to the
+# LiteLLM container. The canaries (meridianlabs-ai/canaries) run the unlocked,
+# latest dependencies.
 # THREAT_MODEL.md names that code as an adversary that can take over its
 # job's runner and read what is there (the provider keys). What these jobs
 # must not have is anything that reaches beyond that one job:
@@ -358,11 +360,9 @@ jobs:
           actions-cache: none
           also-install-without-deps: ./tests/test_package
 
-      # inspect_ai's litellm-proxy tests run a LiteLLM proxy in Docker and
-      # skip when its image is absent; they never pull it. The compose file
-      # pins the images by digest, and the live tests hand provider keys to
-      # the proxy container. A commit from before the file has no pin, so its
-      # proxy tests skip.
+      # inspect_ai's litellm-proxy tests skip when their images are absent
+      # and never pull them. A commit from before the compose file has no
+      # pin, so its proxy tests skip.
       - name: Pull the litellm-proxy test images
         run: |
           compose=tests/test_helpers/litellm_proxy/compose.yaml
