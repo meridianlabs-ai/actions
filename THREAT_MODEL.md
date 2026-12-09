@@ -132,6 +132,37 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   author, branch name, commit messages, push record and checks, and trusts
   nothing else in the PR's content. Its rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
+- **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
+  code never holds `id-token: write`.** The App is installed on the
+  repositories Claude Security scans and is not suspended between scans
+  (decision: Ransom, 2026-12-01). While it is installed, any job there with
+  `id-token: write` can exchange its OIDC token at Anthropic's endpoint for
+  an installation token with Contents, Pull requests and Workflows write.
+  GitHub cannot limit the audiences a job requests, and the exchange checks
+  only that the actor has write access. The scanner only reads, so any
+  push, comment, label, review or PR by `claude[bot]` is unexpected.
+  The reusable workflows and actions here run in their callers'
+  repositories, which the scanner may cover. Three jobs hold
+  `id-token: write`, and none runs the caller's code:
+  - the `deploy` job of `publish-docs.yml` runs only `actions/deploy-pages`;
+  - the caller's `publish` job that runs `vscode-publish` checks out
+    nothing and reads the `.vsix` as data. Besides pinned actions and the
+    action's own steps, it runs only vsce, ovsx and their dependencies,
+    installed by hash from the reviewed `vscode-publish/package-lock.json`
+    (see "A built `.vsix` is repo output" above);
+  - the caller's PyPI publish job, shown in the header of
+    `build-python-dist.yml`, runs only `actions/download-artifact` and
+    `pypa/gh-action-pypi-publish`.
+
+  The jobs that run the caller's code, the `build` jobs of
+  `publish-docs.yml`, `release-please-vscode.yml` and
+  `build-python-dist.yml`, hold no `id-token: write`, and those workflows'
+  tests check it.
+
+  The three publishing jobs still trust the code they do run: the pinned
+  actions, and vsce, ovsx and their locked dependencies. That code runs
+  with the job's OIDC token, so where the App is installed it could obtain
+  the App's token.
 - **Upstream `main` is trusted.** The scheduled suites run upstream
   `inspect_ai` and `inspect_swe` code unpinned with the provider keys the
   tests need; Meridian maintains those repositories, so a compromise there
@@ -142,11 +173,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   job that runs no upstream code and refuses anything else, so a pull
   request's head or a fork's commit, which GitHub serves from the upstream
   URL too, never runs with the keys. This is a deliberate exception to the
-  tier-2 rule of `meridianlabs-ai/agents`'
-  [`THREAT_MODEL.md`](https://github.com/meridianlabs-ai/agents/blob/main/THREAT_MODEL.md),
-  which restricts a credentialed workflow a person runs on a chosen ref to
-  trusted refs: the suites trust upstream branches, so maintainers can test
-  a branch before it merges (decision: Matt, 2026-11-30).
+  rule that a credentialed workflow a person runs on a chosen ref trusts
+  only trusted refs: the suites trust upstream branches, so maintainers can
+  test a branch before it merges (decision: Matt, 2026-11-30).
 
 ## Guarantees (true on `main`)
 
@@ -254,8 +283,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `astral-sh/setup-uv` actions. This is a deliberate exception to the rule
   in `AGENTS.md` that keeps write credentials out of a job that runs
   third-party code. The job is a straight move from
-  `meridianlabs-ai/agents`, where it runs the same way (decision: Eric,
-  2026-12-09).
+  `meridianlabs-ai/agents`, where it ran the same way until agents#236
+  (decision: Eric, 2026-12-09).
 
 ## Adding or changing a workflow here
 
@@ -263,4 +292,5 @@ The rules and checks for a workflow change are in [`AGENTS.md`](AGENTS.md).
 
 ## Further reading
 
-- [`AGENTS.md`](AGENTS.md): the rules the tests enforce in this repo.
+- [`AGENTS.md`](AGENTS.md): the workflow security rules in this repo, and
+  which of them the tests check.
