@@ -19,7 +19,7 @@ workflows are the product; there is no application code.
 
 The `run:` blocks and job permissions in `.github/workflows/*.yml` are
 tested in `tests/`: each test file lifts the scripts out of the YAML and
-executes them under bash, with stand-ins for `gh`, `pytest`, `uv` and `curl` on `PATH`
+executes them under bash, with stand-ins for `gh`, `pytest`, `uv`, `curl` and `docker` on `PATH`
 where the script calls them (`tests/test_scheduled_workflows.py`,
 `tests/test_docs_link_check_workflow.py`, `tests/test_publish_docs_workflow.py`;
 `tests/test_slack_release_announce.py` covers the announce converter,

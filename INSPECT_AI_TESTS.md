@@ -35,6 +35,8 @@ The workflow addresses the need to run inspect_ai tests that are excluded from t
 #### Slow Tests
 No additional setup is required for slow tests. The workflow will automatically install inspect_ai with development dependencies from its `uv.lock` and run the slow tests.
 
+Before the tests, the job pulls the two images that inspect_ai's litellm-proxy tests run in Docker: a LiteLLM proxy and Postgres. inspect_ai pins both by digest in `tests/test_helpers/litellm_proxy/compose.yaml`, and its tests skip when the images are absent.
+
 #### API Tests  
 API tests may require repository secrets to be configured if the tests need external API credentials. Check the inspect_ai repository documentation for specific requirements.
 
