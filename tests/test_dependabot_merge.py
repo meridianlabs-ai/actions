@@ -11,6 +11,7 @@ for it. Run with `python3 -m pytest` from the repo root.
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -378,13 +379,13 @@ class FakeGH:
     def __init__(self, reads):
         self.reads = reads
         self.calls = []
-        # (args, error): GitHub refuses, with that error, the call holding those args.
+        # (args, stderr): GitHub refuses the call holding those args, and gh prints stderr.
         self.refusal = None
 
     def __call__(self, *args):
         self.calls.append(args)
         if self.refusal and set(self.refusal[0]) <= set(args):
-            raise RuntimeError(self.refusal[1])
+            raise dm.GhError(args, self.refusal[1])
         if "-X" in args or args[:2] == ("api", "graphql"):
             return "{}"
         path = args[-1]
@@ -569,41 +570,50 @@ def test_one_failed_pr_does_not_stop_the_others(fake):
 MERGE = ("api", "-X", "PUT", f"repos/{REPO}/pulls/822/merge")
 AUTO_MERGE = ("api", "graphql", "pr=PR_node_822")
 PENDING = (run("lint", None, status="queued"),)
-# The errors as the live runs logged them (run 48528133704, inspect_swe#320;
-# run 48401051330, inspect_harbor#265), with this test's repository.
-CONFLICT = f"gh api -X PUT repos/{REPO}/pulls/822/merge: gh: Pull Request has merge conflicts (HTTP 405)"
-CLEAN = (
-    "gh api graphql -f query=mutation($pr:ID!,$sha:GitObjectID!){enablePullRequestAutoMerge("
-    "input:{pullRequestId:$pr,mergeMethod:SQUASH,expectedHeadOid:$sha}){clientMutationId}}: "
-    "gh: Pull request Pull request is in clean status"
-)
-CODE_OWNERS = f"gh api -X PUT repos/{REPO}/pulls/822/merge: gh: Waiting on code owner review. (HTTP 405)"
-NOT_ALLOWED = "gh api graphql -f query=...: gh: Pull request Auto merge is not allowed for this repository"
+# gh's whole error output, as the live runs logged it after "gh <args>: "
+# (run 48528133704, inspect_swe#320; run 48401051330, inspect_harbor#265).
+CONFLICT = "gh: Pull Request has merge conflicts (HTTP 405)"
+CLEAN = "gh: Pull request Pull request is in clean status"
+CODE_OWNERS = "gh: Waiting on code owner review. (HTTP 405)"
+NOT_ALLOWED = "gh: Pull request Auto merge is not allowed for this repository"
+# Another refusal whose text holds the clean-status one.
+COMPOUND = "gh: Pull request Squash merges are not allowed. Pull request is in clean status"
 
 
 @pytest.mark.parametrize(
-    "checks, refused, error, skip",
+    "checks, refused, stderr, skip",
     [
-        ((run("lint"),), MERGE, CONFLICT, "merge conflicts; waits for Dependabot to rebase"),
+        ((run("lint"),), MERGE, CONFLICT, "merge conflicts after an earlier merge; waits for Dependabot to rebase"),
         (PENDING, AUTO_MERGE, CLEAN, "checks passed since they were read; the next run merges it"),
-        # Every other refusal still fails the run, the other write's race included.
+        # Every other refusal still fails the run, the other write's skip text included.
         ((run("lint"),), MERGE, CODE_OWNERS, None),
         ((run("lint"),), MERGE, CLEAN, None),
         (PENDING, AUTO_MERGE, NOT_ALLOWED, None),
         (PENDING, AUTO_MERGE, CONFLICT, None),
+        (PENDING, AUTO_MERGE, COMPOUND, None),
     ],
 )
-def test_merge_step_refusals(fake, monkeypatch, checks, refused, error, skip):
+def test_merge_step_refusals(fake, monkeypatch, checks, refused, stderr, skip):
     f = fake(prs=[pr(), pr(number=823)], checks=checks)
-    f.refusal = (refused, error)
+    f.refusal = (refused, stderr)
     monkeypatch.setattr(dm, "installation_repos", lambda: [REPO])
     assert dm.main(["--live"]) == (0 if skip else 1)
     errors = [line for line in dm.log_lines if line.startswith("::error::")]
-    assert errors == ([] if skip else [f"::error::{REPO}#822: {error}"])
+    assert len(errors) == (0 if skip else 1)
+    assert all(e.startswith(f"::error::{REPO}#822: gh api ") and e.endswith(f": {stderr}") for e in errors)
     assert (f"{REPO}#822 skip: {skip}" in dm.log_lines) == bool(skip)
     # PR 822 was approved first; PR 823 still gets the same merge step.
     assert any(c[3] == f"repos/{REPO}/pulls/822/reviews" for c in f.writes)
     assert any({a.replace("822", "823") for a in refused} <= set(c) for c in f.writes)
+
+
+def test_gh_error_keeps_whole_stderr(monkeypatch):
+    failed = subprocess.CompletedProcess([], 1, stdout="", stderr=CONFLICT + "\n")
+    monkeypatch.setattr(dm.subprocess, "run", lambda *a, **kw: failed)
+    with pytest.raises(dm.GhError) as e:
+        dm.gh("api", "-X", "PUT", f"repos/{REPO}/pulls/822/merge", "-f", "merge_method=squash")
+    assert e.value.stderr == CONFLICT
+    assert str(e.value) == f"gh api -X PUT repos/{REPO}/pulls/822/merge: {CONFLICT}"
 
 
 # --- the workflow ----------------------------------------------------------

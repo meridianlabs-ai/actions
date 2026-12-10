@@ -261,10 +261,13 @@ Dependabot's.
 Kept to the minimum on purpose. A PR whose required checks fail stays open
 with auto-merge on, and a person sees the red check. A failed PR or repo is
 logged as an error and fails the run. The next hourly run is the only retry.
-Two refusals of the merge step are races with the PR, not failures, so they
-are logged as a skip for that PR: a merge refused because the PR has merge
-conflicts (Dependabot rebases it), and auto-merge refused because the PR is
-already mergeable, its checks having passed since the job read them (the next
-run merges it). Any other refusal still fails the run.
+Two refusals of the merge step are logged as a skip for that PR, not as a
+failure. A merge is refused when an earlier merge in the same run changed the
+base and the PR now has merge conflicts; Dependabot rebases it. Auto-merge is
+refused in a race, when the PR's checks passed after the job read them and
+the PR is already mergeable; the next run merges it. The job matches gh's
+whole error output for each, as the live runs logged it. Any other refusal
+still fails the run, for example auto-merge refused with "Pull request is in
+unstable status" while a check that is not required is pending.
 There are no alerts or dashboard; add one only when a real failure shows
 it's needed.
