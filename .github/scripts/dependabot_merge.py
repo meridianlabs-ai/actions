@@ -27,7 +27,10 @@ that commit. If auto-merge is already on (Dependabot rebased a PR the job
 approved, and the rules dismissed that approval), that is all. Otherwise the
 job then merges it (squash, pinned to that commit) when every required check
 has already passed, or turns on auto-merge (pinned to that commit) when not.
-The job never updates a branch and does nothing about a failed check.
+The job never updates a branch and does nothing about a failed check. Two
+refusals of that last write are logged as skips, not errors: a merge refused
+for merge conflicts (Dependabot rebases the PR), and auto-merge refused because
+the checks passed meanwhile (the next run merges the PR).
 
 Without `--live` (the default) the job writes nothing: it logs every
 decision and every write it would make. Every write goes through `write()`.
@@ -238,6 +241,18 @@ def approve(repo: str, n: int, sha: str, live: bool) -> None:
     )
 
 
+def write_unless_raced(live: bool, repo: str, n: int, race: tuple[str, str], description: str, *args: str) -> None:
+    """write(), except that GitHub refusing it with the error text `race[0]`
+    logs the PR as skipped, for `race[1]`, instead of failing the run: the PR
+    changed after the job read it, and the next run sees the change."""
+    try:
+        write(live, description, *args)
+    except RuntimeError as e:
+        if race[0] not in str(e):
+            raise
+        log(f"{repo}#{n} skip: {race[1]}")
+
+
 def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bool) -> None:
     # Read now, not from the repository's PR list: a PR closed, a label added,
     # or a base changed while the job worked through earlier PRs counts.
@@ -282,15 +297,21 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
     if not approved:
         approve(repo, n, sha, live)
     if passed:
-        write(
+        write_unless_raced(
             live,
+            repo,
+            n,
+            ("Pull Request has merge conflicts (HTTP 405)", "merge conflicts; waits for Dependabot to rebase"),
             f"squash-merge {repo}#{n} at {sha[:10]}",
             "api", "-X", "PUT", f"repos/{repo}/pulls/{n}/merge",
             "-f", f"sha={sha}", "-f", "merge_method=squash",
         )
     else:
-        write(
+        write_unless_raced(
             live,
+            repo,
+            n,
+            ("Pull request is in clean status", "checks passed since they were read; the next run merges it"),
             f"enable auto-merge (squash) on {repo}#{n} at {sha[:10]}",
             "api", "graphql",
             "-f", "query=mutation($pr:ID!,$sha:GitObjectID!){enablePullRequestAutoMerge("

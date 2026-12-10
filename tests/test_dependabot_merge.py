@@ -378,9 +378,13 @@ class FakeGH:
     def __init__(self, reads):
         self.reads = reads
         self.calls = []
+        # (args, error): GitHub refuses, with that error, the call holding those args.
+        self.refusal = None
 
     def __call__(self, *args):
         self.calls.append(args)
+        if self.refusal and set(self.refusal[0]) <= set(args):
+            raise RuntimeError(self.refusal[1])
         if "-X" in args or args[:2] == ("api", "graphql"):
             return "{}"
         path = args[-1]
@@ -560,6 +564,46 @@ def test_one_failed_pr_does_not_stop_the_others(fake):
     assert not dm.handle_repo(REPO, POLICY, live=True)
     assert any(c[-1] == f"repos/{REPO}/pulls/2/reviews?per_page=100" for c in f.calls)
     assert f"::error::{REPO}#1: 422" in dm.log_lines
+
+
+MERGE = ("api", "-X", "PUT", f"repos/{REPO}/pulls/822/merge")
+AUTO_MERGE = ("api", "graphql", "pr=PR_node_822")
+PENDING = (run("lint", None, status="queued"),)
+# The errors as the live runs logged them (run 48528133704, inspect_swe#320;
+# run 48401051330, inspect_harbor#265), with this test's repository.
+CONFLICT = f"gh api -X PUT repos/{REPO}/pulls/822/merge: gh: Pull Request has merge conflicts (HTTP 405)"
+CLEAN = (
+    "gh api graphql -f query=mutation($pr:ID!,$sha:GitObjectID!){enablePullRequestAutoMerge("
+    "input:{pullRequestId:$pr,mergeMethod:SQUASH,expectedHeadOid:$sha}){clientMutationId}}: "
+    "gh: Pull request Pull request is in clean status"
+)
+CODE_OWNERS = f"gh api -X PUT repos/{REPO}/pulls/822/merge: gh: Waiting on code owner review. (HTTP 405)"
+NOT_ALLOWED = "gh api graphql -f query=...: gh: Pull request Auto merge is not allowed for this repository"
+
+
+@pytest.mark.parametrize(
+    "checks, refused, error, skip",
+    [
+        ((run("lint"),), MERGE, CONFLICT, "merge conflicts; waits for Dependabot to rebase"),
+        (PENDING, AUTO_MERGE, CLEAN, "checks passed since they were read; the next run merges it"),
+        # Every other refusal still fails the run, the other write's race included.
+        ((run("lint"),), MERGE, CODE_OWNERS, None),
+        ((run("lint"),), MERGE, CLEAN, None),
+        (PENDING, AUTO_MERGE, NOT_ALLOWED, None),
+        (PENDING, AUTO_MERGE, CONFLICT, None),
+    ],
+)
+def test_merge_step_refusals(fake, monkeypatch, checks, refused, error, skip):
+    f = fake(prs=[pr(), pr(number=823)], checks=checks)
+    f.refusal = (refused, error)
+    monkeypatch.setattr(dm, "installation_repos", lambda: [REPO])
+    assert dm.main(["--live"]) == (0 if skip else 1)
+    errors = [line for line in dm.log_lines if line.startswith("::error::")]
+    assert errors == ([] if skip else [f"::error::{REPO}#822: {error}"])
+    assert (f"{REPO}#822 skip: {skip}" in dm.log_lines) == bool(skip)
+    # PR 822 was approved first; PR 823 still gets the same merge step.
+    assert any(c[3] == f"repos/{REPO}/pulls/822/reviews" for c in f.writes)
+    assert any({a.replace("822", "823") for a in refused} <= set(c) for c in f.writes)
 
 
 # --- the workflow ----------------------------------------------------------
