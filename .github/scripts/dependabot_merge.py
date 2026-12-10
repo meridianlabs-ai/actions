@@ -29,8 +29,7 @@ job then merges it (squash, pinned to that commit) when every required check
 has already passed, or turns on auto-merge (pinned to that commit) when not.
 The job never updates a branch and does nothing about a failed check. Two
 refusals of that last write are logged as skips, not errors: a merge refused
-for merge conflicts after an earlier merge changed the base (Dependabot
-rebases the PR), and auto-merge refused because the checks passed meanwhile
+for merge conflicts with the base (Dependabot rebases the PR), and auto-merge refused because the checks passed meanwhile
 (the next run merges the PR).
 
 Without `--live` (the default) the job writes nothing: it logs every
@@ -312,7 +311,7 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
             repo,
             n,
             "gh: Pull Request has merge conflicts (HTTP 405)",
-            "merge conflicts after an earlier merge; waits for Dependabot to rebase",
+            "merge conflicts with the base; waits for Dependabot to rebase",
             f"squash-merge {repo}#{n} at {sha[:10]}",
             "api", "-X", "PUT", f"repos/{repo}/pulls/{n}/merge",
             "-f", f"sha={sha}", "-f", "merge_method=squash",

@@ -576,14 +576,14 @@ CONFLICT = "gh: Pull Request has merge conflicts (HTTP 405)"
 CLEAN = "gh: Pull request Pull request is in clean status"
 CODE_OWNERS = "gh: Waiting on code owner review. (HTTP 405)"
 NOT_ALLOWED = "gh: Pull request Auto merge is not allowed for this repository"
-# Another refusal whose text holds the clean-status one.
-COMPOUND = "gh: Pull request Squash merges are not allowed. Pull request is in clean status"
+# Another refusal whose text holds the whole clean-status one.
+COMPOUND = "gh: Pull request Squash merges are not allowed.\n" + CLEAN
 
 
 @pytest.mark.parametrize(
     "checks, refused, stderr, skip",
     [
-        ((run("lint"),), MERGE, CONFLICT, "merge conflicts after an earlier merge; waits for Dependabot to rebase"),
+        ((run("lint"),), MERGE, CONFLICT, "merge conflicts with the base; waits for Dependabot to rebase"),
         (PENDING, AUTO_MERGE, CLEAN, "checks passed since they were read; the next run merges it"),
         # Every other refusal still fails the run, the other write's skip text included.
         ((run("lint"),), MERGE, CODE_OWNERS, None),
