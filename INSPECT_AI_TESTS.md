@@ -1,8 +1,10 @@
 # Inspect AI Scheduled Tests
 
-`.github/workflows/inspect-ai-scheduled-tests.yml` runs the slow tests of
-upstream [inspect_ai](https://github.com/UKGovernmentBEIS/inspect_ai)
-against the provider APIs, which its regular CI leaves out. The workflow's
+The scheduled workflow, `.github/workflows/inspect-ai-scheduled-tests.yml`,
+runs the test suite of upstream
+[inspect_ai](https://github.com/UKGovernmentBEIS/inspect_ai) with
+`--runslow` and `--runapi`. It supplies credentials for the live provider
+API tests. The workflow's
 own header has the details and its security contract. A plan to move these
 tests and their triage onto the fork's `meridian` branch was dropped with
 the CI agent workflows (decision: Ransom, 2026-12-01).
