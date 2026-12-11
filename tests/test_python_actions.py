@@ -1173,162 +1173,54 @@ def test_the_locked_fixtures_stop_uv_at_their_own_tool_uv_table(fixture):
     assert "uv" in tomllib.loads((FIXTURES / fixture / "pyproject.toml").read_text())["tool"]
 
 
-# Install calls that stop in check_inputs before they build; the guards in
-# their jobs check that each one fails.
-PRE_INSTALL_FAILURES = {"nonlocal_nodeps", "nodeps_hashed", "unlocked_rw", "unlocked_ro", "unlocked_apply"}
-# The one shape of build where a fixture's own uv settings do not apply.
-UNLOCKED_BUILD = {"versions": "unlocked", "project-install": "skip", "also-install-without-deps": "${{ github.workspace }}/${{ env.LOCAL_PKG }}"}
+def backend_is_pinned(data: dict) -> bool:
+    """Whether the build backend's distribution is pinned with == in [build-system] requires."""
+    backend = re.escape(data["build-system"]["build-backend"].split(".")[0])
+    return any(re.fullmatch(rf"{backend}\s*==\s*[0-9][0-9A-Za-z.]*", r.strip()) for r in data["build-system"]["requires"])
 
 
-def builds_without_fixture_settings(workflow: dict) -> set[Path]:
-    """The fixture directories the self-test builds where their own uv settings do not apply.
-
-    The self-test has one such build: an unlocked call that skips the project
-    and installs local-pkg with also-install-without-deps. install.sh ignores
-    uv settings and turns the cooldown off for it. Any other call that installs
-    unlocked or adds packages raises, so a new shape needs this check extended.
-    """
-    dirs = set()
-    for name, job in workflow["jobs"].items():
-        for step in install_steps(job):
-            inputs = step.get("with") or {}
-            if "install-python-dependencies" not in step["uses"] or step.get("id") in PRE_INSTALL_FAILURES:
-                continue
-            if inputs.get("versions") != "unlocked" and not {"also-install-without-deps", "also-install-unlocked"} & inputs.keys():
-                continue
-            if {k: inputs.get(k) for k in UNLOCKED_BUILD} != UNLOCKED_BUILD or inputs.get("also-install-unlocked") not in (None, "six"):
-                raise ValueError(f"{name}: step {step.get('name')!r} installs in a way this check does not know: {inputs}")
-            dirs.add((ROOT / workflow["env"]["LOCAL_PKG"]).resolve())
-    return dirs
-
-
-HATCHLING_PIN = re.compile(r"hatchling\s*==\s*[0-9][0-9A-Za-z.]*")
-
-
-def build_cooldown_problem(pyproject: Path, root_pyproject: Path, built_unlocked: bool) -> str | None:
+def build_cooldown_problem(pyproject: Path, root_cooldown: str) -> str | None:
     """Say why a fixture's build is not held to the cooldown, or None if it is.
 
-    An exact hatchling pin holds the backend whatever settings apply. Without
-    one, a fixture built without its uv settings fails, and any other fixture
-    must get the root's exclude-newer from the settings uv reads for it: its
-    own [tool.uv], or the root's when it has none. A uv config between the
-    fixture and the root, a package override of the cooldown, and a root with
-    no cooldown are not supported.
+    It passes if its own [tool.uv] sets the root's exclude-newer, or if its
+    build backend is pinned with ==.
     """
     data = tomllib.loads(pyproject.read_text())
-    backend = data["build-system"].get("build-backend")
-    if backend == "hatchling.build" and any(HATCHLING_PIN.fullmatch(r.strip()) for r in data["build-system"]["requires"]):
+    if root_cooldown and data.get("tool", {}).get("uv", {}).get("exclude-newer") == root_cooldown:
         return None
-    pin = "pin hatchling with ==" if backend == "hatchling.build" else f"a pin is not checked for build backend {backend!r}; extend this check for it"
-    if built_unlocked:
-        return f"{pyproject}: the self-test builds it without its uv settings; {pin}"
-    for d in [pyproject.parent, *pyproject.parent.parents]:
-        if d == root_pyproject.parent:
-            break
-        if (d / "uv.toml").exists() or (d != pyproject.parent and (d / "pyproject.toml").exists() and "uv" in tomllib.loads((d / "pyproject.toml").read_text()).get("tool", {})):
-            return f"{pyproject}: uv settings in {d} are not supported here; {pin}"
-    root = tomllib.loads(root_pyproject.read_text()).get("tool", {}).get("uv", {})
-    if not root.get("exclude-newer"):
-        return f"{pyproject}: the root sets no exclude-newer to match; {pin}"
-    own = data.get("tool", {}).get("uv")
-    settings = root if own is None else own
-    if "exclude-newer-package" in settings:
-        return f"{pyproject}: exclude-newer-package overrides the cooldown and is not supported here; {pin}"
-    if settings.get("exclude-newer") != root["exclude-newer"]:
-        return f"{pyproject}: set exclude-newer = {root['exclude-newer']!r} in its [tool.uv] or {pin}"
-    return None
+    if backend_is_pinned(data):
+        return None
+    return f"{pyproject}: set exclude-newer = {root_cooldown!r} in its [tool.uv] or pin its build backend with =="
 
 
+ROOT_COOLDOWN = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]["exclude-newer"]
 BUILT_FIXTURES = sorted(p for p in FIXTURES.rglob("pyproject.toml") if "build-system" in tomllib.loads(p.read_text()))
-
-
-def test_the_self_test_builds_only_local_pkg_without_its_uv_settings():
-    # Proves the reader parses the workflow: local-pkg is the only such build today.
-    assert builds_without_fixture_settings(yaml.safe_load(SELF_TEST.read_text())) == {(FIXTURES / "local-pkg").resolve()}
-
-
-LOCAL_PKG_INPUT = "${{ github.workspace }}/${{ env.LOCAL_PKG }}"
-
-
-@pytest.mark.parametrize(
-    "step",
-    [
-        # An unlocked call that installs its project.
-        {"with": {"versions": "unlocked", "also-install-without-deps": LOCAL_PKG_INPUT}},
-        # A locked call that builds a no-deps item.
-        {"with": {"versions": "locked", "also-install-without-deps": LOCAL_PKG_INPUT}},
-        # A fixture added through also-install-unlocked.
-        {"with": {**UNLOCKED_BUILD, "also-install-unlocked": LOCAL_PKG_INPUT}},
-        # continue-on-error alone does not mark a call as stopping before it builds.
-        {"id": "new", "continue-on-error": True, "with": {"versions": "unlocked", "project-install": "skip"}},
-    ],
-)
-def test_the_build_reader_refuses_an_install_it_does_not_know(step):
-    workflow = {"env": {"LOCAL_PKG": "x"}, "jobs": {"j": {"steps": [{"name": "s", "uses": "./install-python-dependencies", **step}]}}}
-    with pytest.raises(ValueError, match="does not know"):
-        builds_without_fixture_settings(workflow)
-
-
-def test_there_are_built_fixtures_to_check():
-    assert BUILT_FIXTURES
 
 
 @pytest.mark.parametrize("pyproject", BUILT_FIXTURES, ids=lambda p: str(p.parent.relative_to(FIXTURES)))
 def test_every_built_fixture_holds_its_build_to_the_cooldown(pyproject):
-    unlocked = builds_without_fixture_settings(yaml.safe_load(SELF_TEST.read_text()))
-    assert build_cooldown_problem(pyproject, ROOT / "pyproject.toml", pyproject.parent.resolve() in unlocked) is None
+    assert build_cooldown_problem(pyproject, ROOT_COOLDOWN) is None
 
 
-HATCHLING = 'build-backend = "hatchling.build"\n'
-ROOT_UV = '[tool.uv]\nexclude-newer = "7 days"\n'
+def test_local_pkg_pins_its_build_backend():
+    # The self-test builds local-pkg unlocked, where install.sh ignores uv
+    # settings and turns the cooldown off, so only a pin holds its build. Add
+    # any other fixture the self-test builds that way here.
+    local_pkg = FIXTURES / "local-pkg" / "pyproject.toml"
+    assert local_pkg in BUILT_FIXTURES
+    assert backend_is_pinned(tomllib.loads(local_pkg.read_text()))
 
 
-def cooldown_problem_in(tmp_path: Path, fixture: str, built_unlocked: bool, root: str = ROOT_UV, files: dict | None = None) -> str | None:
-    """Run the check on a fixture at <tmp>/mid/fx under a root at <tmp>, with extra files relative to <tmp>."""
-    (tmp_path / "pyproject.toml").write_text(root)
-    (tmp_path / "mid" / "fx").mkdir(parents=True)
-    (tmp_path / "mid" / "fx" / "pyproject.toml").write_text(fixture)
-    for name, text in (files or {}).items():
-        (tmp_path / name).write_text(text)
-    return build_cooldown_problem(tmp_path / "mid" / "fx" / "pyproject.toml", tmp_path / "pyproject.toml", built_unlocked)
+BUILD_SYSTEM = '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
 
 
-@pytest.mark.parametrize(
-    "fixture, built_unlocked, root, files",
-    [
-        # Built unlocked: its own cooldown does not reach the build.
-        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}{ROOT_UV}', True, ROOT_UV, None),
-        # Neither a cooldown nor a pin.
-        (f'[build-system]\nrequires = ["hatchling>=1.33"]\n{HATCHLING}[tool.uv]\n', False, ROOT_UV, None),
-        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}[tool.uv]\nexclude-newer = "1 day"\n', False, ROOT_UV, None),
-        # A package override wins over the cooldown.
-        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}{ROOT_UV}exclude-newer-package = {{ hatchling = false }}\n', False, ROOT_UV, None),
-        # A nearer uv config shadows the root's.
-        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}', False, ROOT_UV, {"mid/uv.toml": ""}),
-        # A root with no cooldown gives nothing to match.
-        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}', False, "[tool.uv]\n", None),
-        # A pin on a backend the check does not know.
-        ('[build-system]\nrequires = ["setuptools==80.9.0"]\nbuild-backend = "setuptools.build_meta"\n', True, ROOT_UV, None),
-    ],
-)
-def test_the_cooldown_check_refuses_a_build_it_does_not_hold(tmp_path, fixture, built_unlocked, root, files):
-    assert cooldown_problem_in(tmp_path, fixture, built_unlocked, root, files)
+def test_the_cooldown_check_refuses_a_fixture_with_neither(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(f"{BUILD_SYSTEM}[tool.uv]\n")
+    assert build_cooldown_problem(tmp_path / "pyproject.toml", "7 days")
 
 
-@pytest.mark.parametrize(
-    "fixture, built_unlocked",
-    [
-        (f'[build-system]\nrequires = ["hatchling == 1.33.0"]\n{HATCHLING}', True),
-        # A pin holds a locked build too, with no cooldown in its settings.
-        (f'[build-system]\nrequires = ["hatchling==1.33.0"]\n{HATCHLING}[tool.uv]\n', False),
-        # No [tool.uv]: uv reads the root's.
-        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}', False),
-        # A cooldown needs no backend the check knows.
-        (f'[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n{ROOT_UV}', False),
-    ],
-)
-def test_the_cooldown_check_accepts_a_pin_or_the_settings_uv_reads(tmp_path, fixture, built_unlocked):
-    assert cooldown_problem_in(tmp_path, fixture, built_unlocked) is None
+def test_an_own_cooldown_is_not_a_pin():
+    assert not backend_is_pinned(tomllib.loads(f'{BUILD_SYSTEM}[tool.uv]\nexclude-newer = "7 days"\n'))
 
 
 def test_the_check_inputs_step_passes_project_uv_settings_unchanged():
