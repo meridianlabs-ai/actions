@@ -13,20 +13,22 @@ Agent work runs from maintainers' workstations, not from GitHub Actions
 ## The inspect_ai fork
 
 Meridian cannot add workflows or secrets to `UKGovernmentBEIS/inspect_ai`,
-so its automation runs on the fork, `meridianlabs-ai/inspect_ai`. Work
-branches are pushed to the fork, and their PRs are opened upstream.
+so the automation that needs them runs on the fork,
+`meridianlabs-ai/inspect_ai`. Work branches are pushed to the fork, and
+their PRs are opened upstream.
 
 ### Branch layout: `main` pristine, `meridian` default
 
-Event and scheduled workflows fire only from the default branch. If the
-default branch were a mirror of upstream `main`, adding workflows to it
-would make it diverge from upstream and put Meridian's files into every
+Scheduled workflows run only on the default branch. If the default
+branch were a mirror of upstream `main`, adding a workflow to it would
+make it diverge from upstream and put Meridian's files into every
 branch cut from it. So the fork has two branches:
 
 - `main` is a byte-pristine mirror of upstream `main`. Work branches are
   cut from it, so their diff against it is what upstream sees.
-- `meridian` is the default branch: `main` plus the Meridian-only
-  workflows.
+- `meridian` is the default branch: `main` plus the Meridian-only files,
+  `.github/workflows/sync-upstream.yml` and its test
+  `tests/test_sync_upstream_workflow.py`.
 
 The delta branch is named for who owns it, not for what it holds today.
 
@@ -46,10 +48,6 @@ the sync's App may bypass the second.
 
 Claude Security's hosted scanner needs the Claude GitHub App to read a
 repository, so the App is installed only on the repositories Claude
-Security scans (decision: Ransom, 2026-10-05). It is no longer suspended
-between scans (decision: Ransom, 2026-12-01).
-
-The rule for the Claude GitHub App is in
-[`THREAT_MODEL.md`](../THREAT_MODEL.md), under "Trust boundaries specific
-to this repo": the App is trusted nowhere, and a job that runs untrusted
-code never holds `id-token: write`.
+Security scans (decision: Ransom, 2026-10-05). The rules that follow from
+the installation are in [`THREAT_MODEL.md`](../THREAT_MODEL.md), under
+"Trust boundaries specific to this repo".

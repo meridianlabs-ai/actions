@@ -2,13 +2,19 @@
 
 > **Status, 2026-12-10:** this file moved here from the archived
 > `meridianlabs-ai/agents`. In the rest of this file, "here" and "the
-> agents repo" mean that repository. This repository has the
-> marker-delimited shared block that the design recommends, for the
-> contribution policy only: `policy/AGENTS.md` and `policy/CONTRIBUTING.md`
-> hold the shared text, and the `policy-text-check` action fails a repo's
-> CI when its copy differs (see `README.md`). The action checks for drift.
-> No automation in this repository opens sync PRs. Neither repository has
-> `templates/AGENTS.md` or `scripts/enable-claude.sh`.
+> agents repo" mean that repository. The rollout steps, the consumers and
+> the Claude Code constraints below are as of June 2026 and describe that
+> repository. The inspect_ai fork now inherits upstream's `AGENTS.md` and
+> `CLAUDE.md`: the `--append-system-prompt` flow went with the CI agents
+> (meridianlabs-ai/inspect_ai#658).
+>
+> For the contribution policy only, this repository holds the canonical
+> text of the marker-delimited block in `policy/AGENTS.md` and
+> `policy/CONTRIBUTING.md`. The blocks live in the consumer repos' own
+> files, and the `policy-text-check` action fails a repo's CI when its
+> copy differs (see `README.md`). No automation in this repository opens
+> sync PRs. Neither repository has `templates/AGENTS.md` or
+> `scripts/enable-claude.sh`.
 >
 > **Note, 2026-12-01:** the CI agent workflows this sketch relies on
 > (`claude-code-action` runs, `@claude` / `@review`, `enable-claude.sh`)
@@ -16,10 +22,8 @@
 > maintainers' workstations, so the CI rollout parts below describe
 > workflows that no longer exist.
 
-**Status: proposed.** This documents the plan for sharing
-`CLAUDE.md` / `AGENTS.md` instructions across Meridian repos. Apart from the
-contribution policy above, it's the agreed design to implement when we're
-ready.
+**Status: not planned beyond the contribution policy.** This file is kept
+for its constraints and its rejected alternatives.
 
 ## Goal
 

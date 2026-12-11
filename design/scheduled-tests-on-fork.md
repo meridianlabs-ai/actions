@@ -14,16 +14,17 @@ on the same day.
 ## `inspect-ai-scheduled-tests.yml`
 
 - **Triggers:** every two hours, on a push that changes the workflow file,
-  and by dispatch. A dispatch can name an inspect_ai branch, tag or commit
-  and add pytest arguments.
-- **Skip:** `check-commit` resolves the commit to test. A run skips the
-  tests when that commit is the one the last successful scheduled run on
-  the default branch tested.
+  and by dispatch. A dispatch can name an inspect_ai branch, a tag or a
+  commit on its `main`, and add pytest arguments.
+- **Skip:** a run skips the tests when the commit that `check-commit`
+  resolves is the one the last successful scheduled run on the default
+  branch tested.
 - **Tests:** `slow-tests` runs upstream's slow tests against the provider
   APIs, with the provider keys. `static-analysis` runs upstream's lint and
   type checks. Both run code this repository does not control: the job
   token is read-only and `cache-mode: read` stops either job saving a cache.
-- **Report:** the `report` job posts the result to Slack.
+- **Report:** the `report` job posts the result to Slack only when the
+  tested ref is inspect_ai `main` and neither test job was cancelled.
 
 ## Outputs
 
