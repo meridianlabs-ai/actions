@@ -1370,7 +1370,141 @@ def test_existing_tag_step_runs_only_for_publish_tag_and_feeds_the_outputs():
 
 def test_existing_tag_must_be_on_the_branch_release_please_manages():
     release = next(s for s in workflow()["jobs"]["release-please"]["steps"] if s.get("id") == "release")
-    assert release_please_step(EXISTING)["env"]["RELEASE_BRANCH"] == release["with"]["target-branch"]
+    assert release["with"]["target-branch"] == "${{ steps.branch.outputs.name }}"
+    assert release_please_step(EXISTING)["env"]["RELEASE_BRANCH"] == "${{ steps.branch.outputs.name }}"
+
+
+# --- the release branch: the default branch only -----------------------------------------------------
+
+GATE = "Release branch"
+
+
+def gate_env(tmp_path: Path, ref: str, default_branch: str, paths: dict) -> dict:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(FAKE_GH)
+    (bin_dir / "gh").chmod(0o755)
+    for name in ("output", "summary", "gh.log"):
+        (tmp_path / name).touch()
+    return {
+        # A runner locale in which bash's [A-Za-z] ranges also match non-ASCII letters; the step's own LC_ALL wins.
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": release_please_step(GATE)["env"].get("LC_ALL", "en_US.UTF-8"),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        # github.ref: a branch name given here is a branch ref; a full ref (refs/tags/...) is used as it is.
+        "RUN_REF": ref if ref.startswith("refs/") else f"refs/heads/{ref}",
+        "DEFAULT_BRANCH": default_branch,
+        "GH_REPO": REPO,
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "FAKE_GH_LOG": str(tmp_path / "gh.log"),
+        "FAKE_API": json.dumps(paths),
+    }
+
+
+def collect(tmp_path: Path, result: subprocess.CompletedProcess) -> ExistingRun:
+    log = tmp_path / "gh.log"
+    return ExistingRun(result, read_outputs(tmp_path / "output"), (tmp_path / "summary").read_text(), [json.loads(line) for line in log.read_text().splitlines()])
+
+
+def run_gate(tmp_path: Path, ref: str, default_branch: str = BRANCH, protected: bool = True) -> ExistingRun:
+    """Run the Release branch step. The gh stand-in reports `ref` as a branch (protected unless told otherwise) and logs any call."""
+    env = gate_env(tmp_path, ref, default_branch, api(branch=ref, protected=protected))
+    return collect(tmp_path, run_bash(release_please_step(GATE)["run"], cwd=tmp_path, env=env))
+
+
+def run_publish_tag_job(tmp_path: Path, ref: str) -> ExistingRun:
+    """Run the Release branch step, then, as the job would only if it passed, Existing release tag with its branch output."""
+    env = gate_env(tmp_path, ref, BRANCH, api(branch=ref))
+    result = run_bash(release_please_step(GATE)["run"], cwd=tmp_path, env=env)
+    if result.returncode == 0:
+        branch = read_outputs(tmp_path / "output")["name"]
+        env = {**env, "PUBLISH_TAG": TAG, "RELEASE_CREATED": "", "RELEASE_BRANCH": branch, "RELEASE_AUTHOR": APP}
+        result = run_bash(release_please_step(EXISTING)["run"], cwd=tmp_path, env=env)
+    return collect(tmp_path, result)
+
+
+def test_release_branch_is_checked_before_release_please_and_cannot_be_skipped():
+    s = release_please_step(GATE)
+    assert s["id"] == "branch"
+    assert "if" not in s and "continue-on-error" not in s
+    assert s["env"] == {
+        "RUN_REF": "${{ github.ref }}",
+        "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+        "LC_ALL": "C",
+    }
+    inputs = workflow()[True]["workflow_call"]["inputs"]
+    assert "target-branch" not in inputs and "release-branches" not in inputs
+    names = [s.get("id") or s.get("name") for s in workflow()["jobs"]["release-please"]["steps"]]
+    assert names.index("app-token") == 0
+    assert names.index("branch") == 1 < names.index("release") < names.index("existing")
+
+
+def test_default_branch_is_accepted(tmp_path):
+    # inspect_vscode releases from main, its default branch, and passes only publish-tag.
+    run = run_gate(tmp_path, BRANCH)
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert run.outputs == {"name": BRANCH}
+    assert run.gh_calls == []
+
+
+@pytest.mark.parametrize("protected", [True, False])
+@pytest.mark.parametrize("ref", ["release-candidate", "hotfix/1.4.x", "mai", "main2"])
+def test_another_branch_is_refused_protected_or_not(tmp_path, ref, protected):
+    run = run_gate(tmp_path, ref, protected=protected)
+    refused(run, "releases run only from the repository's default branch; this run's ref is another branch or a tag")
+    assert run.gh_calls == []
+
+
+def test_tag_named_like_the_default_branch_is_refused(tmp_path):
+    # A manual run can start on a tag; its ref_name would equal the default branch's name.
+    run = run_publish_tag_job(tmp_path, f"refs/tags/{BRANCH}")
+    refused(run, "releases run only from the repository's default branch; this run's ref is another branch or a tag")
+    assert run.gh_calls == []
+
+
+def test_publish_tag_from_another_branch_is_refused_before_any_api_call_or_output(tmp_path):
+    # The stand-in API would pass every publish-tag check for this branch: a protected branch and a release PR into it.
+    run = run_publish_tag_job(tmp_path, "release-candidate")
+    refused(run, "releases run only from the repository's default branch")
+    assert run.gh_calls == []
+
+
+def test_publish_tag_from_the_default_branch_reaches_the_existing_tag_checks(tmp_path):
+    run = run_publish_tag_job(tmp_path, BRANCH)
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert run.outputs == {"name": BRANCH, "release_created": "true", "tag_name": TAG, "sha": TAG_SHA}
+    assert f"on `{BRANCH}`" in run.summary
+
+
+def test_unknown_default_branch_is_refused(tmp_path):
+    refused(run_gate(tmp_path, BRANCH, default_branch=""), "could not determine the repository's default branch")
+
+
+@pytest.mark.parametrize("name", ["_main", "main½", "maín", "main#x"], ids=["leading-underscore", "non-ascii", "non-ascii-letter", "hash"])
+def test_unsupported_default_branch_name_is_refused(tmp_path, name):
+    # Run under en_US.UTF-8, where bash's ranges would match the non-ASCII letter but for the step's LC_ALL=C.
+    refused(run_gate(tmp_path, name, default_branch=name), "the repository's default branch name is not supported: it must start with an ASCII letter or digit")
+
+
+@pytest.mark.parametrize(
+    "ref, default_branch",
+    [("main\n::notice::injected", BRANCH), ("main\r::notice::injected", BRANCH), ("main\n::notice::injected",) * 2],
+    ids=["ref-newline", "ref-carriage-return", "default-newline"],
+)
+def test_gate_errors_never_echo_an_invalid_name(tmp_path, ref, default_branch):
+    # Runner stdout is parsed for workflow commands line by line, so an invalid value is never printed.
+    run = run_gate(tmp_path, ref, default_branch=default_branch)
+    assert run.result.returncode == 1
+    assert run.outputs == {}
+    assert "injected" not in run.result.stdout
+    assert [line for line in re.split(r"[\r\n]", run.result.stdout) if "::" in line] == [run.result.stdout.strip()]
+
+
+def test_branch_named_like_a_heredoc_delimiter_survives_the_output(tmp_path):
+    run = run_gate(tmp_path, "EOF", default_branch="EOF")
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert run.outputs == {"name": "EOF"}
 
 
 @pytest.mark.parametrize("tag", [TAG, VERSION, f"inspect-ai-{TAG}"])
@@ -1609,8 +1743,7 @@ def test_release_commit_in_the_runs_history_passes(tmp_path, compare):
 
 @pytest.mark.parametrize("compare", ["behind", "diverged", None])
 def test_release_commit_outside_the_runs_history_is_refused(tmp_path, compare):
-    # With a target-branch override, Release Please can release a commit from a branch other than
-    # the run's, which is the branch the publish environment's rule checks.
+    # A commit outside the run's history is not on the branch the publish environment's rule checks.
     paths: dict = {f"commits/refs/tags/{TAG}": {"sha": RELEASE_SHA}}
     if compare is not None:
         paths[f"compare/{RELEASE_SHA}...{HEAD_SHA}"] = {"status": compare}
@@ -1643,18 +1776,19 @@ def test_approval_ping_runs_for_publish_tag_and_never_blocks_the_release():
     env = release_please_step(NOTIFY)["env"]
     assert env["TAG"] == "${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}"
     assert env["SHA"] == "${{ steps.commit.outputs.sha }}"
+    assert env["BRANCH"] == "${{ steps.branch.outputs.name }}"
     assert "--max-time" in release_please_step(NOTIFY)["run"]
 
 
-def test_approval_ping_names_the_tag_and_commit(tmp_path):
+def test_approval_ping_names_the_tag_commit_and_branch(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "curl").write_text(FAKE_CURL)
     (bin_dir / "curl").chmod(0o755)
     log = tmp_path / "curl.log"
-    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_CURL_LOG": str(log), "SLACK_APPROVALS_WEBHOOK_URL": "https://hooks.example/x", "APPROVERS": "", "REPO": REPO, "TAG": TAG, "SHA": TAG_SHA, "ACTIONS_URL": "https://github.com/run"}
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_CURL_LOG": str(log), "SLACK_APPROVALS_WEBHOOK_URL": "https://hooks.example/x", "APPROVERS": "", "REPO": REPO, "TAG": TAG, "SHA": TAG_SHA, "BRANCH": "hotfix/1.4.x", "ACTIONS_URL": "https://github.com/run"}
     result = run_bash(release_please_step(NOTIFY)["run"], cwd=tmp_path, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     text = json.loads(log.read_text())["text"]
-    assert f"*{REPO}* {TAG} release (commit {TAG_SHA[:12]})" in text
+    assert f"*{REPO}* {TAG} release (commit {TAG_SHA[:12]} on `hotfix/1.4.x`)" in text
     assert "*awaiting approval*" in text

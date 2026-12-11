@@ -61,18 +61,25 @@ name: Release Please — VS Code extension (reusable)
 # job then also outputs that tag as created (after checking that it names an
 # immutable, published GitHub release the Release Please App created at the
 # tag's current commit, that the commit is the merge commit of a Release
-# Please PR the App opened into the run's release branch, which must be
-# protected, and that this run created no other), and the build job checks out
-# the tag's commit, as it does for a release this run creates. The caller must
-# turn on immutable releases; a release published before that passes only once
-# it is republished (set it to draft and publish it). Leave it empty for normal
-# runs. A hotfix tag is retried from its hotfix branch, which must be
-# protected for the retry to pass.
+# Please PR the App opened into the default branch, which must be protected,
+# and that this run created no other), and the build job checks out the tag's
+# commit, as it does for a release this run creates. The caller must turn on
+# immutable releases; a release published before that passes only once it is
+# republished (set it to draft and publish it). Leave it empty for normal
+# runs.
+#
+# Releases, normal runs and publish-tag retries alike, run only from the
+# repository's default branch: a run on any other branch, or on a tag, fails
+# before Release Please runs. Dispatch a publish-tag retry from the default
+# branch. The default is the one the run's event recorded when the run
+# started, so a rerun keeps the default it started with. A hotfix release from
+# another branch needs this check widened in a PR here and the caller's
+# publish environment's deployment branch policy widened in its settings.
 #
 # Caller (in a consuming repo, .github/workflows/release.yml):
 #   name: Release
 #   on:
-#     push: { branches: [main] }
+#     push: { branches: [main] } # the repository's default branch
 #     workflow_dispatch:
 #       inputs:
 #         publish-tag:
@@ -123,10 +130,6 @@ on:
         description: "Space/comma-separated GitHub logins to @-mention in the Slack approval ping (resolved via slack-ids.json). Optional."
         type: string
         default: ""
-      target-branch:
-        description: "Branch Release Please manages. Leave empty for the default branch (normal releases); set to a maintenance branch (e.g. hotfix/1.4.x) to cut a hotfix release from a released tag."
-        type: string
-        default: ""
       publish-tag:
         description: "Build and output an EXISTING release tag (e.g. v1.2.3) for the caller's publish job, to publish a release that never reached the marketplaces. Leave empty for normal runs."
         type: string
@@ -167,6 +170,41 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      # Releases run only from the repository's default branch, normal runs
+      # and publish-tag retries alike. Whoever starts the run chooses its ref,
+      # so the full ref (github.ref) must be refs/heads/<default branch>: a
+      # run on any other branch, or on a tag with the default branch's name,
+      # fails here, before Release Please runs or publish-tag writes an
+      # output, whether or not that branch is protected. The default is the
+      # one the run's event recorded when the run started, so a rerun keeps
+      # the default it started with. The errors never print a value that
+      # failed its shape check, so a value with a line break cannot become a
+      # workflow command. The output delimiter contains a colon, which no
+      # branch name can.
+      - name: Release branch
+        id: branch
+        env:
+          RUN_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
+          LC_ALL: C
+        run: |
+          if [ -z "$DEFAULT_BRANCH" ]; then
+            echo "::error::could not determine the repository's default branch"
+            exit 1
+          fi
+          if [ "$RUN_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::releases run only from the repository's default branch; this run's ref is another branch or a tag"
+            exit 1
+          fi
+          RELEASE_BRANCH="$DEFAULT_BRANCH"
+          if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
+            echo "::error::the repository's default branch name is not supported: it must start with an ASCII letter or digit and contain only ASCII letters, digits, periods, underscores, slashes and hyphens"
+            exit 1
+          fi
+          { echo "name<<END:"; echo "$RELEASE_BRANCH"; echo "END:"; } >> "$GITHUB_OUTPUT"
+          echo "Release branch: $RELEASE_BRANCH"
+
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
         with:
@@ -177,14 +215,10 @@ jobs:
           # strategy, include-v-in-tag, changelog-sections).
           config-file: ${{ inputs.config-file }}
           manifest-file: ${{ inputs.manifest-file }}
-          # Default to the branch the run was triggered from (github.ref_name):
-          # push to main → main; a workflow_dispatch from a maintenance branch →
-          # that branch. This keeps the Release Please target on the run's
-          # branch, so a hotfix is driven solely by the "Use workflow from"
-          # branch selector — no separate input to mismatch. The build checks
-          # out the commit Release Please releases (the Release commit step).
-          # The target-branch input remains an optional explicit override.
-          target-branch: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          # The default branch the Release branch step checked. The build
+          # checks out the commit Release Please releases (the Release commit
+          # step).
+          target-branch: ${{ steps.branch.outputs.name }}
 
       # Release Please's changelog template hard-codes "### ⚠ BREAKING CHANGES"
       # (no config option changes it) and rewrites the release PR on every
@@ -200,7 +234,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
-          TARGET_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          TARGET_BRANCH: ${{ steps.branch.outputs.name }}
         run: |
           python3 - <<'PY'
           import base64, json, os, re, subprocess, sys, tempfile
@@ -303,23 +337,25 @@ jobs:
       #   old mutable release edited and republished, so the checks below
       #   bound what gets built;
       # - that commit reachable from the branch Release Please manages in this
-      #   run, which must be a protected branch;
+      #   run, the default branch (the Release branch step), which must be a
+      #   protected branch;
       # - that commit the merge commit of a merged PR into that branch that the
       #   Release Please App opened from its release branch, so a commit from
       #   inside a merged PR's history, or any other reviewed commit, is
       #   refused.
-      # The tag and the branch are caller inputs: each is validated against a
-      # shape that starts with a letter or digit, and reaches gh only inside an
-      # API path. The build checks out the commit checked here. The job summary
+      # The tag is the caller's publish-tag input; the branch is the default
+      # branch from the run's event, which the Release branch step checked the
+      # run's ref against. Each is validated against a shape that starts with
+      # a letter or digit, and reaches gh only inside an API path. The build checks out the commit checked here. The job summary
       # names the tag, the commit, the branch and the release PR; the approval
-      # ping names the tag and the commit.
+      # ping names the tag, the commit and the branch.
       - name: Existing release tag
         id: existing
         if: ${{ inputs.publish-tag != '' }}
         env:
           PUBLISH_TAG: ${{ inputs.publish-tag }}
           RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
-          RELEASE_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          RELEASE_BRANCH: ${{ steps.branch.outputs.name }}
           RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -403,9 +439,8 @@ jobs:
       # publish code the tag doesn't contain. GitHub keeps a tag that already
       # exists when a release is created for it, so the step also requires the
       # tag to point at that commit. The commit must also be the run's commit
-      # or an ancestor of it: the publish environment's branch rule checks the
-      # run's branch, and a target-branch override could otherwise release
-      # another branch's code. No continue-on-error: an empty `sha` output
+      # or an ancestor of it, since the publish environment's branch rule
+      # checks the run's branch. No continue-on-error: an empty `sha` output
       # would make the build check out the triggering commit.
       - name: Release commit
         id: commit
@@ -459,8 +494,9 @@ jobs:
       # one, @-mentioning the approvers, so the publish awaiting approval is
       # noticed (GitHub's own deployment-review notifications are unreliable —
       # e.g. suppressed for the actor who triggered the run). The message names
-      # the commit the build checks out. No-ops if the webhook secret is unset.
-      # A failed or stalled ping must not block the release.
+      # the commit the build checks out and the release branch. No-ops if the
+      # webhook secret is unset. A failed or stalled ping must not block the
+      # release.
       - name: Notify Slack — release awaiting publish approval
         continue-on-error: true
         if: ${{ steps.release.outputs.release_created == 'true' || steps.existing.outputs.release_created == 'true' }}
@@ -471,6 +507,7 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}
           SHA: ${{ steps.commit.outputs.sha }}
+          BRANCH: ${{ steps.branch.outputs.name }}
           # This run contains the gated publish job, so deep-link straight to it.
           ACTIONS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -493,7 +530,7 @@ jobs:
               fi
             done
           fi
-          text=":rocket: *${REPO}* ${TAG} release (commit ${SHA:0:12}) — Marketplace publish is *awaiting approval*.${mentions} Review: ${ACTIONS_URL}"
+          text=":rocket: *${REPO}* ${TAG} release (commit ${SHA:0:12} on \`${BRANCH}\`) — Marketplace publish is *awaiting approval*.${mentions} Review: ${ACTIONS_URL}"
           curl -sf --max-time 30 -X POST -H 'Content-type: application/json' \
             --data "$(jq -n --arg t "$text" '{text: $t}')" \
             "$SLACK_APPROVALS_WEBHOOK_URL"

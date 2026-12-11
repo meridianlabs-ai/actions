@@ -107,17 +107,27 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   workflow_dispatch rebuild and publish an existing release tag; it is
   validated as a tag shape, must name an immutable, published release the
   Release Please App created at the tag's current commit, that commit must be
-  the merge commit of a Release Please PR into the run's release branch,
-  which must be protected, and it goes through the same environment
-  approval. Immutability stops later edits to a release published while the
-  setting is on, and the author check a release made by hand. Neither stops
+  the merge commit of a Release Please PR into the default branch, which
+  must be protected, and it goes through the same environment approval. The
+  run's ref is chosen by whoever starts the run, so every run, with or
+  without `publish-tag`, fails before Release Please runs unless its full
+  ref is the default branch recorded in the triggering event
+  (`refs/heads/<default>`, so a tag of the same name is refused). A rerun
+  keeps that recorded default, so after the repository changes its default
+  branch, a rerun of an earlier run still checks against the old one.
+  Someone who can push workflow files to another branch could still call an older
+  pin of this workflow from it; the caller's publish environment, whose
+  deployment branch policy allows only the default branch, is what stops
+  that branch from publishing. Immutability stops later edits to a release
+  published while the setting is on, and the author check a release made by
+  hand. Neither stops
   a release made by a workflow that reads the App key, which is an org
   secret, or a release published before the setting, edited and published
   again. The merge-commit check is the bound for all of these: the commit
   must be the merge of a PR the App opened from its release branch, so it
   was the branch's head when a Release Please PR merged. That PR was reviewed only
   as far as the branch's rules require review: `main` in inspect_vscode
-  requires an approval, and a hotfix branch may not.
+  requires an approval.
 - **A built docs site is repo output.** In `publish-docs.yml` the `build`
   job runs the calling repo's code at the release tag (its install, Quarto's
   pre- and post-render scripts, any executed cells), and the `deploy` job
