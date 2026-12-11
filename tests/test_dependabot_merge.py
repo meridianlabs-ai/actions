@@ -650,6 +650,8 @@ def test_credentialed_job_runs_only_first_party_code():
     credentialed = {name: job for name, job in jobs.items() if "secrets." in json.dumps(job) or "environment" in job}
     assert list(credentialed) == ["merge"]
     for job in credentialed.values():
+        # No container, services or job env: each could run third-party code or change the job's environment.
+        assert set(job) <= {"runs-on", "timeout-minutes", "environment", "cache-mode", "steps"}
         steps = job["steps"]
         assert {s["uses"].split("@")[0] for s in steps if "uses" in s} <= FIRST_PARTY_ACTIONS
         assert [s["run"] for s in steps if "run" in s] == [MERGE_COMMAND]
