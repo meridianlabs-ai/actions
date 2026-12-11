@@ -18,6 +18,9 @@ The rules:
   - requirements-file is not '-' (uv reads standard input).
   - an input applies only to the versions value its table row allows.
   - unlocked needs actions-cache none and project-uv-settings ignore.
+  - project-uv-settings ignore is only for unlocked. locked and
+    hashed-requirements keep the project uv settings, so the cooldown still
+    holds back the build requirements uv resolves at install time.
   - unlocked with project-install skip installs at least one package and has
     no extras.
   - wheels-only is not for locked.
@@ -172,6 +175,12 @@ def main() -> None:
             )
         if v["project-install"] == "skip" and v["extras"].strip():
             fail("extras", "does not apply with versions: unlocked and project-install: skip.")
+
+    # locked and hashed-requirements still resolve build requirements (the
+    # project's build backend, a package with no wheel) at install time. The
+    # project uv settings, the cooldown among them, hold those back.
+    if v["project-uv-settings"] == "ignore" and versions != "unlocked":
+        fail("project-uv-settings", f"ignore applies only to versions: unlocked, not {versions}.")
 
     # script runs its own Python environment in the uv cache.
     if v["script"]:

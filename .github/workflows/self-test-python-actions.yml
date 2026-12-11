@@ -365,7 +365,6 @@ jobs:
           requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
           environment-dir: ${{ runner.temp }}/hashed-env
           package-format: wheels-only
-          project-uv-settings: ignore
           actions-cache: none
       - name: A second call into the same environment-dir succeeds
         uses: ./install-python-dependencies
@@ -375,7 +374,6 @@ jobs:
           requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
           environment-dir: ${{ runner.temp }}/hashed-env
           package-format: wheels-only
-          project-uv-settings: ignore
           actions-cache: none
       - name: uv pip check passes on the full closure
         shell: bash
@@ -389,7 +387,6 @@ jobs:
           python-version: "3.11"
           requirements-file: ${{ env.HASHED_DIR }}/requirements-missing-hash.txt
           environment-dir: ${{ runner.temp }}/missing-hash-env
-          project-uv-settings: ignore
           actions-cache: none
       - name: Install a short closure, then uv pip check fails
         uses: ./install-python-dependencies
@@ -398,7 +395,6 @@ jobs:
           python-version: "3.11"
           requirements-file: ${{ env.HASHED_DIR }}/requirements-missing-dep.txt
           environment-dir: ${{ runner.temp }}/short-env
-          project-uv-settings: ignore
           actions-cache: none
       - name: uv pip check fails on the short closure
         id: short_check
@@ -416,7 +412,10 @@ jobs:
           echo "missing hash and short closure both failed"
 
   # A script call, then a later uv run --locked --script installs nothing: the
-  # script Python environment is already synced in the uv cache.
+  # script Python environment is already synced in the uv cache. Both runs
+  # apply the uv settings. The script's inline [tool.uv] sets the cooldown
+  # do_thing.py.lock was locked under, so a change to the root's does not
+  # make the lock stale.
   script-install:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -430,13 +429,12 @@ jobs:
           python-version: "3.11"
           project-dir: ${{ env.SCRIPT_DIR }}
           script: do_thing.py
-          project-uv-settings: ignore
           actions-cache: none
       - name: A later uv run --locked --script installs nothing
         working-directory: ${{ env.SCRIPT_DIR }}
         shell: bash
         run: |
-          out=$(uv run --no-config --locked --script do_thing.py 2>&1)
+          out=$(uv run --locked --script do_thing.py 2>&1)
           printf '%s\n' "$out"
           if printf '%s\n' "$out" | grep -E 'Installed|Prepared|Building' >/dev/null; then
             echo "::error::the script run installed something"; exit 1
@@ -478,7 +476,6 @@ jobs:
           python-version: "3.11"
           project-dir: ${{ env.LOCKED_PROJECT }}
           requirements-file: ${{ github.workspace }}/${{ env.HASHED_DIR }}/requirements.txt
-          project-uv-settings: ignore
           actions-cache: none
       - name: The locked and the hashed packages both import
         shell: bash
@@ -571,6 +568,37 @@ jobs:
           python-version: "3.11"
           requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
           also-install-without-deps: ./some/path
+      # Each of these would install if the composite did not pass
+      # project-uv-settings to check_inputs.
+      - name: project-uv-settings ignore with a locked project stops
+        id: ignore_locked
+        continue-on-error: true
+        uses: ./install-python-dependencies
+        with:
+          versions: locked
+          python-version: "3.11"
+          project-dir: ${{ env.LOCKED_PROJECT }}
+          project-uv-settings: ignore
+      - name: project-uv-settings ignore with a locked script stops
+        id: ignore_script
+        continue-on-error: true
+        uses: ./install-python-dependencies
+        with:
+          versions: locked
+          python-version: "3.11"
+          project-dir: ${{ env.SCRIPT_DIR }}
+          script: do_thing.py
+          project-uv-settings: ignore
+      - name: project-uv-settings ignore with hashed-requirements stops
+        id: ignore_hashed
+        continue-on-error: true
+        uses: ./install-python-dependencies
+        with:
+          versions: hashed-requirements
+          python-version: "3.11"
+          requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
+          environment-dir: ${{ runner.temp }}/ignore-hashed-env
+          project-uv-settings: ignore
       - name: Every invalid call failed in check_inputs
         shell: bash
         env:
@@ -583,10 +611,13 @@ jobs:
             ${{ steps.wheels_locked.outcome }}
             ${{ steps.nonlocal_nodeps.outcome }}
             ${{ steps.nodeps_hashed.outcome }}
+            ${{ steps.ignore_locked.outcome }}
+            ${{ steps.ignore_script.outcome }}
+            ${{ steps.ignore_hashed.outcome }}
         run: |
           # A missing or misnamed step id gives an empty outcome, so count them.
           read -ra outcomes <<< "$OUTCOMES"
-          [ ${#outcomes[@]} -eq 8 ] || { echo "::error::expected 8 outcomes, got ${#outcomes[@]} (outcomes: $OUTCOMES)"; exit 1; }
+          [ ${#outcomes[@]} -eq 11 ] || { echo "::error::expected 11 outcomes, got ${#outcomes[@]} (outcomes: $OUTCOMES)"; exit 1; }
           for o in "${outcomes[@]}"; do
             [ "$o" = failure ] || { echo "::error::an invalid call did not fail (outcomes: $OUTCOMES)"; exit 1; }
           done
