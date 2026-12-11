@@ -1,78 +1,55 @@
 # Inspect AI Scheduled Tests
 
-This repository contains a GitHub Actions workflow that runs [inspect_ai](https://github.com/UKGovernmentBEIS/inspect_ai) tests on a regular schedule and on-demand.
+The scheduled workflow, `.github/workflows/inspect-ai-scheduled-tests.yml`,
+runs the test suite of upstream
+[inspect_ai](https://github.com/UKGovernmentBEIS/inspect_ai) with
+`--runslow` and `--runapi`. It supplies credentials for the live provider
+API tests. The workflow's
+own header has the details and its security contract. A plan to move these
+tests and their triage onto the fork's `meridian` branch was dropped with
+the CI agent workflows (decision: Ransom, 2026-12-01).
 
-## Workflow: `inspect-ai-scheduled-tests.yml`
+## Triggers
 
-### Purpose
+- **Schedule:** every two hours.
+- **Push:** a push, on any branch, that changes the workflow file.
+- **Dispatch:** by hand from the Actions tab ("Inspect AI Scheduled Tests",
+  "Run workflow"), with these inputs:
+  - `run_slow_tests` (default true): run the tests.
+  - `inspect_ai_ref`: an inspect_ai branch, a tag, or a commit on its
+    `main`. Empty means `main`. When the tests run, only an empty ref or
+    `main` is eligible for a Slack report.
+  - `pytest_args`: more pytest arguments, split on spaces. Only letters,
+    digits and `_./=:,-` are allowed, so no quoting.
+  - `test_slack_access` (default false): post a test message to the Slack
+    channel. For a Slack-only check, also set `run_slow_tests` to false.
+    Then confirm that the test message for your run appears in the
+    channel, because the job can succeed when Slack rejects the post.
 
-The workflow addresses the need to run inspect_ai tests that are excluded from the regular CI flow:
-- **Slow tests** (`--runslow`): Long-running tests that are too slow for regular CI
-- **API tests** (`--runapi`): Tests that require external API credentials or secrets
+A run can skip the tests when its commit was already tested. The workflow
+file is the source for the exact skip, report and artifact conditions.
 
-### Schedule
+## Jobs
 
-- **Automatic**: Every 2 hours, slow tests run if inspect_ai main has a commit that has not passed a scheduled run
-- **Manual**: Both test types can be triggered manually via GitHub Actions UI
+- **`check-commit`** resolves the inspect_ai commit to test and decides the
+  skip.
+- **`slow-tests`** runs `pytest --runslow --runapi` with the provider keys,
+  as two matrix legs, asyncio and trio (`--runtrio`), on the larger
+  `slow_test_runner` runner. It installs inspect_ai's dev dependencies
+  from its `uv.lock` at the tested commit, on Python 3.11. Before the tests
+  it pulls the two images that inspect_ai's litellm-proxy tests run in
+  Docker, which inspect_ai pins by digest in
+  `tests/test_helpers/litellm_proxy/compose.yaml`. The job times
+  out after 180 minutes. The default pytest timeout of each test is 900
+  seconds (asyncio) or 1500 seconds (trio). A test's own `timeout` marker
+  overrides it, and so does a `--timeout` in the dispatch `pytest_args`.
+- **`static-analysis`** runs upstream's `ruff check`, `ruff format --check`
+  and `mypy` with the same locked dependencies.
+- **`report`** can post the result to Slack, and can upload the artifacts
+  `last-inspect-ai-sha` (read by the skip) and `triage-context`.
+- **`test-slack-access`** runs only on a dispatch with `test_slack_access`,
+  and posts a test message.
 
-### Jobs
-
-#### Slow Tests Job
-- **Trigger**: Runs automatically on schedule or when manually triggered with `run_slow_tests: true`
-- **Purpose**: Executes tests marked as slow using `pytest --runslow`
-- **Timeout**: 60 minutes
-- **Dependencies**: Installs inspect_ai with development dependencies
-
-#### API Tests Job
-- **Trigger**: Only runs when manually triggered with `run_api_tests: true`
-- **Purpose**: Executes tests that require API access using `pytest --runapi`
-- **Timeout**: 30 minutes
-- **Dependencies**: Installs inspect_ai with development dependencies
-- **Requirements**: May require repository secrets for API credentials
-
-### Required Setup
-
-#### Slow Tests
-No additional setup is required for slow tests. The workflow will automatically install inspect_ai with development dependencies from its `uv.lock` and run the slow tests.
-
-Before the tests, the job pulls the two images that inspect_ai's litellm-proxy tests run in Docker: a LiteLLM proxy and Postgres. inspect_ai pins both by digest in `tests/test_helpers/litellm_proxy/compose.yaml`, and its tests skip when the images are absent.
-
-#### API Tests  
-API tests may require repository secrets to be configured if the tests need external API credentials. Check the inspect_ai repository documentation for specific requirements.
-
-### Manual Execution
-
-To run the workflow manually:
-
-1. Go to the Actions tab in your GitHub repository
-2. Select "Inspect AI Scheduled Tests"
-3. Click "Run workflow"
-4. Choose options:
-   - **Run slow tests**: Execute slow tests (default: true)
-   - **Run API tests**: Execute API tests (default: false, requires secrets)
-
-### Error Reporting
-
-When tests fail:
-- GitHub Actions will show the failure in the workflow run
-- Error messages are marked with `::error::` for visibility
-- TODO: Future enhancement to add Slack notifications or other alerting mechanisms
-
-### Workflow Features
-
-- **Repository Checkout**: Automatically clones the latest inspect_ai code
-- **Python Setup**: Uses Python 3.11
-- **Dependency Installation**: Installs inspect_ai with development dependencies
-- **Option Verification**: Checks if pytest options are available
-- **Verbose Output**: Uses `-v` flag for detailed test output
-- **Timeout Protection**: Prevents jobs from running indefinitely (60 minutes)
-- **Conditional Execution**: Job only runs when appropriate conditions are met
-
-### Customization
-
-To modify the workflow:
-
-1. **Schedule**: Edit the cron expression in the `schedule` section
-2. **Python Version**: Change `python-version` in the setup steps
-3. **Timeout**: Adjust `timeout-minutes` value as needed
-4. **Reporting**: Implement custom notification logic in the "Report test results" step
+`slow-tests` and `static-analysis` run code this repository does not
+control: the job token is read-only, and `cache-mode: read` stops either
+job saving a cache.
