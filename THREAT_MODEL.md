@@ -109,9 +109,10 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   Release Please App created at the tag's current commit, that commit must be
   the merge commit of a Release Please PR into the default branch, which
   must be protected, and it goes through the same environment approval. The
-  release branch is the run's ref name, which whoever starts the run
-  chooses, so every run, with or without `publish-tag`, fails before Release
-  Please runs unless that ref is the repository's default branch. Someone
+  run's ref is chosen by whoever starts the run, so every run, with or
+  without `publish-tag`, fails before Release Please runs unless its full
+  ref is the repository's default branch (`refs/heads/<default>`, so a tag
+  of the same name is refused). Someone
   who can push workflow files to another branch could still call an older
   pin of this workflow from it; the caller's publish environment, whose
   deployment branch policy allows only the default branch, is what stops

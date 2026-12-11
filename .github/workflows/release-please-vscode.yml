@@ -69,8 +69,9 @@ name: Release Please — VS Code extension (reusable)
 # runs.
 #
 # Releases, normal runs and publish-tag retries alike, run only from the
-# repository's default branch: a run on any other ref fails before Release
-# Please runs. The default is the one the run's event recorded when the run
+# repository's default branch: a run on any other branch, or on a tag, fails
+# before Release Please runs. Dispatch a publish-tag retry from the default
+# branch. The default is the one the run's event recorded when the run
 # started, so a rerun keeps the default it started with. A hotfix release from
 # another branch needs this check widened in a PR here and the caller's
 # publish environment's deployment branch policy widened in its settings.
@@ -78,7 +79,7 @@ name: Release Please — VS Code extension (reusable)
 # Caller (in a consuming repo, .github/workflows/release.yml):
 #   name: Release
 #   on:
-#     push: { branches: [main] }
+#     push: { branches: [main] } # the repository's default branch
 #     workflow_dispatch:
 #       inputs:
 #         publish-tag:
@@ -170,8 +171,9 @@ jobs:
           permission-pull-requests: write
 
       # Releases run only from the repository's default branch, normal runs
-      # and publish-tag retries alike. The release branch is the run's ref
-      # name, which whoever starts the run chooses, so a run on any other ref
+      # and publish-tag retries alike. Whoever starts the run chooses its ref,
+      # so the full ref (github.ref) must be refs/heads/<default branch>: a
+      # run on any other branch, or on a tag with the default branch's name,
       # fails here, before Release Please runs or publish-tag writes an
       # output, whether or not that branch is protected. The default is the
       # one the run's event recorded when the run started, so a rerun keeps
@@ -182,7 +184,7 @@ jobs:
       - name: Release branch
         id: branch
         env:
-          RELEASE_BRANCH: ${{ github.ref_name }}
+          RUN_REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
           LC_ALL: C
@@ -191,10 +193,11 @@ jobs:
             echo "::error::could not determine the repository's default branch"
             exit 1
           fi
-          if [ "$RELEASE_BRANCH" != "$DEFAULT_BRANCH" ]; then
-            echo "::error::releases run only from the repository's default branch; this run's ref is another branch"
+          if [ "$RUN_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::releases run only from the repository's default branch; this run's ref is another branch or a tag"
             exit 1
           fi
+          RELEASE_BRANCH="$DEFAULT_BRANCH"
           if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
             echo "::error::the repository's default branch name is not supported: it must start with a letter or digit and contain only letters, digits, periods, underscores, slashes and hyphens"
             exit 1

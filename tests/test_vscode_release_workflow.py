@@ -1391,7 +1391,8 @@ def gate_env(tmp_path: Path, ref: str, default_branch: str, paths: dict) -> dict
         "LANG": "en_US.UTF-8",
         "LC_ALL": release_please_step(GATE)["env"].get("LC_ALL", "en_US.UTF-8"),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "RELEASE_BRANCH": ref,
+        # github.ref: a branch name given here is a branch ref; a full ref (refs/tags/...) is used as it is.
+        "RUN_REF": ref if ref.startswith("refs/") else f"refs/heads/{ref}",
         "DEFAULT_BRANCH": default_branch,
         "GH_REPO": REPO,
         "GITHUB_OUTPUT": str(tmp_path / "output"),
@@ -1428,7 +1429,7 @@ def test_release_branch_is_checked_before_release_please_and_cannot_be_skipped()
     assert s["id"] == "branch"
     assert "if" not in s and "continue-on-error" not in s
     assert s["env"] == {
-        "RELEASE_BRANCH": "${{ github.ref_name }}",
+        "RUN_REF": "${{ github.ref }}",
         "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
         "LC_ALL": "C",
     }
@@ -1451,7 +1452,14 @@ def test_default_branch_is_accepted(tmp_path):
 @pytest.mark.parametrize("ref", ["release-candidate", "hotfix/1.4.x", "mai", "main2"])
 def test_another_branch_is_refused_protected_or_not(tmp_path, ref, protected):
     run = run_gate(tmp_path, ref, protected=protected)
-    refused(run, "releases run only from the repository's default branch; this run's ref is another branch")
+    refused(run, "releases run only from the repository's default branch; this run's ref is another branch or a tag")
+    assert run.gh_calls == []
+
+
+def test_tag_named_like_the_default_branch_is_refused(tmp_path):
+    # A manual run can start on a tag; its ref_name would equal the default branch's name.
+    run = run_publish_tag_job(tmp_path, f"refs/tags/{BRANCH}")
+    refused(run, "releases run only from the repository's default branch; this run's ref is another branch or a tag")
     assert run.gh_calls == []
 
 
