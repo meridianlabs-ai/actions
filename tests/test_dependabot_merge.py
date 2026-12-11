@@ -31,6 +31,7 @@ spec.loader.exec_module(dm)
 REPO = "meridianlabs-ai/inspect_scout"
 SHA = "d21865bd30511382189b1431621db17f7e2bc0f2"
 OLD_SHA = "0" * 40
+MERGE_SHA = "e" * 40  # the PR's test merge commit
 
 # The head commit message of inspect_scout pr 822 (2026-11-12), trimmed.
 GROUPED_MESSAGE = """build: bump the python-packages group with 3 updates
@@ -92,6 +93,7 @@ def pr(number=822, ref="dependabot/uv/python-packages-0a0afc6848", sha=SHA, labe
         "node_id": f"PR_node_{number}",
         "user": {"login": dm.DEPENDABOT},
         "head": {"sha": sha, "ref": ref},
+        "merge_commit_sha": MERGE_SHA,
         "labels": [{"name": n} for n in labels],
         "base": {"ref": "main"},
         "state": "open",
@@ -463,6 +465,8 @@ def reads(prs, checks=(run("lint"),), labels=("no-auto-merge",), rules=None):
         rf"repos/{REPO}/issues/\d+/events\?per_page=100": [[{"event": "labeled"}]],
         rf"repos/{REPO}/commits/{SHA}/check-runs\?.*": [{"check_runs": list(checks)}],
         rf"repos/{REPO}/commits/{SHA}/status\?per_page=100": [{"statuses": []}],
+        rf"repos/{REPO}/commits/{MERGE_SHA}/check-runs\?.*": [{"check_runs": []}],
+        rf"repos/{REPO}/commits/{MERGE_SHA}/status\?per_page=100": [{"statuses": []}],
     }
 
 
@@ -523,6 +527,15 @@ def test_checks_not_passed_get_no_write(fake, checks, reviews):
     assert dm.handle_repo(REPO, POLICY, live=True)
     assert f.writes == []
     assert dm.log_lines[-1] == f"{REPO}#822 skip: required checks not all passed yet"
+
+
+def test_required_check_on_test_merge_commit_is_left_for_a_person(fake):
+    # GitHub may count it instead of the head's; the job reads only the head's.
+    f = fake(prs=[pr()])
+    f.reads[rf"repos/{REPO}/commits/{MERGE_SHA}/check-runs\?.*"] = [{"check_runs": [run("lint")]}]
+    assert dm.handle_repo(REPO, POLICY, live=True)
+    assert f.writes == []
+    assert dm.log_lines[-1] == f"{REPO}#822 skip: a required check reports on the test merge commit"
 
 
 def test_approved_at_head_gets_merge_again_without_approval(fake):
@@ -586,7 +599,9 @@ def test_base_read_again_before_each_write(fake, read, change, written, reason):
     change_base_from_read(f, read, change)
     assert dm.handle_repo(REPO, POLICY, live=True)
     assert [w[3].rsplit("/", 1)[-1] for w in f.writes] == written
-    assert dm.log_lines[-1] == f"{REPO}#822 skip: {reason}"
+    skipped = dm.log_lines.index(f"{REPO}#822 skip: {reason}")
+    # The approval given just before the base changed stays: the log says so.
+    assert dm.log_lines[skipped + 1 :] == ([f"  the App's approval at {SHA[:10]} stays on the PR"] if written else [])
 
 
 def test_already_approved_reads_base_again_before_merge(fake):

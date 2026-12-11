@@ -296,6 +296,19 @@ def base_unchanged(repo: str, n: int, branch: str) -> bool:
     return reason is None
 
 
+def commit_checks(repo: str, sha: str) -> tuple[list[dict], list[dict]]:
+    """The check runs and commit statuses reported on one commit."""
+    runs = [
+        r
+        for page in gh_pages(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
+        for r in page["check_runs"]
+    ]
+    statuses = [
+        s for page in gh_pages(f"repos/{repo}/commits/{sha}/status?per_page=100") for s in page["statuses"]
+    ]
+    return runs, statuses
+
+
 def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bool) -> None:
     # Read now, not from the repository's PR list: a PR closed, a label added,
     # or a base changed while the job worked through earlier PRs counts.
@@ -319,14 +332,17 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
     if reason:
         log(f"{repo}#{n} skip: {reason}")
         return
-    runs = [
-        r
-        for page in gh_pages(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
-        for r in page["check_runs"]
-    ]
-    statuses = [
-        s for page in gh_pages(f"repos/{repo}/commits/{sha}/status?per_page=100") for s in page["statuses"]
-    ]
+    # GitHub may count a required check reported on the PR's test merge commit
+    # rather than on its head. The job reads the head's checks only, so it
+    # leaves such a PR for a person.
+    merge_sha = pr.get("merge_commit_sha")
+    if merge_sha and merge_sha != sha:
+        merge_runs, merge_statuses = commit_checks(repo, merge_sha)
+        reported = {r["name"] for r in merge_runs} | {s["context"] for s in merge_statuses}
+        if reported & {context for context, _ in required}:
+            log(f"{repo}#{n} skip: a required check reports on the test merge commit")
+            return
+    runs, statuses = commit_checks(repo, sha)
     # Approve and merge only once the checks pass, with the base read again
     # just before each write; a later hourly run looks at a PR still waiting.
     if not checks_passed(required, runs, statuses):
@@ -341,6 +357,10 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
             return
         approve(repo, n, sha, live)
     if not base_unchanged(repo, n, branch):
+        # The approval call pins the head, not the base, so a base change
+        # just after the last read leaves the App's approval in place.
+        if not approved and live:
+            log(f"  the App's approval at {sha[:10]} stays on the PR")
         return
     write(
         live,

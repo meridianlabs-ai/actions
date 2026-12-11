@@ -284,9 +284,12 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   produced by Dependabot's push and sits directly on the base branch, and
   whose base never changed, by the base and events it reads again just
   before the approval and just before the merge
-  (`tests/test_dependabot_merge.py`). GitHub's merge call pins the head
-  commit, not the base, so a base change in the moment between that read
-  and the merge call is not caught.
+  (`tests/test_dependabot_merge.py`). GitHub's approve and merge calls pin
+  the head commit, not the base, so a base change in the moment between a
+  read and either call is not caught. After such a change just past the
+  approval the job does not merge, and its approval stays until GitHub
+  dismisses it as stale, which it does when the retarget changes the PR's
+  diff or merge base.
 - The Dependabot merge job, which holds the `meridian-dependabot-merger` App
   key and token, runs only first-party code: `actions/checkout`,
   `actions/create-github-app-token`, and its script on the runner's Python

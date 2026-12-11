@@ -97,8 +97,13 @@ A PR it blocks waits for a person, and each run logs a failing merge call
   with write access who retargets it could otherwise get that branch's
   commits merged under the App's approval. The job reads the base and its
   events again just before the approval and just before the merge. GitHub's
-  approve and merge calls pin the head commit but not the base, so the
-  remaining gap is the moment between that read and the merge call.
+  approve and merge calls pin the head commit but not the base, so a change
+  in the moment between a read and the approval call, or the merge call, is
+  not caught. If the base changes just after the approval, the job does not
+  merge, and logs that its approval stays on the PR. The participation rules
+  require stale approvals to be dismissed, and GitHub dismisses an approval
+  when the PR's diff or merge base changes, as a retarget that brings in
+  other commits does.
   Rewinding the base branch is outside what the job defends: every
   participating repo blocks non-fast-forward updates to it, so only an
   admin bypassing that rule can, and an admin can bypass the approval rule
@@ -107,6 +112,8 @@ A PR it blocks waits for a person, and each run logs a failing merge call
   Dependabot superseded it.
 - It carries the `no-auto-merge` label.
 - The merge policy doesn't allow every package it updates.
+- A required check reports on the PR's test merge commit. GitHub may count
+  that one instead of the head's, and the job reads only the head's checks.
 - Its required checks have not all passed yet. A later run looks again.
 
 Running the job twice does no harm. For a PR the App has already approved at
@@ -235,7 +242,8 @@ built-in equivalent. The job creates it in each repo it serves. To stop a
 Dependabot PR merging on its own, for example before a release or when the
 new version is known to break something:
 
-1. Add the `no-auto-merge` label. Every later run skips the PR.
+1. Add the `no-auto-merge` label. Every later run skips the PR. The label
+   only stops the job: if auto-merge is on, also turn it off on the PR.
 2. To hand the PR back, remove the label. The next hourly run picks it up.
 
 Closing the PR, or commenting `@dependabot ignore this version`, also works
@@ -266,6 +274,18 @@ flowchart TD
 minted with `permission-pull-requests: write` and
 `permission-contents: write`. Without `--live` the script writes nothing: it
 logs every write it would make.
+
+**Switching from auto-merge.** Before 2026-12-11 the job turned on GitHub's
+auto-merge for a PR whose checks were still running. A request it turned on
+then stays on, and GitHub can finish it without the job's base check before
+the merge. When the job that merges only after the checks pass goes live,
+turn those off:
+
+```sh
+gh api graphql -f query='query{search(query:"org:meridianlabs-ai is:pr is:open author:app/dependabot",type:ISSUE,first:100){nodes{... on PullRequest{url autoMergeRequest{enabledBy{login}}}}}}' \
+  --jq '.data.search.nodes[] | select(.autoMergeRequest.enabledBy.login == "meridian-dependabot-merger") | .url' |
+  xargs -r -n1 gh pr merge --disable-auto
+```
 
 "Require branches to be up to date" must stay off in participating repos, and
 the job skips a repo that turns it on in a ruleset. With it on, every merge

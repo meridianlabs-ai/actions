@@ -734,7 +734,6 @@ INSTALLER = re.compile(
 LOCAL_ACTION = re.compile(r"(?:\./|\$/|meridianlabs-ai/actions/)([\w.-]+(?:/[\w.-]+)*)(?:@\S+)?")
 
 INSTALLER_ALLOWLIST = {
-    ("dependabot-merge.yml", "merge"): "uv sync --locked from uv.lock, then uv run --no-sync",
     ("release-please-python.yml", "release-please"): "curl POST to Slack, no download",
     ("release-please-vscode.yml", "release-please"): "curl POST to Slack, no download",
     ("self-test-python-actions.yml", "locked-read-write"): (
