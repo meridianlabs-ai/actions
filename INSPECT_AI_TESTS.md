@@ -23,9 +23,10 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
 
 ## Jobs
 
-- **`check-commit`** resolves the inspect_ai commit to test. A scheduled
-  run skips the tests when that commit matches `last-inspect-ai-sha` from
-  the last successful scheduled run on the default branch.
+- **`check-commit`** resolves the inspect_ai commit to test. Any run,
+  scheduled, push or dispatch, skips the tests when that commit matches
+  `last-inspect-ai-sha` from the last successful scheduled run on the
+  default branch.
 - **`slow-tests`** runs `pytest --runslow --runapi` with the provider keys,
   as two matrix legs, asyncio and trio (`--runtrio`), on the larger
   `slow_test_runner` runner. It installs inspect_ai's dev dependencies
@@ -35,12 +36,15 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
   `tests/test_helpers/litellm_proxy/compose.yaml`, and its tests skip when
   the images are absent. The job times out after 180 minutes, and each test
   after 900 seconds (asyncio) or 1500 seconds (trio). Each leg uploads
-  `test-durations-<mode>`, per-test timings for people to read.
+  `test-durations-<mode>`, per-test timings for people to read, when the
+  tested commit has the reportlog plugin (inspect_ai 0.3.259 and later).
 - **`static-analysis`** runs upstream's `ruff check`, `ruff format --check`
   and `mypy` with the same locked dependencies.
 - **`report`** posts the result to Slack only when the tested ref is
   inspect_ai `main` and neither test job was cancelled. It also uploads the
   two artifacts below.
+- **`test-slack-access`** runs only on a dispatch with `test_slack_access`,
+  and posts a test message.
 
 `slow-tests` and `static-analysis` run code this repository does not
 control: the job token is read-only, and `cache-mode: read` stops either
@@ -51,11 +55,13 @@ job saving a cache.
 The `report` job uploads both artifacts after the test jobs finish.
 
 - `last-inspect-ai-sha`: the tested commit, uploaded only by a scheduled run
-  whose tests passed. `check-commit` reads it to decide the skip.
-- `triage-context`: uploaded only when the tests failed and the Slack post
-  succeeded. It is one JSON file, `slack_thread.json`, with the Slack
-  `channel` and `thread_ts`, the tested `inspect_ai_sha` and the
-  `inspect_ai_ref`, kept for 7 days. The job logs the artifact's id and
+  whose `slow-tests` and `static-analysis` both passed. `check-commit` reads
+  it to decide the skip.
+- `triage-context`: uploaded only when `slow-tests` or `static-analysis` did
+  not pass and the Slack post succeeded. It is one JSON file,
+  `slack_thread.json`, with the Slack `channel` and `thread_ts`, the tested
+  `inspect_ai_sha` and the `inspect_ai_ref`, kept for 7 days. The job logs the artifact's id and
   digest on one line (`triage-context-artifact id=... digest=sha256:...`)
   so a triage consumer can check it downloaded the artifact this job
-  uploaded.
+  uploaded. No workflow here consumes it: the `triage-test-failures.yml`
+  workflow that did was removed with the CI agent workflows.
