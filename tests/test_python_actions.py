@@ -1173,44 +1173,115 @@ def test_the_locked_fixtures_stop_uv_at_their_own_tool_uv_table(fixture):
     assert "uv" in tomllib.loads((FIXTURES / fixture / "pyproject.toml").read_text())["tool"]
 
 
-def build_cooldown_problem(pyproject: Path, root_cooldown: str) -> str | None:
+def unlocked_source_builds(workflow: dict) -> set[Path]:
+    """The directories the self-test builds where the fixture's own uv settings do not apply.
+
+    Each also-install-without-deps item builds under the caller's settings, and
+    an unlocked call ignores uv settings and turns the cooldown off. So: every
+    also-install-without-deps item, and the project of an unlocked call that
+    installs it. A continue-on-error call is expected to stop before it builds.
+    """
+    env = workflow["env"]
+
+    def path(value: str) -> Path:
+        value = re.sub(r"\$\{\{ env\.(\w+) \}\}", lambda m: env[m.group(1)], value.replace("${{ github.workspace }}/", ""))
+        return (ROOT / value.strip()).resolve()
+
+    dirs = set()
+    for job in workflow["jobs"].values():
+        for step in job.get("steps", []):
+            inputs = step.get("with") or {}
+            if "install-python-dependencies" not in str(step.get("uses", "")) or step.get("continue-on-error"):
+                continue
+            dirs |= {path(item) for item in str(inputs.get("also-install-without-deps", "")).splitlines() if item.strip()}
+            if inputs.get("versions") == "unlocked" and inputs.get("project-install", "editable") != "skip":
+                dirs.add(path(inputs.get("project-dir", ".")))
+    return dirs
+
+
+def build_cooldown_problem(pyproject: Path, root_pyproject: Path, built_unlocked: bool) -> str | None:
     """Say why a fixture's build is not held to the cooldown, or None if it is.
 
-    The fixture must set the root's exclude-newer in its own [tool.uv], or pin
-    its build backend exactly. Inheriting the root's setting does not count:
-    the only fixture without a [tool.uv] is installed with the uv settings
-    ignored and the cooldown off, so the root's value never reaches its build.
+    A fixture the self-test builds unlocked or as an also-install-without-deps
+    item must pin hatchling exactly: no uv setting of its own reaches that
+    build. Any other fixture gets the root's exclude-newer from the uv settings
+    uv reads for it: its own [tool.uv], or the root's when it has none (no
+    directory in between has uv settings). Package overrides of the cooldown,
+    a uv.toml and other build backends are not supported.
     """
     data = tomllib.loads(pyproject.read_text())
-    if data.get("tool", {}).get("uv", {}).get("exclude-newer") == root_cooldown:
-        return None
-    backend = data["build-system"]["build-backend"].split(".")[0]
-    if any(re.fullmatch(rf"{re.escape(backend)}==[0-9][0-9A-Za-z.]*", r) for r in data["build-system"]["requires"]):
-        return None
-    return f"{pyproject}: set exclude-newer = {root_cooldown!r} in [tool.uv] or pin {backend} with =="
+    backend = data["build-system"].get("build-backend")
+    if backend != "hatchling.build":
+        return f"{pyproject}: build backend {backend!r} is not supported here; extend this check for it"
+    if built_unlocked:
+        if any(re.fullmatch(r"hatchling\s*==\s*[0-9][0-9A-Za-z.]*", r.strip()) for r in data["build-system"]["requires"]):
+            return None
+        return f"{pyproject}: the self-test builds it without its uv settings; pin hatchling with =="
+    if (pyproject.parent / "uv.toml").exists():
+        return f"{pyproject}: a uv.toml beside it is not supported here"
+    root = tomllib.loads(root_pyproject.read_text())["tool"]["uv"]
+    own = data.get("tool", {}).get("uv")
+    settings = root if own is None else own
+    if "exclude-newer-package" in settings:
+        return f"{pyproject}: exclude-newer-package overrides the cooldown and is not supported here"
+    if settings.get("exclude-newer") != root.get("exclude-newer"):
+        return f"{pyproject}: set exclude-newer = {root.get('exclude-newer')!r} in its [tool.uv]"
+    return None
 
 
-ROOT_COOLDOWN = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]["exclude-newer"]
-BUILT_FIXTURES = sorted(p for p in FIXTURES.glob("*/pyproject.toml") if "build-system" in tomllib.loads(p.read_text()))
+UNLOCKED_BUILDS = unlocked_source_builds(yaml.safe_load(SELF_TEST.read_text()))
+BUILT_FIXTURES = sorted(p for p in FIXTURES.rglob("pyproject.toml") if "build-system" in tomllib.loads(p.read_text()))
 
 
-def test_the_built_fixtures_are_the_three_projects():
-    assert [p.parent.name for p in BUILT_FIXTURES] == ["local-pkg", "locked-project", "stale-lock"]
+def test_the_self_test_builds_only_local_pkg_without_its_uv_settings():
+    # Proves unlocked_source_builds reads the workflow: local-pkg is the only such build today.
+    assert UNLOCKED_BUILDS == {(FIXTURES / "local-pkg").resolve()}
 
 
-@pytest.mark.parametrize("pyproject", BUILT_FIXTURES, ids=lambda p: p.parent.name)
+def test_there_are_built_fixtures_to_check():
+    assert BUILT_FIXTURES
+
+
+@pytest.mark.parametrize("pyproject", BUILT_FIXTURES, ids=lambda p: str(p.parent.relative_to(FIXTURES)))
 def test_every_built_fixture_holds_its_build_to_the_cooldown(pyproject):
-    assert build_cooldown_problem(pyproject, ROOT_COOLDOWN) is None
+    assert build_cooldown_problem(pyproject, ROOT / "pyproject.toml", pyproject.parent.resolve() in UNLOCKED_BUILDS) is None
+
+
+HATCHLING = 'build-backend = "hatchling.build"\n'
 
 
 @pytest.mark.parametrize(
-    "tool_uv, requires",
-    [("", '["hatchling"]'), ("[tool.uv]\n", '["hatchling>=1.33"]'), ('[tool.uv]\nexclude-newer = "1 day"\n', '["hatchling"]')],
+    "fixture, built_unlocked",
+    [
+        # Built unlocked: its own cooldown does not reach the build.
+        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}[tool.uv]\nexclude-newer = "7 days"\n', True),
+        # Neither a cooldown nor a pin.
+        (f'[build-system]\nrequires = ["hatchling>=1.33"]\n{HATCHLING}[tool.uv]\n', False),
+        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}[tool.uv]\nexclude-newer = "1 day"\n', False),
+        # A package override wins over the cooldown.
+        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}[tool.uv]\nexclude-newer = "7 days"\nexclude-newer-package = {{ hatchling = false }}\n', False),
+        # A backend the check does not know.
+        ('[build-system]\nrequires = ["setuptools==80.9.0"]\nbuild-backend = "setuptools.build_meta"\n', True),
+    ],
 )
-def test_the_cooldown_check_refuses_a_fixture_with_neither(tmp_path, tool_uv, requires):
-    p = tmp_path / "pyproject.toml"
-    p.write_text(f'[build-system]\nrequires = {requires}\nbuild-backend = "hatchling.build"\n{tool_uv}')
-    assert build_cooldown_problem(p, "7 days")
+def test_the_cooldown_check_refuses_a_build_it_does_not_hold(tmp_path, fixture, built_unlocked):
+    (tmp_path / "root.toml").write_text('[tool.uv]\nexclude-newer = "7 days"\n')
+    (tmp_path / "pyproject.toml").write_text(fixture)
+    assert build_cooldown_problem(tmp_path / "pyproject.toml", tmp_path / "root.toml", built_unlocked)
+
+
+@pytest.mark.parametrize(
+    "fixture, built_unlocked",
+    [
+        (f'[build-system]\nrequires = ["hatchling == 1.33.0"]\n{HATCHLING}', True),
+        # No [tool.uv]: uv reads the root's.
+        (f'[build-system]\nrequires = ["hatchling"]\n{HATCHLING}', False),
+    ],
+)
+def test_the_cooldown_check_accepts_a_pin_or_the_settings_uv_reads(tmp_path, fixture, built_unlocked):
+    (tmp_path / "root.toml").write_text('[tool.uv]\nexclude-newer = "7 days"\n')
+    (tmp_path / "pyproject.toml").write_text(fixture)
+    assert build_cooldown_problem(tmp_path / "pyproject.toml", tmp_path / "root.toml", built_unlocked) is None
 
 
 def test_the_check_inputs_step_passes_project_uv_settings_unchanged():
