@@ -38,9 +38,9 @@ concurrency:
   group: self-test-python-actions-${{ github.ref }}
   cancel-in-progress: false
 
-# The fixtures' [build-system] requires an unpinned hatchling and their empty
-# [tool.uv] turns the cooldown off, so a job that builds a fixture runs build
-# code nobody reviewed. Such code could save any key in this branch's Actions
+# The fixtures' [build-system] requires hatchling from PyPI (held to releases
+# at least 7 days old), so a job that builds a fixture runs build code nobody
+# here reviewed. Such code could save any key in this branch's Actions
 # cache scope. So every job's token can restore but not save. The three jobs
 # that check-action-save reads get a token that can save, so a regression in
 # setup-uv's save rule still shows, and they build nothing: each installs

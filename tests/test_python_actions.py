@@ -880,9 +880,9 @@ SAVE_CHECK_JOBS = {"locked-read-write", "locked-restore-only", "locked-none"}
 
 
 def test_only_the_jobs_check_action_save_reads_can_write_the_actions_cache():
-    # The fixtures' [build-system] requires an unpinned hatchling, and their
-    # empty [tool.uv] turns the cooldown off, so a job that builds a fixture
-    # runs build code nobody reviewed. Such code can save any key in the
+    # The fixtures' [build-system] requires hatchling from PyPI (held to
+    # releases at least 7 days old), so a job that builds a fixture runs build
+    # code nobody here reviewed. Such code can save any key in the
     # branch's cache scope. So the workflow's token refuses a save, and only
     # the three jobs check-action-save reads get one that can save (so a
     # regression in setup-uv's save rule shows). Those build nothing: their
@@ -1171,6 +1171,46 @@ def test_the_self_test_checks_the_stale_lock_text_that_install_sh_matches():
 def test_the_locked_fixtures_stop_uv_at_their_own_tool_uv_table(fixture):
     # Without it, uv applies the root [tool.uv] exclude-newer and --locked fails for the wrong reason.
     assert "uv" in tomllib.loads((FIXTURES / fixture / "pyproject.toml").read_text())["tool"]
+
+
+def build_cooldown_problem(pyproject: Path, root_cooldown: str) -> str | None:
+    """Say why a fixture's build is not held to the cooldown, or None if it is.
+
+    The fixture must set the root's exclude-newer in its own [tool.uv], or pin
+    its build backend exactly. Inheriting the root's setting does not count:
+    the only fixture without a [tool.uv] is installed with the uv settings
+    ignored and the cooldown off, so the root's value never reaches its build.
+    """
+    data = tomllib.loads(pyproject.read_text())
+    if data.get("tool", {}).get("uv", {}).get("exclude-newer") == root_cooldown:
+        return None
+    backend = data["build-system"]["build-backend"].split(".")[0]
+    if any(re.fullmatch(rf"{re.escape(backend)}==[0-9][0-9A-Za-z.]*", r) for r in data["build-system"]["requires"]):
+        return None
+    return f"{pyproject}: set exclude-newer = {root_cooldown!r} in [tool.uv] or pin {backend} with =="
+
+
+ROOT_COOLDOWN = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]["exclude-newer"]
+BUILT_FIXTURES = sorted(p for p in FIXTURES.glob("*/pyproject.toml") if "build-system" in tomllib.loads(p.read_text()))
+
+
+def test_the_built_fixtures_are_the_three_projects():
+    assert [p.parent.name for p in BUILT_FIXTURES] == ["local-pkg", "locked-project", "stale-lock"]
+
+
+@pytest.mark.parametrize("pyproject", BUILT_FIXTURES, ids=lambda p: p.parent.name)
+def test_every_built_fixture_holds_its_build_to_the_cooldown(pyproject):
+    assert build_cooldown_problem(pyproject, ROOT_COOLDOWN) is None
+
+
+@pytest.mark.parametrize(
+    "tool_uv, requires",
+    [("", '["hatchling"]'), ("[tool.uv]\n", '["hatchling>=1.33"]'), ('[tool.uv]\nexclude-newer = "1 day"\n', '["hatchling"]')],
+)
+def test_the_cooldown_check_refuses_a_fixture_with_neither(tmp_path, tool_uv, requires):
+    p = tmp_path / "pyproject.toml"
+    p.write_text(f'[build-system]\nrequires = {requires}\nbuild-backend = "hatchling.build"\n{tool_uv}')
+    assert build_cooldown_problem(p, "7 days")
 
 
 def test_the_check_inputs_step_passes_project_uv_settings_unchanged():

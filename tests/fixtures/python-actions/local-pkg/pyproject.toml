@@ -4,6 +4,11 @@ version = "0.0.1"
 description = "Local source package for also-install-without-deps, always built from source."
 requires-python = ">=3.9"
 
+# The self-test installs this package unlocked: install.sh turns the cooldown
+# off and ignores uv settings for that call, so no [tool.uv] here would reach
+# its build. The exact pin holds the backend instead (1.33.0 is from
+# 2026-10-28). The pin needs Python 3.10 or later to build; the self-test uses
+# 3.11.
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
