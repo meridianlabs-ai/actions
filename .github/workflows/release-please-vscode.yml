@@ -202,6 +202,8 @@ jobs:
           RELEASE_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
           RELEASE_BRANCHES: ${{ inputs.release-branches }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
+          LC_ALL: C
         run: |
           if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
             echo "::error::the release branch (target-branch, or the run's ref name) must be a plain branch name"

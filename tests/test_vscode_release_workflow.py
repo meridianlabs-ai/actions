@@ -1388,7 +1388,11 @@ def run_gate(tmp_path: Path, branch: str, release_branches: str = "", default_br
     output, summary, log = tmp_path / "output", tmp_path / "summary", tmp_path / "gh.log"
     for f in (output, summary, log):
         f.touch()
+    step_env = release_please_step(GATE)["env"]
     env = {
+        # A runner locale in which bash's [A-Za-z] ranges also match non-ASCII letters; the step's own LC_ALL wins.
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": step_env.get("LC_ALL", "en_US.UTF-8"),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "RELEASE_BRANCH": branch,
         "RELEASE_BRANCHES": release_branches,
@@ -1411,6 +1415,7 @@ def test_release_branch_is_checked_before_release_please_and_cannot_be_skipped()
         "RELEASE_BRANCH": "${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}",
         "RELEASE_BRANCHES": "${{ inputs.release-branches }}",
         "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+        "LC_ALL": "C",
     }
     assert workflow()[True]["workflow_call"]["inputs"]["release-branches"]["default"] == ""
     names = [s.get("id") or s.get("name") for s in workflow()["jobs"]["release-please"]["steps"]]
@@ -1456,6 +1461,10 @@ def test_release_branches_entry_that_is_not_a_branch_name_is_refused(tmp_path, e
 def test_release_branches_with_no_names_is_refused_not_read_as_the_default(tmp_path, release_branches):
     # Only an empty input means the default branch; a value of separators alone is a mistake.
     refused(run_gate(tmp_path, BRANCH, release_branches), "release-branches is set but lists no branch names; leave it empty for the default branch")
+
+
+def test_non_ascii_branch_is_refused_whatever_the_runner_locale(tmp_path):
+    refused(run_gate(tmp_path, "main\u00bd", "main\u00bd"), "the release branch (target-branch, or the run's ref name) must be a plain branch name")
 
 
 def test_unknown_default_branch_with_no_list_is_refused(tmp_path):
