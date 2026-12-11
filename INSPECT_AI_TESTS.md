@@ -19,7 +19,8 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
   - `pytest_args`: more pytest arguments, split on spaces. Only letters,
     digits and `_./=:,-` are allowed, so no quoting.
   - `test_slack_access` (default false): post a test message to the Slack
-    channel.
+    channel. For a Slack-only check, also set `run_slow_tests` to false.
+    Otherwise the run also tests any commit that is not in the skip cache.
 
 ## Jobs
 
@@ -34,15 +35,17 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
   it pulls the two images that inspect_ai's litellm-proxy tests run in
   Docker, a LiteLLM proxy and Postgres; inspect_ai pins both by digest in
   `tests/test_helpers/litellm_proxy/compose.yaml`, and its tests skip when
-  the images are absent. The job times out after 180 minutes, and each test
-  after 900 seconds (asyncio) or 1500 seconds (trio). Each leg uploads
+  the images are absent. The job times out after 180 minutes. The default
+  pytest timeout of each test is 900 seconds (asyncio) or 1500 seconds
+  (trio). A test's own `timeout` marker overrides it, and so does a
+  `--timeout` in the dispatch `pytest_args`. Each leg uploads
   `test-durations-<mode>`, per-test timings for people to read, when the
   tested commit has the reportlog plugin (inspect_ai 0.3.259 and later).
 - **`static-analysis`** runs upstream's `ruff check`, `ruff format --check`
   and `mypy` with the same locked dependencies.
 - **`report`** posts the result to Slack only when the tested ref is
-  inspect_ai `main` and neither test job was cancelled. It also uploads the
-  two artifacts below.
+  inspect_ai `main` and neither test job was cancelled. It uploads at most
+  one of the two artifacts below.
 - **`test-slack-access`** runs only on a dispatch with `test_slack_access`,
   and posts a test message.
 
@@ -52,7 +55,9 @@ job saving a cache.
 
 ## Outputs
 
-The `report` job uploads both artifacts after the test jobs finish.
+The `report` job uploads these artifacts after the test jobs finish, at
+most one of them per attempt. A dispatch or push run whose tests pass
+uploads neither.
 
 - `last-inspect-ai-sha`: the tested commit, uploaded only by a scheduled run
   whose `slow-tests` and `static-analysis` both passed. `check-commit` reads
