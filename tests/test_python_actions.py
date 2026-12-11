@@ -5,9 +5,11 @@ build uv commands as bash arrays with no eval. These tests run check_inputs.py
 and install.sh off a runner: check_inputs.py under python3 with the inputs as
 env vars, and install.sh under bash with a stand-in uv on PATH that records its
 argument vector. They also check the static rules the workflows must keep: every
-job with an unlocked step sets a safe cache-mode, and setup-uv pins uv 0.13.5 or
-later. The self-test workflow (self-test-python-actions.yml) proves the Actions
-cache and Action save behavior and the remote $/ call on a real runner.
+job with an unlocked step, or with a run: step that calls an installer such as
+npm (unless an allowlist entry gives the reason), sets a safe cache-mode, and
+setup-uv pins uv 0.13.5 or later. The self-test workflow (self-test-python-actions.yml) proves
+the Actions cache and Action save behavior and the remote $/ call on a real
+runner.
 
 Run with `python3 -m pytest` from the repo root (needs pytest and PyYAML;
 .github/workflows/tests.yml does the same in CI).
@@ -715,6 +717,136 @@ def test_every_unlocked_job_sets_a_safe_cache_mode_and_warns(workflow):
         assert mode in ("none", "read"), f"{workflow.name} / {name}: unlocked job needs cache-mode none or read, got {mode!r}"
         comment = comment_block_above(text, name).lower()
         assert "unlocked" in comment and "malicious" in comment, f"{workflow.name} / {name}: unlocked job needs the warning comment"
+
+
+# A job that runs an installer can fetch a release nobody reviewed, and that
+# code runs with the job's cache token. Unless the job sets cache-mode none or
+# read, at job or workflow level, the token can save an Actions cache entry
+# that later runs restore, whether or not the job has a cache step. So such a
+# job sets a safe cache-mode, or INSTALLER_ALLOWLIST names it with the reason
+# its installs are safe. The check matches installer names in the run: text
+# of the job and of the composite actions in this repository it uses (read
+# from this tree, not the commit a step pins). It does not tell a locked
+# install from an unlocked one: the reviewer of an allowlist entry does.
+INSTALLER = re.compile(
+    r"(?<![\w-])(apt|apt-get|brew|bun|cargo|conda|curl|gem|npm|npx|pip|pip3|pipx|pnpm|pnpx|poetry|uv|uvx|wget|yarn)(?![\w-])"
+)
+LOCAL_ACTION = re.compile(r"(?:\./|\$/|meridianlabs-ai/actions/)([\w.-]+(?:/[\w.-]+)*)(?:@\S+)?")
+
+INSTALLER_ALLOWLIST = {
+    ("dependabot-merge.yml", "merge"): "uv sync --locked from uv.lock, then uv run --no-sync",
+    ("release-please-python.yml", "release-please"): "curl POST to Slack, no download",
+    ("release-please-vscode.yml", "release-please"): "curl POST to Slack, no download",
+    ("self-test-python-actions.yml", "locked-read-write"): (
+        "cache-mode: write on purpose for check-action-save; its run: steps only print uv --version"
+    ),
+}
+
+
+def run_texts(steps: list[dict] | None, root: Path, seen: frozenset[str] = frozenset()) -> list[str]:
+    """The run: text of these steps and of the composite actions in this
+    repository they use."""
+    texts = []
+    for step in steps or []:
+        if "run" in step:
+            texts.append(str(step["run"]))
+        uses = str(step.get("uses", ""))
+        m = LOCAL_ACTION.fullmatch(uses)
+        if not m and uses.lower().startswith(("./", "$/", "meridianlabs-ai/actions/")):
+            # GitHub also resolves a trailing slash or other owner/repo casing;
+            # nothing here uses them, so refuse rather than skip the scan.
+            raise ValueError(f"unfamiliar spelling of a first-party action: {uses!r}")
+        if m and m.group(1) not in seen:
+            directory = root / m.group(1)
+            manifest = directory / "action.yml"
+            if not manifest.exists():
+                manifest = directory / "action.yaml"  # GitHub accepts either name
+            action = yaml.safe_load(manifest.read_text())
+            texts += run_texts(action["runs"].get("steps"), root, seen | {m.group(1)})
+    return texts
+
+
+def installer_problems(workflow: str, text: str, root: Path = ROOT, allowlist: dict = INSTALLER_ALLOWLIST) -> list[str]:
+    """Each job of a workflow that runs an installer with a cache token that
+    can save, and is not in the allowlist."""
+    wf = yaml.safe_load(text)
+    problems = []
+    for name, job in (wf.get("jobs") or {}).items():
+        if not isinstance(job, dict) or (workflow, name) in allowlist:
+            continue
+        if job.get("cache-mode", wf.get("cache-mode")) in ("none", "read"):
+            continue
+        found = sorted({m.group(1) for t in run_texts(job.get("steps"), root) for m in INSTALLER.finditer(t)})
+        if found:
+            problems.append(
+                f"{workflow} / {name}: runs {', '.join(found)} with a cache token that can save;"
+                " set cache-mode none or read, or add the job to INSTALLER_ALLOWLIST with the reason"
+            )
+    return problems
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda p: p.name)
+def test_every_job_that_runs_an_installer_sets_a_safe_cache_mode(workflow):
+    assert installer_problems(workflow.name, workflow.read_text()) == []
+
+
+def one_job_workflow(steps: list[dict], job_mode: str | None = None, workflow_mode: str | None = None) -> str:
+    job: dict = {"runs-on": "ubuntu-latest", "steps": steps}
+    if job_mode:
+        job["cache-mode"] = job_mode
+    wf: dict = {"on": "push", "jobs": {"build": job}}
+    if workflow_mode:
+        wf["cache-mode"] = workflow_mode
+    return yaml.safe_dump(wf)
+
+
+CACHE_SAVE = {"uses": "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "with": {"path": "x", "key": "k"}}
+
+
+@pytest.mark.parametrize("install", ["npm install", "pip install requests"])
+@pytest.mark.parametrize("cache_step", [False, True], ids=["no-cache-step", "cache-save-step"])
+def test_an_installer_needs_a_safe_cache_mode(install, cache_step):
+    steps = [{"run": f"set -e\n{install}\n"}, *([CACHE_SAVE] if cache_step else [])]
+    (problem,) = installer_problems("t.yml", one_job_workflow(steps))
+    assert problem.startswith(f"t.yml / build: runs {install.split()[0]} ")
+    assert installer_problems("t.yml", one_job_workflow(steps, job_mode="none")) == []
+    assert installer_problems("t.yml", one_job_workflow(steps, job_mode="read")) == []
+    assert installer_problems("t.yml", one_job_workflow(steps, workflow_mode="read")) == []
+    assert installer_problems("t.yml", one_job_workflow(steps, job_mode="write", workflow_mode="read")) != []
+
+
+def test_an_allowlisted_job_passes():
+    text = one_job_workflow([{"run": "npm ci"}])
+    assert installer_problems("t.yml", text) != []
+    assert installer_problems("t.yml", text, allowlist={("t.yml", "build"): "npm ci from package-lock.json"}) == []
+
+
+def test_the_installer_allowlist_has_no_stale_entries():
+    # Each entry names a job that still runs an installer with a cache token
+    # that can save, so it still needs the entry.
+    for (workflow, job), reason in INSTALLER_ALLOWLIST.items():
+        assert reason.strip(), (workflow, job)
+        path = ROOT / ".github" / "workflows" / workflow
+        problems = installer_problems(workflow, path.read_text(), allowlist={})
+        assert any(p.startswith(f"{workflow} / {job}: ") for p in problems), (workflow, job)
+
+
+def test_the_installer_check_follows_this_repository_s_composite_actions(tmp_path):
+    # A nested path, and a manifest named action.yaml.
+    inner = tmp_path / ".github" / "actions" / "inner"
+    inner.mkdir(parents=True)
+    (inner / "action.yaml").write_text(yaml.safe_dump({"runs": {"using": "composite", "steps": [{"run": "npx some-cli", "shell": "bash"}]}}))
+    (tmp_path / "outer").mkdir()
+    (tmp_path / "outer" / "action.yml").write_text(yaml.safe_dump({"runs": {"using": "composite", "steps": [{"uses": "$/.github/actions/inner"}]}}))
+    for uses in ("./outer", "meridianlabs-ai/actions/outer@" + "0" * 40):
+        (problem,) = installer_problems("t.yml", one_job_workflow([{"uses": uses}]), root=tmp_path)
+        assert "runs npx " in problem
+
+
+@pytest.mark.parametrize("uses", ["./outer/", "MeridianLabs-AI/Actions/outer@" + "0" * 40])
+def test_the_installer_check_refuses_an_unfamiliar_first_party_reference(uses):
+    with pytest.raises(ValueError, match="unfamiliar spelling of a first-party action"):
+        installer_problems("t.yml", one_job_workflow([{"uses": uses}]))
 
 
 def install_steps(job: dict) -> list[dict]:
