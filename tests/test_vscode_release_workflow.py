@@ -1426,9 +1426,9 @@ def test_default_accepts_todays_callers_on_the_default_branch(tmp_path):
     assert run.gh_calls == []
 
 
-@pytest.mark.parametrize("branch", ["main", "hotfix/1.4.x"])
+@pytest.mark.parametrize("branch", ["main", "hotfix/1.4.x", "release_1"])
 def test_listed_branch_is_accepted(tmp_path, branch):
-    run = run_gate(tmp_path, branch, "main, hotfix/1.4.x")
+    run = run_gate(tmp_path, branch, "main, hotfix/1.4.x, release_1")
     assert run.result.returncode == 0, run.result.stdout + run.result.stderr
     assert run.outputs == {"name": branch}
 
