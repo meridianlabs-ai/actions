@@ -41,7 +41,7 @@ file is the source for the exact skip, report and artifact conditions.
   overrides it, and so does a `--timeout` in the dispatch `pytest_args`.
 - **`static-analysis`** runs upstream's `ruff check`, `ruff format --check`
   and `mypy` with the same locked dependencies.
-- **`report`** posts the result to Slack and uploads the artifacts
+- **`report`** can post the result to Slack, and can upload the artifacts
   `last-inspect-ai-sha` (read by the skip) and `triage-context`.
 - **`test-slack-access`** runs only on a dispatch with `test_slack_access`,
   and posts a test message.
