@@ -199,7 +199,7 @@ jobs:
           fi
           RELEASE_BRANCH="$DEFAULT_BRANCH"
           if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
-            echo "::error::the repository's default branch name is not supported: it must start with a letter or digit and contain only letters, digits, periods, underscores, slashes and hyphens"
+            echo "::error::the repository's default branch name is not supported: it must start with an ASCII letter or digit and contain only ASCII letters, digits, periods, underscores, slashes and hyphens"
             exit 1
           fi
           { echo "name<<END:"; echo "$RELEASE_BRANCH"; echo "END:"; } >> "$GITHUB_OUTPUT"
@@ -343,9 +343,10 @@ jobs:
       #   Release Please App opened from its release branch, so a commit from
       #   inside a merged PR's history, or any other reviewed commit, is
       #   refused.
-      # The tag and the branch are caller inputs: each is validated against a
-      # shape that starts with a letter or digit, and reaches gh only inside an
-      # API path. The build checks out the commit checked here. The job summary
+      # The tag is the caller's publish-tag input; the branch is the default
+      # branch from the run's event, which the Release branch step checked the
+      # run's ref against. Each is validated against a shape that starts with
+      # a letter or digit, and reaches gh only inside an API path. The build checks out the commit checked here. The job summary
       # names the tag, the commit, the branch and the release PR; the approval
       # ping names the tag, the commit and the branch.
       - name: Existing release tag

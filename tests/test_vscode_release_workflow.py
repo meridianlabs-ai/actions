@@ -1481,10 +1481,10 @@ def test_unknown_default_branch_is_refused(tmp_path):
     refused(run_gate(tmp_path, BRANCH, default_branch=""), "could not determine the repository's default branch")
 
 
-@pytest.mark.parametrize("name", ["_main", "main½", "main#x"], ids=["leading-underscore", "non-ascii", "hash"])
+@pytest.mark.parametrize("name", ["_main", "main½", "maín", "main#x"], ids=["leading-underscore", "non-ascii", "non-ascii-letter", "hash"])
 def test_unsupported_default_branch_name_is_refused(tmp_path, name):
     # Run under en_US.UTF-8, where bash's ranges would match the non-ASCII letter but for the step's LC_ALL=C.
-    refused(run_gate(tmp_path, name, default_branch=name), "the repository's default branch name is not supported")
+    refused(run_gate(tmp_path, name, default_branch=name), "the repository's default branch name is not supported: it must start with an ASCII letter or digit")
 
 
 @pytest.mark.parametrize(

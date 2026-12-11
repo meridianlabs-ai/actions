@@ -111,9 +111,11 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   must be protected, and it goes through the same environment approval. The
   run's ref is chosen by whoever starts the run, so every run, with or
   without `publish-tag`, fails before Release Please runs unless its full
-  ref is the repository's default branch (`refs/heads/<default>`, so a tag
-  of the same name is refused). Someone
-  who can push workflow files to another branch could still call an older
+  ref is the default branch recorded in the triggering event
+  (`refs/heads/<default>`, so a tag of the same name is refused). A rerun
+  keeps that recorded default, so after the repository changes its default
+  branch, a rerun of an earlier run still checks against the old one.
+  Someone who can push workflow files to another branch could still call an older
   pin of this workflow from it; the caller's publish environment, whose
   deployment branch policy allows only the default branch, is what stops
   that branch from publishing. Immutability stops later edits to a release
