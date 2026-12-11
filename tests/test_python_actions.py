@@ -5,9 +5,9 @@ build uv commands as bash arrays with no eval. These tests run check_inputs.py
 and install.sh off a runner: check_inputs.py under python3 with the inputs as
 env vars, and install.sh under bash with a stand-in uv on PATH that records its
 argument vector. They also check the static rules the workflows must keep: every
-job with an install that resolves versions when it runs (an unlocked step, or a
-run: command such as npm install) sets a safe cache-mode, and setup-uv pins uv
-0.13.5 or later. The self-test workflow (self-test-python-actions.yml) proves
+job with an unlocked step, or with a run: step that calls an installer such as
+npm (unless an allowlist entry gives the reason), sets a safe cache-mode, and
+setup-uv pins uv 0.13.5 or later. The self-test workflow (self-test-python-actions.yml) proves
 the Actions cache and Action save behavior and the remote $/ call on a real
 runner.
 
@@ -705,335 +705,80 @@ def comment_block_above(text: str, job_name: str) -> str:
     return ""
 
 
-# An install that resolves versions when it runs can fetch a release nobody
-# reviewed, and that release's code runs in the job. If the job's token can
-# save to the Actions cache, that code can save an entry later runs restore.
-# So a job with such an install sets cache-mode none or read, at job or
-# workflow level. The scan reads each run: block of the job, and of the
-# composite actions in this repository the job uses (from the current tree,
-# not the commit a step pins), and classifies the installer commands the
-# workflows use. An installer or subcommand with no rule here fails the
-# test, so a new shape gets a rule before it can pass.
+@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda p: p.name)
+def test_every_unlocked_job_sets_a_safe_cache_mode_and_warns(workflow):
+    wf = yaml.safe_load(workflow.read_text())
+    text = workflow.read_text()
+    workflow_mode = wf.get("cache-mode")
+    for name, job in (wf.get("jobs") or {}).items():
+        if not job_has_unlocked_step(job):
+            continue
+        mode = job.get("cache-mode", workflow_mode)
+        assert mode in ("none", "read"), f"{workflow.name} / {name}: unlocked job needs cache-mode none or read, got {mode!r}"
+        comment = comment_block_above(text, name).lower()
+        assert "unlocked" in comment and "malicious" in comment, f"{workflow.name} / {name}: unlocked job needs the warning comment"
 
 
-class NoInstallRule(Exception):
-    """A command of an installer the scan has no rule for."""
-
-
-REDIRECT = re.compile(r"<<<|<<-|<<|>>|>&|<&|>\||<|>")
-
-
-def closing_paren(script: str, start: int) -> int:
-    """The index of the ")" that closes the "(" at start."""
-    depth = 0
-    for i in range(start, len(script)):
-        depth += {"(": 1, ")": -1}.get(script[i], 0)
-        if depth == 0:
-            return i
-    raise ValueError(f"no closing parenthesis: {script[start:]!r}")
-
-
-def shell_commands(script: str) -> list[tuple[list[str], bool]]:
-    """The simple commands of a bash script, as (words, reads from a pipe).
-
-    Splits on newlines and ; & | ( ), drops comments, redirections and
-    heredoc bodies, and reads "$( )" inside double quotes as commands of its
-    own. It reads the scripts this repository's workflows hold, not all of
-    bash.
-    """
-    commands: list[tuple[list[str], bool]] = []
-    words: list[str] = []
-    word: str | None = None
-    piped = skip_word = False
-    heredoc_strip: bool | None = None  # set: the next word is a heredoc delimiter
-    heredocs: list[tuple[str, bool]] = []
-
-    def end_word() -> None:
-        nonlocal word, skip_word, heredoc_strip
-        if word is None:
-            return
-        if heredoc_strip is not None:
-            heredocs.append((word, heredoc_strip))
-        elif not skip_word:
-            words.append(word)
-        word, skip_word, heredoc_strip = None, False, None
-
-    def end_command(next_piped: bool = False) -> None:
-        nonlocal piped
-        end_word()
-        if words:
-            commands.append((words.copy(), piped))
-            words.clear()
-            piped = next_piped
-        else:
-            piped = piped or next_piped
-
-    i, n = 0, len(script)
-    while i < n:
-        c = script[i]
-        if c == "\\":
-            if not script.startswith("\\\n", i):
-                word = (word or "") + script[i + 1 : i + 2]
-            i += 2
-        elif c == "'":
-            j = script.index("'", i + 1)
-            word = (word or "") + script[i + 1 : j]
-            i = j + 1
-        elif c == '"':
-            j, text = i + 1, []
-            while script[j] != '"':
-                if script[j] == "\\":
-                    text.append(script[j + 1])
-                    j += 2
-                elif script.startswith("$(", j):
-                    k = closing_paren(script, j + 1)
-                    commands.extend(shell_commands(script[j + 2 : k]))
-                    text.append(script[j : k + 1])
-                    j = k + 1
-                else:
-                    text.append(script[j])
-                    j += 1
-            word = (word or "") + "".join(text)
-            i = j + 1
-        elif c == "#" and word is None:
-            j = script.find("\n", i)
-            i = n if j < 0 else j
-        elif c == "\n":
-            end_command()
-            i += 1
-            for delimiter, strip in heredocs:
-                while i < n:
-                    j = script.find("\n", i)
-                    j = n if j < 0 else j
-                    line, i = script[i:j], j + 1
-                    if (line.lstrip("\t") if strip else line) == delimiter:
-                        break
-            heredocs.clear()
-        elif c in " \t\r":
-            end_word()
-            i += 1
-        elif c == "|":
-            double = script.startswith("||", i)
-            end_command(next_piped=not double)
-            i += 2 if double else 1
-        elif c in ";&()":
-            end_command()
-            i += 1
-        elif script.startswith(("<(", ">("), i):  # process substitution
-            end_command()
-            skip_word = False
-            i += 2
-        elif c in "<>":
-            op = REDIRECT.match(script, i).group()  # type: ignore[union-attr]
-            if word is not None and word.isdigit():  # the 2 of 2>&1
-                word = None
-            end_word()
-            if op in ("<<", "<<-"):
-                heredoc_strip = op == "<<-"
-            else:
-                skip_word = True
-            i += len(op)
-        else:
-            word = (word or "") + c
-            i += 1
-    end_command()
-    return commands
-
-
-PREFIX_WORDS = {"!", "{", "if", "then", "else", "elif", "do", "while", "until", "time", "exec", "command"}
-
-
-def strip_prefix(words: list[str]) -> list[str]:
-    """The command without leading keywords, variable assignments, sudo and
-    xvfb-run."""
-    i = 0
-    while i < len(words):
-        if words[i] in PREFIX_WORDS or re.fullmatch(r"[A-Za-z_]\w*=.*", words[i], re.S):
-            i += 1
-        elif words[i] in ("sudo", "xvfb-run"):
-            i += 1
-            while i < len(words) and words[i].startswith("-"):
-                i += 1
-        else:
-            break
-    return words[i:]
-
-
-# Installers the workflows do not use. A command of one fails the scan until
-# it has a rule.
-NO_RULE = {
-    "yarn", "bun", "deno", "corepack", "pipx", "poetry", "pdm", "pip-sync", "conda", "mamba",
-    "gem", "cargo", "go", "brew", "apk", "dnf", "yum", "snap", "wget",
-}  # fmt: skip
-
-
-def first_word(args: list[str]) -> str:
-    return next((a for a in args if not a.startswith("-")), "")
-
-
-def install_kind(words: list[str]) -> str | None:
-    """How a command installs: "locked", "unlocked", "download" (a file
-    fetched from the network) or None (it installs nothing).
-
-    Raises NoInstallRule for an installer or subcommand with no rule.
-    """
-    if not words:
-        return None
-    prog, args = os.path.basename(words[0]), words[1:]
-
-    def no_rule() -> NoInstallRule:
-        return NoInstallRule(f"no install rule for {' '.join(words)!r}: add one to install_kind")
-
-    if re.fullmatch(r"python(3(\.\d+)?)?", prog):
-        if len(args) < 2 or args[0] != "-m":
-            return None
-        module, args = args[1], args[2:]
-        if module == "build":
-            # An isolated build installs the build requirements unpinned.
-            return None if {"-n", "--no-isolation"} & set(args) else "unlocked"
-        if module != "pip":
-            return None
-        prog = "pip"
-    if prog in NO_RULE:
-        raise no_rule()
-    sub = first_word(args)
-    if prog in ("pip", "pip3"):
-        if sub in ("install", "download", "wheel"):
-            return "locked" if "--require-hashes" in args else "unlocked"
-        if sub in ("", "check", "list", "freeze", "show"):
-            return None
-        raise no_rule()
-    if prog == "npm":
-        if sub == "ci":
-            return "locked"
-        if sub in ("install", "i", "add", "update", "exec"):
-            return "unlocked"
-        if sub in ("", "run", "test", "pack", "view"):
-            return None
-        raise no_rule()
-    if prog in ("npx", "pnpx", "uvx"):
-        return "unlocked"
-    if prog == "pnpm":
-        if sub in ("install", "i"):
-            return "locked" if "--frozen-lockfile" in args else "unlocked"
-        if sub in ("add", "update", "up", "dlx"):
-            return "unlocked"
-        return None  # pnpm runs a package.json script by name: lint, build, test.
-    if prog == "uv":
-        if sub in ("", "cache"):
-            return None
-        if sub == "sync":
-            return "locked" if {"--locked", "--frozen"} & set(args) else "unlocked"
-        if sub == "run":
-            if any(a.startswith("--with") for a in args):
-                return "unlocked"
-            if "--no-sync" in args:
-                return None
-            return "locked" if {"--locked", "--frozen"} & set(args) else "unlocked"
-        if sub == "pip":
-            pip_sub = first_word(args[args.index("pip") + 1 :])
-            if pip_sub in ("install", "sync"):
-                return "locked" if "--require-hashes" in args else "unlocked"
-            if pip_sub in ("check", "list", "freeze", "show", "tree"):
-                return None
-            raise no_rule()
-        if sub == "tool":
-            if first_word(args[args.index("tool") + 1 :]) in ("install", "run", "upgrade"):
-                return "unlocked"
-            raise no_rule()
-        if sub == "venv":
-            return "unlocked" if "--seed" in args else None
-        if sub == "add":
-            return "unlocked"
-        raise no_rule()
-    if prog in ("apt-get", "apt"):
-        if sub in ("install", "upgrade", "dist-upgrade", "full-upgrade"):
-            return "unlocked"
-        if sub in ("update", "remove", "purge", "clean", "autoremove"):
-            return None
-        raise no_rule()
-    if prog == "curl":
-        to_file = any(
-            a in ("--output", "--remote-name", "--remote-name-all") or a.startswith("--output=")
-            or re.fullmatch(r"-[A-Za-z]*[oO][A-Za-z]*", a)
-            for a in args
-        )  # fmt: skip
-        return "download" if to_file else None
-    return None
-
-
-def is_checksum_check(words: list[str]) -> bool:
-    prog = os.path.basename(words[0]) if words else ""
-    return prog in ("sha256sum", "sha512sum", "shasum") and bool({"-c", "--check"} & set(words))
-
-
-def unlocked_commands(script: str) -> list[str]:
-    """The commands of a run: script that install with versions resolved when
-    they run. A download counts as locked when the script checks a checksum
-    (a tool pinned by version and hash), and a download piped into a shell or
-    Python never does.
-    """
-    script = re.sub(r"\$\{\{.*?\}\}", "EXPRESSION", script, flags=re.S)
-    commands = [(strip_prefix(words), piped) for words, piped in shell_commands(script)]
-    verified = any(is_checksum_check(words) for words, _ in commands)
-    found = []
-    for k, (words, piped) in enumerate(commands):
-        kind = install_kind(words)
-        if kind == "download":
-            kind = "locked" if verified else "unlocked"
-        previous = commands[k - 1][0] if k else []
-        if piped and previous and os.path.basename(previous[0]) == "curl":
-            if re.fullmatch(r"(ba|z|da)?sh|python(3(\.\d+)?)?", os.path.basename(words[0])):
-                kind = "unlocked"
-        if kind == "unlocked":
-            found.append(" ".join(words))
-    return found
-
-
+# A job that runs an installer can fetch a release nobody reviewed, and that
+# code runs with the job's cache token. Unless the job sets cache-mode none or
+# read, at job or workflow level, the token can save an Actions cache entry
+# that later runs restore, whether or not the job has a cache step. So such a
+# job sets a safe cache-mode, or INSTALLER_ALLOWLIST names it with the reason
+# its installs are safe. The check matches installer names in the run: text
+# of the job and of the composite actions in this repository it uses (read
+# from this tree, not the commit a step pins). It does not tell a locked
+# install from an unlocked one: the reviewer of an allowlist entry does.
+INSTALLER = re.compile(
+    r"(?<![\w-])(apt|apt-get|brew|bun|cargo|conda|curl|gem|npm|npx|pip|pip3|pipx|pnpm|pnpx|poetry|uv|uvx|wget|yarn)(?![\w-])"
+)
 LOCAL_ACTION = re.compile(r"(?:\./|\$/|meridianlabs-ai/actions/)([\w-]+)(?:@\S+)?")
 
+INSTALLER_ALLOWLIST = {
+    ("dependabot-merge.yml", "merge"): "uv sync --locked from uv.lock, then uv run --no-sync",
+    ("release-please-python.yml", "release-please"): "curl POST to Slack, no download",
+    ("release-please-vscode.yml", "release-please"): "curl POST to Slack, no download",
+    ("self-test-python-actions.yml", "locked-read-write"): (
+        "cache-mode: write on purpose for check-action-save; its run: steps only print uv --version"
+    ),
+}
 
-def unlocked_installs(steps: list[dict] | None, root: Path = ROOT, seen: frozenset[str] = frozenset()) -> list[str]:
-    """Each install among these steps, and the steps of the composite actions
-    in this repository they use, that resolves versions when it runs.
-    """
-    found = []
+
+def run_texts(steps: list[dict] | None, root: Path, seen: frozenset[str] = frozenset()) -> list[str]:
+    """The run: text of these steps and of the composite actions in this
+    repository they use."""
+    texts = []
     for step in steps or []:
-        if str((step.get("with") or {}).get("versions", "")).strip() == "unlocked":
-            found.append(f"{step['uses']} with versions: unlocked")
         if "run" in step:
-            found += unlocked_commands(str(step["run"]))
+            texts.append(str(step["run"]))
         m = LOCAL_ACTION.fullmatch(str(step.get("uses", "")))
         if m and m.group(1) not in seen:
             action = yaml.safe_load((root / m.group(1) / "action.yml").read_text())
-            found += unlocked_installs(action["runs"].get("steps"), root, seen | {m.group(1)})
-    return found
+            texts += run_texts(action["runs"].get("steps"), root, seen | {m.group(1)})
+    return texts
 
 
-def cache_mode_problems(text: str, root: Path = ROOT) -> list[str]:
-    """Each job of a workflow that installs with versions resolved when they
-    run but can save to the Actions cache, or has a versions: unlocked step
-    and no warning comment.
-    """
+def installer_problems(workflow: str, text: str, root: Path = ROOT, allowlist: dict = INSTALLER_ALLOWLIST) -> list[str]:
+    """Each job of a workflow that runs an installer with a cache token that
+    can save, and is not in the allowlist."""
     wf = yaml.safe_load(text)
     problems = []
     for name, job in (wf.get("jobs") or {}).items():
-        if not isinstance(job, dict):
+        if not isinstance(job, dict) or (workflow, name) in allowlist:
             continue
-        installs = unlocked_installs(job.get("steps"), root)
-        mode = job.get("cache-mode", wf.get("cache-mode"))
-        if installs and mode not in ("none", "read"):
-            problems.append(f"{name}: needs cache-mode none or read, got {mode!r}, for {installs}")
-        if job_has_unlocked_step(job):
-            comment = comment_block_above(text, name).lower()
-            if not ("unlocked" in comment and "malicious" in comment):
-                problems.append(f"{name}: unlocked job needs the warning comment")
+        if job.get("cache-mode", wf.get("cache-mode")) in ("none", "read"):
+            continue
+        found = sorted({m.group(1) for t in run_texts(job.get("steps"), root) for m in INSTALLER.finditer(t)})
+        if found:
+            problems.append(
+                f"{workflow} / {name}: runs {', '.join(found)} with a cache token that can save;"
+                " set cache-mode none or read, or add the job to INSTALLER_ALLOWLIST with the reason"
+            )
     return problems
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda p: p.name)
-def test_every_unlocked_job_sets_a_safe_cache_mode_and_warns(workflow):
-    assert cache_mode_problems(workflow.read_text()) == []
+def test_every_job_that_runs_an_installer_sets_a_safe_cache_mode(workflow):
+    assert installer_problems(workflow.name, workflow.read_text()) == []
 
 
 def one_job_workflow(steps: list[dict], job_mode: str | None = None, workflow_mode: str | None = None) -> str:
@@ -1046,78 +791,45 @@ def one_job_workflow(steps: list[dict], job_mode: str | None = None, workflow_mo
     return yaml.safe_dump(wf)
 
 
+CACHE_SAVE = {"uses": "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "with": {"path": "x", "key": "k"}}
+
+
 @pytest.mark.parametrize("install", ["npm install", "pip install requests"])
-def test_an_unlocked_install_needs_a_safe_cache_mode(install):
-    steps = [{"run": f"set -e\n{install}\n"}]
-    (problem,) = cache_mode_problems(one_job_workflow(steps))
-    assert problem.startswith("build: needs cache-mode none or read, got None") and install in problem
-    assert cache_mode_problems(one_job_workflow(steps, job_mode="none")) == []
-    assert cache_mode_problems(one_job_workflow(steps, job_mode="read")) == []
-    assert cache_mode_problems(one_job_workflow(steps, workflow_mode="read")) == []
-    assert cache_mode_problems(one_job_workflow(steps, job_mode="write", workflow_mode="read")) != []
+@pytest.mark.parametrize("cache_step", [False, True], ids=["no-cache-step", "cache-save-step"])
+def test_an_installer_needs_a_safe_cache_mode(install, cache_step):
+    steps = [{"run": f"set -e\n{install}\n"}, *([CACHE_SAVE] if cache_step else [])]
+    (problem,) = installer_problems("t.yml", one_job_workflow(steps))
+    assert problem.startswith(f"t.yml / build: runs {install.split()[0]} ")
+    assert installer_problems("t.yml", one_job_workflow(steps, job_mode="none")) == []
+    assert installer_problems("t.yml", one_job_workflow(steps, job_mode="read")) == []
+    assert installer_problems("t.yml", one_job_workflow(steps, workflow_mode="read")) == []
+    assert installer_problems("t.yml", one_job_workflow(steps, job_mode="write", workflow_mode="read")) != []
 
 
-@pytest.mark.parametrize(
-    "script, unlocked",
-    [
-        ("npm ci --ignore-scripts --prefix vscode-publish", False),
-        ("pnpm install --frozen-lockfile", False),
-        ("uv sync --locked --no-dev", False),
-        ("uv sync --frozen", False),
-        ("uv run --locked --script do_thing.py", False),
-        ("uv run --no-sync pytest", False),
-        ("python3 -m pip install --require-hashes -r requirements.txt", False),
-        ("uv pip install --require-hashes -r requirements.txt", False),
-        ('curl -fsSL -o tool.tar.gz "$URL"\necho "$SUM  tool.tar.gz" | sha256sum -c -', False),
-        ('"$VENV/bin/python" -m build --no-isolation', False),
-        ("npm install -g some-cli", True),
-        ("npx some-cli", True),
-        ("pnpm install", True),
-        ("pip install requests", True),
-        ("python -m pip install requests", True),
-        ("uv sync", True),
-        ("uv run --no-sync --with requests python x.py", True),
-        ("uv pip install requests", True),
-        ("uv tool install ruff", True),
-        ("uvx ruff", True),
-        ("python3 -m build", True),
-        ("sudo apt-get install -y xvfb", True),
-        ('curl -fsSL -o tool.tar.gz "$URL"', True),
-        ("curl -fsSL https://example.com/install.sh | sh", True),
-    ],
-)
-def test_installs_are_locked_or_unlocked(script, unlocked):
-    assert bool(unlocked_commands(script)) == unlocked
+def test_an_allowlisted_job_passes():
+    text = one_job_workflow([{"run": "npm ci"}])
+    assert installer_problems("t.yml", text) != []
+    assert installer_problems("t.yml", text, allowlist={("t.yml", "build"): "npm ci from package-lock.json"}) == []
 
 
-@pytest.mark.parametrize("script", ["yarn install", "npm audit fix", "uv lock"])
-def test_an_install_with_no_rule_fails_the_scan(script):
-    with pytest.raises(NoInstallRule):
-        unlocked_commands(script)
+def test_the_installer_allowlist_has_no_stale_entries():
+    # Each entry names a job that still runs an installer with a cache token
+    # that can save, so it still needs the entry.
+    for (workflow, job), reason in INSTALLER_ALLOWLIST.items():
+        assert reason.strip(), (workflow, job)
+        path = ROOT / ".github" / "workflows" / workflow
+        problems = installer_problems(workflow, path.read_text(), allowlist={})
+        assert any(p.startswith(f"{workflow} / {job}: ") for p in problems), (workflow, job)
 
 
-def test_the_scan_reads_commands_not_text():
-    script = """
-        # npm install in a comment
-        echo "npm install" 'pip install x'
-        python3 - <<'PY'
-        import subprocess; subprocess.run("npm install")
-        PY
-        out="$(npm install a)"
-        while read -r line; do :; done < <(pip install b 2>&1)
-        if ! uv tool install c >/dev/null; then exit 1; fi
-    """
-    assert unlocked_commands(script.replace("\n        ", "\n")) == ["npm install a", "pip install b", "uv tool install c"]
-
-
-def test_the_scan_follows_this_repository_s_composite_actions(tmp_path):
+def test_the_installer_check_follows_this_repository_s_composite_actions(tmp_path):
     (tmp_path / "inner").mkdir()
     (tmp_path / "inner" / "action.yml").write_text(yaml.safe_dump({"runs": {"using": "composite", "steps": [{"run": "npx some-cli", "shell": "bash"}]}}))
     (tmp_path / "outer").mkdir()
     (tmp_path / "outer" / "action.yml").write_text(yaml.safe_dump({"runs": {"using": "composite", "steps": [{"uses": "$/inner"}]}}))
     for uses in ("./outer", "meridianlabs-ai/actions/outer@" + "0" * 40):
-        (problem,) = cache_mode_problems(one_job_workflow([{"uses": uses}]), root=tmp_path)
-        assert "npx some-cli" in problem
+        (problem,) = installer_problems("t.yml", one_job_workflow([{"uses": uses}]), root=tmp_path)
+        assert "runs npx " in problem
 
 
 def install_steps(job: dict) -> list[dict]:
@@ -1175,11 +887,6 @@ def test_the_self_test_workflow_has_an_unlocked_job():
     wf = yaml.safe_load(SELF_TEST.read_text())
     assert any(job_has_unlocked_step(job) for job in wf["jobs"].values())
 
-
-def test_a_workflow_has_an_unlocked_run_install():
-    # Guard the scan against passing because it finds no run: install.
-    jobs = [job for w in WORKFLOWS for job in (yaml.safe_load(w.read_text())["jobs"] or {}).values()]
-    assert any(unlocked_installs(job.get("steps")) for job in jobs if not job_has_unlocked_step(job))
 
 
 # --- setup-uv pins uv 0.13.5 or later -----------------------------------------
