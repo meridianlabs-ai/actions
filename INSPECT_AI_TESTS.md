@@ -25,8 +25,8 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
 
 - **`check-commit`** resolves the inspect_ai commit to test. Any run,
   scheduled, push or dispatch, skips the tests when that commit matches
-  `last-inspect-ai-sha` from the last successful scheduled run on the
-  default branch.
+  the `last-inspect-ai-sha` of the newest successful scheduled run on the
+  default branch that has one (of the last ten).
 - **`slow-tests`** runs `pytest --runslow --runapi` with the provider keys,
   as two matrix legs, asyncio and trio (`--runtrio`), on the larger
   `slow_test_runner` runner. It installs inspect_ai's dev dependencies
