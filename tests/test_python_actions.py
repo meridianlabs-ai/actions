@@ -295,7 +295,7 @@ def test_install_rejects_a_list_item_that_holds_an_encoded_line_break(env_var, n
 
 
 def test_install_rejects_requirements_file_dash():
-    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="-", PROJECT_UV_SETTINGS="ignore")
+    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="-")
     assert r.returncode == 1 and "::error::requirements-file:" in r.stdout
 
 
@@ -322,7 +322,7 @@ def test_a_project_call_needs_pyproject_toml_in_project_dir(tmp_path, env):
     "env",
     [
         {"VERSIONS": "locked", "SCRIPT": "s.py"},
-        {"VERSIONS": "hashed-requirements", "REQUIREMENTS_FILE": "r.txt", "PROJECT_UV_SETTINGS": "ignore"},
+        {"VERSIONS": "hashed-requirements", "REQUIREMENTS_FILE": "r.txt"},
         {**UNLOCKED, "PROJECT_INSTALL": "skip", "UNLOCKED_EXTRA": "six"},
     ],
 )
@@ -334,12 +334,12 @@ def test_a_call_without_the_project_needs_no_pyproject_toml(tmp_path, env):
 
 
 def test_requirements_file_is_required_with_hashed_requirements():
-    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", PROJECT_UV_SETTINGS="ignore")
+    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11")
     assert r.returncode == 1 and "::error::requirements-file: is required" in r.stdout
 
 
 def test_requirements_file_accepted_with_hashed_requirements():
-    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", PROJECT_UV_SETTINGS="ignore")
+    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt")
     assert r.returncode == 0, r.stdout
 
 
@@ -352,8 +352,8 @@ def test_requirements_file_only_applies_to_hashed_requirements(versions):
 
 @pytest.mark.parametrize("versions", ["hashed-requirements", "unlocked"])
 def test_script_only_applies_to_locked(versions):
-    extra = {"REQUIREMENTS_FILE": "r.txt"} if versions == "hashed-requirements" else {"ACTIONS_CACHE": "none"}
-    r = check_install(VERSIONS=versions, PYTHON_VERSION="3.11", SCRIPT="s.py", PROJECT_UV_SETTINGS="ignore", **extra)
+    extra = {"REQUIREMENTS_FILE": "r.txt"} if versions == "hashed-requirements" else {"ACTIONS_CACHE": "none", "PROJECT_UV_SETTINGS": "ignore"}
+    r = check_install(VERSIONS=versions, PYTHON_VERSION="3.11", SCRIPT="s.py", **extra)
     assert r.returncode == 1 and "::error::script: applies only to versions: locked." in r.stdout
 
 
@@ -363,14 +363,14 @@ def test_script_accepted_with_locked():
 
 @pytest.mark.parametrize("versions", ["hashed-requirements", "unlocked"])
 def test_default_dependency_groups_only_applies_to_locked(versions):
-    extra = {"REQUIREMENTS_FILE": "r.txt"} if versions == "hashed-requirements" else {"ACTIONS_CACHE": "none"}
-    r = check_install(VERSIONS=versions, PYTHON_VERSION="3.11", DEFAULT_GROUPS="exclude", PROJECT_UV_SETTINGS="ignore", **extra)
+    extra = {"REQUIREMENTS_FILE": "r.txt"} if versions == "hashed-requirements" else {"ACTIONS_CACHE": "none", "PROJECT_UV_SETTINGS": "ignore"}
+    r = check_install(VERSIONS=versions, PYTHON_VERSION="3.11", DEFAULT_GROUPS="exclude", **extra)
     assert r.returncode == 1 and "::error::default-dependency-groups: applies only to versions: locked." in r.stdout
 
 
 @pytest.mark.parametrize("versions", ["locked", "hashed-requirements"])
 def test_also_install_unlocked_only_applies_to_unlocked(versions):
-    extra = {"REQUIREMENTS_FILE": "r.txt", "PROJECT_UV_SETTINGS": "ignore"} if versions == "hashed-requirements" else {}
+    extra = {"REQUIREMENTS_FILE": "r.txt"} if versions == "hashed-requirements" else {}
     r = check_install(VERSIONS=versions, PYTHON_VERSION="3.11", UNLOCKED_EXTRA="pytest-timeout", **extra)
     assert r.returncode == 1 and "::error::also-install-unlocked: applies only to versions: unlocked." in r.stdout
 
@@ -381,12 +381,12 @@ def test_also_install_unlocked_accepted_with_unlocked():
 
 
 def test_extras_do_not_apply_to_hashed_requirements():
-    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", EXTRAS="doc", PROJECT_UV_SETTINGS="ignore")
+    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", EXTRAS="doc")
     assert r.returncode == 1 and "::error::extras: does not apply to versions: hashed-requirements." in r.stdout
 
 
 def test_project_install_does_not_apply_to_hashed_requirements():
-    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", PROJECT_INSTALL="skip", PROJECT_UV_SETTINGS="ignore")
+    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", PROJECT_INSTALL="skip")
     assert r.returncode == 1 and "::error::project-install: does not apply to versions: hashed-requirements." in r.stdout
 
 
@@ -394,7 +394,7 @@ def test_project_install_does_not_apply_to_hashed_requirements():
 
 
 def test_also_install_without_deps_not_with_hashed_requirements():
-    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", WITHOUT_DEPS="./pkg", PROJECT_UV_SETTINGS="ignore")
+    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", WITHOUT_DEPS="./pkg")
     assert r.returncode == 1 and "::error::also-install-without-deps: does not apply to versions: hashed-requirements." in r.stdout
 
 
@@ -418,7 +418,7 @@ def test_wheels_only_does_not_apply_to_locked():
 
 
 def test_wheels_only_accepted_with_hashed_requirements():
-    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", PACKAGE_FORMAT="wheels-only", PROJECT_UV_SETTINGS="ignore")
+    r = check_install(VERSIONS="hashed-requirements", PYTHON_VERSION="3.11", REQUIREMENTS_FILE="r.txt", PACKAGE_FORMAT="wheels-only")
     assert r.returncode == 0, r.stdout
 
 
@@ -434,6 +434,30 @@ def test_unlocked_needs_project_uv_settings_ignore():
 
 def test_unlocked_minimal_call_is_accepted():
     r = check_install(VERSIONS="unlocked", PYTHON_VERSION="3.11", ACTIONS_CACHE="none", PROJECT_UV_SETTINGS="ignore")
+    assert r.returncode == 0, r.stdout
+
+
+LOCKED_OR_HASHED = [
+    ("locked", {}),
+    ("locked", {"SCRIPT": "s.py"}),
+    ("hashed-requirements", {"REQUIREMENTS_FILE": "r.txt"}),
+]
+
+
+@pytest.mark.parametrize("versions, extra", LOCKED_OR_HASHED)
+def test_project_uv_settings_ignore_is_only_for_unlocked(versions, extra):
+    # locked and hashed-requirements still resolve build requirements at install
+    # time; the project uv settings (the cooldown) must hold those back.
+    r = check_install(VERSIONS=versions, PYTHON_VERSION="3.11", PROJECT_UV_SETTINGS="ignore", **extra)
+    assert r.returncode == 1
+    assert r.stdout.splitlines() == [
+        f"::error::project-uv-settings: ignore applies only to versions: unlocked, not {versions}."
+    ]
+
+
+@pytest.mark.parametrize("versions, extra", LOCKED_OR_HASHED)
+def test_project_uv_settings_apply_is_accepted_with_locked_and_hashed(versions, extra):
+    r = check_install(VERSIONS=versions, PYTHON_VERSION="3.11", PROJECT_UV_SETTINGS="apply", **extra)
     assert r.returncode == 0, r.stdout
 
 
@@ -495,11 +519,6 @@ def test_locked_adds_extras_groups_and_project_flags(tmp_path):
     assert calls == ["sync --locked --extra doc --extra dist --no-default-groups --no-install-project"]
 
 
-def test_locked_no_config_when_project_uv_settings_ignore(tmp_path):
-    calls = run_install(tmp_path, VERSIONS="locked", PROJECT_UV_SETTINGS="ignore")
-    assert calls == ["sync --no-config --locked"]
-
-
 def test_locked_script_runs_uv_sync_locked_script(tmp_path):
     calls = run_install(tmp_path, VERSIONS="locked", SCRIPT="s.py")
     assert calls == ["sync --locked --script s.py"]
@@ -513,14 +532,14 @@ def test_locked_also_install_without_deps_gets_no_deps(tmp_path):
 
 
 def test_hashed_runs_venv_then_require_hashes_no_deps(tmp_path):
-    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt", PROJECT_UV_SETTINGS="ignore")
-    assert calls[0] == "venv --no-config /tmp/env"
-    assert calls[1] == "pip install --no-config --python /tmp/env --require-hashes --reinstall --no-deps -r r.txt"
+    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt")
+    assert calls[0] == "venv /tmp/env"
+    assert calls[1] == "pip install --python /tmp/env --require-hashes --reinstall --no-deps -r r.txt"
 
 
 def test_hashed_wheels_only_adds_only_binary(tmp_path):
-    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt", PACKAGE_FORMAT="wheels-only", PROJECT_UV_SETTINGS="ignore")
-    assert calls[1] == "pip install --no-config --python /tmp/env --require-hashes --reinstall --only-binary :all: --no-deps -r r.txt"
+    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt", PACKAGE_FORMAT="wheels-only")
+    assert calls[1] == "pip install --python /tmp/env --require-hashes --reinstall --only-binary :all: --no-deps -r r.txt"
 
 
 def test_unlocked_runs_venv_then_pip_install_with_exclude_newer_false(tmp_path):
@@ -555,10 +574,10 @@ def test_a_relative_environment_dir_reaches_uv_as_an_absolute_path(tmp_path, env
     # request. install.sh gives uv $PWD/<environment-dir> (this step runs in
     # <project-dir>, here tmp_path).
     path = f"{tmp_path}/{env_dir}"
-    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR=env_dir, REQUIREMENTS_FILE="r.txt", PROJECT_UV_SETTINGS="ignore")
+    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR=env_dir, REQUIREMENTS_FILE="r.txt")
     assert calls == [
-        f"venv --no-config {path}",
-        f"pip install --no-config --python {path} --require-hashes --reinstall --no-deps -r r.txt",
+        f"venv {path}",
+        f"pip install --python {path} --require-hashes --reinstall --no-deps -r r.txt",
     ]
     (tmp_path / "uv_calls").unlink()
     calls = run_install(tmp_path, VERSIONS="unlocked", ENVIRONMENT_DIR=env_dir, PROJECT_UV_SETTINGS="ignore")
@@ -574,8 +593,8 @@ def test_a_relative_environment_dir_reaches_uv_as_an_absolute_path(tmp_path, env
 
 
 def test_an_absolute_environment_dir_is_kept(tmp_path):
-    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt", PROJECT_UV_SETTINGS="ignore")
-    assert calls[0] == "venv --no-config /tmp/env"
+    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt")
+    assert calls[0] == "venv /tmp/env"
 
 
 @pytest.mark.parametrize("versions", ["hashed-requirements", "unlocked"])
@@ -586,13 +605,17 @@ def test_venv_reuses_only_an_existing_python_environment(tmp_path, versions):
     env_dir = tmp_path / "env"
     env_dir.mkdir()
     (env_dir / "keep.txt").write_text("x")
-    inputs = {"VERSIONS": versions, "ENVIRONMENT_DIR": str(env_dir), "PROJECT_UV_SETTINGS": "ignore"}
+    inputs = {"VERSIONS": versions, "ENVIRONMENT_DIR": str(env_dir)}
     if versions == "hashed-requirements":
         inputs["REQUIREMENTS_FILE"] = "r.txt"
-    assert run_install(tmp_path, **inputs)[0] == f"venv --no-config {env_dir}"
+        venv = "venv"
+    else:
+        inputs["PROJECT_UV_SETTINGS"] = "ignore"
+        venv = "venv --no-config"
+    assert run_install(tmp_path, **inputs)[0] == f"{venv} {env_dir}"
     (tmp_path / "uv_calls").unlink()
     (env_dir / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    assert run_install(tmp_path, **inputs)[0] == f"venv --no-config --allow-existing {env_dir}"
+    assert run_install(tmp_path, **inputs)[0] == f"{venv} --allow-existing {env_dir}"
 
 
 def test_only_unlocked_installs_upgrade(tmp_path):
@@ -603,7 +626,7 @@ def test_only_unlocked_installs_upgrade(tmp_path):
     calls = run_install(tmp_path, VERSIONS="locked", WITHOUT_DEPS="./pkg")
     assert not any("--upgrade" in c for c in calls)
     (tmp_path / "uv_calls").unlink()
-    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt", PROJECT_UV_SETTINGS="ignore")
+    calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt")
     assert not any("--upgrade" in c for c in calls)
 
 
@@ -652,7 +675,7 @@ def test_locked_claims_no_cause_for_another_uv_failure(tmp_path):
 
 
 def test_only_unlocked_sets_exclude_newer_false(tmp_path):
-    for versions, extra in [("locked", {}), ("hashed-requirements", {"ENVIRONMENT_DIR": "/tmp/e", "REQUIREMENTS_FILE": "r.txt", "PROJECT_UV_SETTINGS": "ignore"})]:
+    for versions, extra in [("locked", {}), ("hashed-requirements", {"ENVIRONMENT_DIR": "/tmp/e", "REQUIREMENTS_FILE": "r.txt"})]:
         calls = run_install(tmp_path, VERSIONS=versions, **extra)
         assert not any("--exclude-newer" in c for c in calls), (versions, calls)
 
@@ -661,7 +684,7 @@ def test_no_command_runs_uv_lock(tmp_path):
     for versions, extra in [
         ("locked", {}),
         ("locked", {"SCRIPT": "s.py"}),
-        ("hashed-requirements", {"ENVIRONMENT_DIR": "/tmp/e", "REQUIREMENTS_FILE": "r.txt", "PROJECT_UV_SETTINGS": "ignore"}),
+        ("hashed-requirements", {"ENVIRONMENT_DIR": "/tmp/e", "REQUIREMENTS_FILE": "r.txt"}),
         ("unlocked", {"ENVIRONMENT_DIR": "/tmp/e", "PROJECT_UV_SETTINGS": "ignore"}),
     ]:
         calls = run_install(tmp_path, VERSIONS=versions, **extra)

@@ -56,7 +56,8 @@ inputs:
   project-uv-settings:
     description: >-
       Whether uv.toml and the [tool.uv] settings apply: apply or ignore.
-      [tool.uv.sources] applies with both values. unlocked needs ignore.
+      [tool.uv.sources] applies with both values. ignore is only for unlocked,
+      which needs it.
     default: apply
   package-format:
     description: >-

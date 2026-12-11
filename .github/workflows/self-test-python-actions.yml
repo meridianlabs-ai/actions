@@ -365,7 +365,6 @@ jobs:
           requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
           environment-dir: ${{ runner.temp }}/hashed-env
           package-format: wheels-only
-          project-uv-settings: ignore
           actions-cache: none
       - name: A second call into the same environment-dir succeeds
         uses: ./install-python-dependencies
@@ -375,7 +374,6 @@ jobs:
           requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
           environment-dir: ${{ runner.temp }}/hashed-env
           package-format: wheels-only
-          project-uv-settings: ignore
           actions-cache: none
       - name: uv pip check passes on the full closure
         shell: bash
@@ -389,7 +387,6 @@ jobs:
           python-version: "3.11"
           requirements-file: ${{ env.HASHED_DIR }}/requirements-missing-hash.txt
           environment-dir: ${{ runner.temp }}/missing-hash-env
-          project-uv-settings: ignore
           actions-cache: none
       - name: Install a short closure, then uv pip check fails
         uses: ./install-python-dependencies
@@ -398,7 +395,6 @@ jobs:
           python-version: "3.11"
           requirements-file: ${{ env.HASHED_DIR }}/requirements-missing-dep.txt
           environment-dir: ${{ runner.temp }}/short-env
-          project-uv-settings: ignore
           actions-cache: none
       - name: uv pip check fails on the short closure
         id: short_check
@@ -416,7 +412,9 @@ jobs:
           echo "missing hash and short closure both failed"
 
   # A script call, then a later uv run --locked --script installs nothing: the
-  # script Python environment is already synced in the uv cache.
+  # script Python environment is already synced in the uv cache. The script
+  # directory has no uv settings of its own, so both runs apply the repository
+  # root's [tool.uv], and do_thing.py.lock is locked under its cooldown.
   script-install:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -430,13 +428,12 @@ jobs:
           python-version: "3.11"
           project-dir: ${{ env.SCRIPT_DIR }}
           script: do_thing.py
-          project-uv-settings: ignore
           actions-cache: none
       - name: A later uv run --locked --script installs nothing
         working-directory: ${{ env.SCRIPT_DIR }}
         shell: bash
         run: |
-          out=$(uv run --no-config --locked --script do_thing.py 2>&1)
+          out=$(uv run --locked --script do_thing.py 2>&1)
           printf '%s\n' "$out"
           if printf '%s\n' "$out" | grep -E 'Installed|Prepared|Building' >/dev/null; then
             echo "::error::the script run installed something"; exit 1
@@ -478,7 +475,6 @@ jobs:
           python-version: "3.11"
           project-dir: ${{ env.LOCKED_PROJECT }}
           requirements-file: ${{ github.workspace }}/${{ env.HASHED_DIR }}/requirements.txt
-          project-uv-settings: ignore
           actions-cache: none
       - name: The locked and the hashed packages both import
         shell: bash
