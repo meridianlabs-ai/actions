@@ -1173,6 +1173,34 @@ def test_the_locked_fixtures_stop_uv_at_their_own_tool_uv_table(fixture):
     assert "uv" in tomllib.loads((FIXTURES / fixture / "pyproject.toml").read_text())["tool"]
 
 
+def test_the_check_inputs_step_passes_project_uv_settings_unchanged():
+    # check_inputs.py can refuse ignore only if the composite passes the caller's value.
+    steps = yaml.safe_load((INSTALL / "action.yml").read_text())["runs"]["steps"]
+    check = next(s for s in steps if s.get("name") == "Check inputs")
+    assert check["env"]["PROJECT_UV_SETTINGS"] == "${{ inputs.project-uv-settings }}"
+
+
+def test_self_test_locked_and_hashed_installs_apply_the_project_uv_settings():
+    # Outside the refusal cases, a locked or hashed call that set ignore would stop
+    # in check_inputs. A step that expects to fail (the missing hash) would then
+    # pass for the wrong reason.
+    jobs = yaml.safe_load(SELF_TEST.read_text())["jobs"]
+    seen = []
+    for name, job in jobs.items():
+        for step in job["steps"]:
+            inputs = step.get("with") or {}
+            if "install-python-dependencies" not in str(step.get("uses", "")):
+                continue
+            if inputs.get("versions") not in ("locked", "hashed-requirements"):
+                continue
+            if step.get("id") in ("ignore_locked", "ignore_script", "ignore_hashed"):
+                assert inputs["project-uv-settings"] == "ignore", step
+                continue
+            assert inputs.get("project-uv-settings", "apply") == "apply", (name, step.get("name"))
+            seen.append(step.get("id"))
+    assert "missing_hash" in seen
+
+
 def test_the_script_fixture_sets_the_cooldown_its_lock_records():
     # The script call applies the uv settings. Its inline [tool.uv] wins over the
     # root's, so the lock does not go stale when the root cooldown changes.
@@ -1198,14 +1226,14 @@ def test_the_self_test_runs_when_the_root_uv_config_changes(event):
 @pytest.mark.parametrize(
     "outcomes, ok",
     [
-        (" ".join(["failure"] * 8), True),
+        (" ".join(["failure"] * 11), True),
         ("", False),
-        (" ".join(["failure"] * 7), False),
-        (" ".join(["failure"] * 7 + ["success"]), False),
+        (" ".join(["failure"] * 10), False),
+        (" ".join(["failure"] * 10 + ["success"]), False),
     ],
 )
-def test_the_locked_hashed_validation_guard_needs_8_failures(tmp_path, outcomes, ok):
+def test_the_locked_hashed_validation_guard_needs_11_failures(tmp_path, outcomes, ok):
     s = run_step("locked-hashed-validation", "Every invalid call failed")
-    assert s["env"]["OUTCOMES"].count("steps.") == 8
+    assert s["env"]["OUTCOMES"].count("steps.") == 11
     r = run_bash(s["run"], cwd=tmp_path, env={"OUTCOMES": outcomes})
     assert (r.returncode == 0) == ok, r.stdout

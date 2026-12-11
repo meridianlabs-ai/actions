@@ -568,6 +568,37 @@ jobs:
           python-version: "3.11"
           requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
           also-install-without-deps: ./some/path
+      # Each of these would install if the composite did not pass
+      # project-uv-settings to check_inputs.
+      - name: project-uv-settings ignore with a locked project stops
+        id: ignore_locked
+        continue-on-error: true
+        uses: ./install-python-dependencies
+        with:
+          versions: locked
+          python-version: "3.11"
+          project-dir: ${{ env.LOCKED_PROJECT }}
+          project-uv-settings: ignore
+      - name: project-uv-settings ignore with a locked script stops
+        id: ignore_script
+        continue-on-error: true
+        uses: ./install-python-dependencies
+        with:
+          versions: locked
+          python-version: "3.11"
+          project-dir: ${{ env.SCRIPT_DIR }}
+          script: do_thing.py
+          project-uv-settings: ignore
+      - name: project-uv-settings ignore with hashed-requirements stops
+        id: ignore_hashed
+        continue-on-error: true
+        uses: ./install-python-dependencies
+        with:
+          versions: hashed-requirements
+          python-version: "3.11"
+          requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
+          environment-dir: ${{ runner.temp }}/ignore-hashed-env
+          project-uv-settings: ignore
       - name: Every invalid call failed in check_inputs
         shell: bash
         env:
@@ -580,10 +611,13 @@ jobs:
             ${{ steps.wheels_locked.outcome }}
             ${{ steps.nonlocal_nodeps.outcome }}
             ${{ steps.nodeps_hashed.outcome }}
+            ${{ steps.ignore_locked.outcome }}
+            ${{ steps.ignore_script.outcome }}
+            ${{ steps.ignore_hashed.outcome }}
         run: |
           # A missing or misnamed step id gives an empty outcome, so count them.
           read -ra outcomes <<< "$OUTCOMES"
-          [ ${#outcomes[@]} -eq 8 ] || { echo "::error::expected 8 outcomes, got ${#outcomes[@]} (outcomes: $OUTCOMES)"; exit 1; }
+          [ ${#outcomes[@]} -eq 11 ] || { echo "::error::expected 11 outcomes, got ${#outcomes[@]} (outcomes: $OUTCOMES)"; exit 1; }
           for o in "${outcomes[@]}"; do
             [ "$o" = failure ] || { echo "::error::an invalid call did not fail (outcomes: $OUTCOMES)"; exit 1; }
           done
