@@ -1370,7 +1370,93 @@ def test_existing_tag_step_runs_only_for_publish_tag_and_feeds_the_outputs():
 
 def test_existing_tag_must_be_on_the_branch_release_please_manages():
     release = next(s for s in workflow()["jobs"]["release-please"]["steps"] if s.get("id") == "release")
-    assert release_please_step(EXISTING)["env"]["RELEASE_BRANCH"] == release["with"]["target-branch"]
+    assert release_please_step(GATE)["env"]["RELEASE_BRANCH"] == release["with"]["target-branch"]
+    assert release_please_step(EXISTING)["env"]["RELEASE_BRANCH"] == "${{ steps.branch.outputs.name }}"
+
+
+# --- the release branch: only a branch the caller lists ----------------------------------------------
+
+GATE = "Release branch"
+
+
+def run_gate(tmp_path: Path, branch: str, release_branches: str = "", default_branch: str = BRANCH) -> ExistingRun:
+    """Run the Release branch step; gh is a stand-in with no answers, so any API call it made would be logged."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(FAKE_GH)
+    (bin_dir / "gh").chmod(0o755)
+    output, summary, log = tmp_path / "output", tmp_path / "summary", tmp_path / "gh.log"
+    for f in (output, summary, log):
+        f.touch()
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "RELEASE_BRANCH": branch,
+        "RELEASE_BRANCHES": release_branches,
+        "DEFAULT_BRANCH": default_branch,
+        "GH_REPO": REPO,
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "FAKE_GH_LOG": str(log),
+        "FAKE_API": json.dumps(api(branch=branch)),
+    }
+    result = run_bash(release_please_step(GATE)["run"], cwd=tmp_path, env=env)
+    return ExistingRun(result, read_outputs(output), summary.read_text(), [json.loads(line) for line in log.read_text().splitlines()])
+
+
+def test_release_branch_is_checked_before_release_please_and_cannot_be_skipped():
+    s = release_please_step(GATE)
+    assert s["id"] == "branch"
+    assert "if" not in s and "continue-on-error" not in s
+    assert s["env"] == {
+        "RELEASE_BRANCH": "${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}",
+        "RELEASE_BRANCHES": "${{ inputs.release-branches }}",
+        "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+    }
+    assert workflow()[True]["workflow_call"]["inputs"]["release-branches"]["default"] == ""
+    names = [s.get("id") or s.get("name") for s in workflow()["jobs"]["release-please"]["steps"]]
+    assert names.index("app-token") == 0
+    assert names.index("branch") == 1 < names.index("release") < names.index("existing")
+
+
+def test_default_accepts_todays_callers_on_the_default_branch(tmp_path):
+    # inspect_vscode passes no release-branches and releases from main.
+    run = run_gate(tmp_path, BRANCH)
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert run.outputs == {"name": BRANCH}
+    assert run.gh_calls == []
+
+
+@pytest.mark.parametrize("branch", ["main", "hotfix/1.4.x"])
+def test_listed_branch_is_accepted(tmp_path, branch):
+    run = run_gate(tmp_path, branch, "main, hotfix/1.4.x")
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert run.outputs == {"name": branch}
+
+
+@pytest.mark.parametrize(
+    "branch, release_branches",
+    [("release-candidate", ""), ("hotfix/1.4.x", ""), ("main", "hotfix/1.4.x"), ("hotfix/1.5.x", "main hotfix/1.4.x"), ("mai", "main")],
+    ids=["other-branch-default-list", "hotfix-not-listed", "default-not-in-explicit-list", "other-hotfix", "prefix"],
+)
+def test_protected_branch_outside_the_list_is_refused(tmp_path, branch, release_branches):
+    # The API stand-in reports the branch protected; the gate refuses it without asking.
+    run = run_gate(tmp_path, branch, release_branches)
+    allowed = " ".join(release_branches.split()) if release_branches else BRANCH
+    refused(run, f"the release branch '{branch}' is not one this repository releases from ({allowed})")
+    assert run.gh_calls == []
+
+
+@pytest.mark.parametrize("entry", ["hotfix/*", "release-?", "[mh]*", "../main"])
+def test_release_branches_entry_that_is_not_a_branch_name_is_refused(tmp_path, entry):
+    refused(run_gate(tmp_path, BRANCH, f"main {entry}"), f"release-branches must list exact branch names (patterns are not supported), got '{entry}'")
+
+
+def test_unknown_default_branch_with_no_list_is_refused(tmp_path):
+    refused(run_gate(tmp_path, BRANCH, default_branch=""), "could not determine the repository's default branch")
+
+
+def test_gate_refuses_a_release_branch_that_is_not_a_plain_name(tmp_path):
+    refused(run_gate(tmp_path, "main#x", "main#x"), "the release branch must be a plain branch name")
 
 
 @pytest.mark.parametrize("tag", [TAG, VERSION, f"inspect-ai-{TAG}"])
@@ -1643,18 +1729,19 @@ def test_approval_ping_runs_for_publish_tag_and_never_blocks_the_release():
     env = release_please_step(NOTIFY)["env"]
     assert env["TAG"] == "${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}"
     assert env["SHA"] == "${{ steps.commit.outputs.sha }}"
+    assert env["BRANCH"] == "${{ steps.branch.outputs.name }}"
     assert "--max-time" in release_please_step(NOTIFY)["run"]
 
 
-def test_approval_ping_names_the_tag_and_commit(tmp_path):
+def test_approval_ping_names_the_tag_commit_and_branch(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "curl").write_text(FAKE_CURL)
     (bin_dir / "curl").chmod(0o755)
     log = tmp_path / "curl.log"
-    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_CURL_LOG": str(log), "SLACK_APPROVALS_WEBHOOK_URL": "https://hooks.example/x", "APPROVERS": "", "REPO": REPO, "TAG": TAG, "SHA": TAG_SHA, "ACTIONS_URL": "https://github.com/run"}
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_CURL_LOG": str(log), "SLACK_APPROVALS_WEBHOOK_URL": "https://hooks.example/x", "APPROVERS": "", "REPO": REPO, "TAG": TAG, "SHA": TAG_SHA, "BRANCH": "hotfix/1.4.x", "ACTIONS_URL": "https://github.com/run"}
     result = run_bash(release_please_step(NOTIFY)["run"], cwd=tmp_path, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     text = json.loads(log.read_text())["text"]
-    assert f"*{REPO}* {TAG} release (commit {TAG_SHA[:12]})" in text
+    assert f"*{REPO}* {TAG} release (commit {TAG_SHA[:12]} on hotfix/1.4.x)" in text
     assert "*awaiting approval*" in text
