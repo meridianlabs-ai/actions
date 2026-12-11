@@ -5,8 +5,10 @@ out and kept in sync. This file moved here from the archived
 `meridianlabs-ai/agents`.
 
 Meridian cannot add workflows or secrets to `UKGovernmentBEIS/inspect_ai`,
-so the upstream sync runs on the fork. Work branches are pushed to the
-fork, and their PRs are opened upstream.
+so the upstream sync runs on the fork. A change to inspect_ai itself goes
+on a work branch pushed to the fork, with its PR opened upstream. A change
+to the sync workflow or its test is a PR into the fork's `meridian` branch,
+as meridianlabs-ai/inspect_ai#656 was.
 
 ## Branch layout: `main` pristine, `meridian` default
 
