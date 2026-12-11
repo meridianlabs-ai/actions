@@ -21,6 +21,8 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
     digits and `_./=:,-` are allowed, so no quoting.
   - `test_slack_access` (default false): post a test message to the Slack
     channel. For a Slack-only check, also set `run_slow_tests` to false.
+    Then confirm that the test message for your run appears in the
+    channel, because the job can succeed when Slack rejects the post.
 
 A run can skip the tests when its commit was already tested. The workflow
 file is the source for the exact skip, report and artifact conditions.
