@@ -137,8 +137,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   to merge alone, so a writer retargeting a Dependabot PR onto the default
   branch from a branch with other commits is within what it defends.
   Rewinding the default branch is not: the job serves only repos that block
-  non-fast-forward updates to it, so that needs an admin bypassing the rule,
-  who can bypass the approval rule too (decision: Ransom, 2026-12-11). Its
+  non-fast-forward updates to it, so that needs an actor on that rule's
+  bypass list, which enrolling a repo assumes names only actors who can
+  bypass the approval rule too (decision: Ransom, 2026-12-11). Its
   rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted

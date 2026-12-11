@@ -74,7 +74,11 @@ branch rules and settings, and skips the whole repo when any of these holds:
   only in a ruleset, not in classic branch protection.
 - Squash merging is off, so a merge would fail after the approval.
 - No rule blocks non-fast-forward updates to the default branch. The PR
-  rules below rely on the default branch only moving forward.
+  rules below rely on the default branch only moving forward. The job
+  checks only that the rule exists, not who may bypass it. Enrolling a repo
+  assumes the rule's bypass list names only actors who may already bypass
+  the approval rule; in inspect_flow and inspect_swarm it names only
+  organization admins.
 
 Code-owner review over a manifest or lockfile also blocks the merge, but the
 job does not check it: inspect_scout requires code-owner review for its
@@ -102,11 +106,14 @@ A PR it blocks waits for a person, and each run logs a failing merge call
   lack (decision: Ransom, 2026-12-11). A PR retargeted onto the default
   branch from a branch with commits the default branch lacks is left for a
   person. A PR GitHub retargeted to the default branch after its first base
-  merged there brings in only Dependabot's commit, and merges if it passes
-  the other rules. The rule holds because the default branch only moves
-  forward, so the commit's parent stays on it: the job skips a repo without
-  a non-fast-forward rule. Rewinding the branch takes an admin bypassing
-  that rule, who can bypass the approval rule too, so it is outside what
+  merged there qualifies when the commit's parent is in the default
+  branch's history, as after a merge commit, and merges if it passes the
+  other rules. After a squash or rebase merge the parent is not, so the
+  merge would bring in more than Dependabot's commit and the PR is left for
+  a person. The rule holds because the default branch only moves forward,
+  so the commit's parent stays on it: the job skips a repo without a
+  non-fast-forward rule. Rewinding the branch takes an actor on that rule's
+  bypass list, who can bypass the approval rule too, so it is outside what
   the job defends. If the PR's diff changes after the App approved it,
   GitHub dismisses that approval as stale, under the rule every
   participating repo must have.
@@ -289,12 +296,15 @@ those off. The listing stops with an error if the search has more than one
 page of open Dependabot PRs:
 
 ```sh
-gh api graphql -f query='query{search(query:"org:meridianlabs-ai is:pr is:open author:app/dependabot",type:ISSUE,first:100){issueCount nodes{... on PullRequest{url autoMergeRequest{enabledBy{login}}}}}}' \
+urls=$(gh api graphql -f query='query{search(query:"org:meridianlabs-ai is:pr is:open author:app/dependabot",type:ISSUE,first:100){issueCount nodes{... on PullRequest{url autoMergeRequest{enabledBy{login}}}}}}' \
   --jq 'if .data.search.issueCount > (.data.search.nodes | length)
         then error("\(.data.search.issueCount) open Dependabot PRs, more than one page: list them by repository instead")
-        else .data.search.nodes[] | select(.autoMergeRequest.enabledBy.login == "meridian-dependabot-merger") | .url end' |
-  xargs -r -n1 gh pr merge --disable-auto
+        else .data.search.nodes[] | select(.autoMergeRequest.enabledBy.login == "meridian-dependabot-merger") | .url end') &&
+  printf '%s\n' "$urls" | xargs -r -n1 gh pr merge --disable-auto
 ```
+
+The listing runs first, so a failed listing stops the command with an error
+before it changes any PR.
 
 "Require branches to be up to date" must stay off in participating repos, and
 the job skips a repo that turns it on in a ruleset. With it on, every merge
@@ -305,7 +315,7 @@ Dependabot's.
 ## Failure handling
 
 Kept to the minimum on purpose. A PR whose required checks fail stays open,
-unapproved, and a person sees the red check. A failed PR or repo is
+the job adds no approval to it, and a person sees the red check. A failed PR or repo is
 logged as an error and fails the run. The next hourly run is the only retry.
 There are no alerts or dashboard; add one only when a real failure shows
 it's needed.
