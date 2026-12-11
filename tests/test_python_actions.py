@@ -750,7 +750,12 @@ def run_texts(steps: list[dict] | None, root: Path, seen: frozenset[str] = froze
     for step in steps or []:
         if "run" in step:
             texts.append(str(step["run"]))
-        m = LOCAL_ACTION.fullmatch(str(step.get("uses", "")))
+        uses = str(step.get("uses", ""))
+        m = LOCAL_ACTION.fullmatch(uses)
+        if not m and uses.lower().startswith(("./", "$/", "meridianlabs-ai/actions/")):
+            # GitHub also resolves a trailing slash or other owner/repo casing;
+            # nothing here uses them, so refuse rather than skip the scan.
+            raise ValueError(f"unfamiliar spelling of a first-party action: {uses!r}")
         if m and m.group(1) not in seen:
             directory = root / m.group(1)
             manifest = directory / "action.yml"
@@ -836,6 +841,12 @@ def test_the_installer_check_follows_this_repository_s_composite_actions(tmp_pat
     for uses in ("./outer", "meridianlabs-ai/actions/outer@" + "0" * 40):
         (problem,) = installer_problems("t.yml", one_job_workflow([{"uses": uses}]), root=tmp_path)
         assert "runs npx " in problem
+
+
+@pytest.mark.parametrize("uses", ["./outer/", "MeridianLabs-AI/Actions/outer@" + "0" * 40])
+def test_the_installer_check_refuses_an_unfamiliar_first_party_reference(uses):
+    with pytest.raises(ValueError, match="unfamiliar spelling of a first-party action"):
+        installer_problems("t.yml", one_job_workflow([{"uses": uses}]))
 
 
 def install_steps(job: dict) -> list[dict]:
