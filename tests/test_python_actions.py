@@ -1173,6 +1173,18 @@ def test_the_locked_fixtures_stop_uv_at_their_own_tool_uv_table(fixture):
     assert "uv" in tomllib.loads((FIXTURES / fixture / "pyproject.toml").read_text())["tool"]
 
 
+def test_the_script_fixture_sets_the_cooldown_its_lock_records():
+    # The script call applies the uv settings. Its inline [tool.uv] wins over the
+    # root's, so the lock does not go stale when the root cooldown changes.
+    text = (FIXTURES / "script" / "do_thing.py").read_text()
+    block = re.search(r"^# /// script\n(.*?)^# ///$", text, re.S | re.M)
+    assert block, "do_thing.py has no inline script metadata"
+    metadata = tomllib.loads("\n".join(line.removeprefix("#").removeprefix(" ") for line in block.group(1).splitlines()))
+    lock = tomllib.loads((FIXTURES / "script" / "do_thing.py.lock").read_text())
+    assert metadata["tool"]["uv"]["exclude-newer"] == "7 days"
+    assert lock["options"]["exclude-newer-span"] == "P7D"
+
+
 @pytest.mark.parametrize("event", ["pull_request", "push"])
 def test_the_self_test_runs_when_the_root_uv_config_changes(event):
     # The root pyproject.toml and uv.lock reach the fixtures; a change to them must run the self-test.

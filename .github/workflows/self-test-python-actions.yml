@@ -412,9 +412,10 @@ jobs:
           echo "missing hash and short closure both failed"
 
   # A script call, then a later uv run --locked --script installs nothing: the
-  # script Python environment is already synced in the uv cache. The script
-  # directory has no uv settings of its own, so both runs apply the repository
-  # root's [tool.uv], and do_thing.py.lock is locked under its cooldown.
+  # script Python environment is already synced in the uv cache. Both runs
+  # apply the uv settings. The script's inline [tool.uv] sets the cooldown
+  # do_thing.py.lock was locked under, so a change to the root's does not
+  # make the lock stale.
   script-install:
     runs-on: ubuntu-latest
     timeout-minutes: 10
