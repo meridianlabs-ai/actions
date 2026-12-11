@@ -153,6 +153,22 @@ def test_script_prints_the_payload():
     assert link["text"]["text"] == "<https://github.com/o/r/releases/tag/v1|View the full release>"
 
 
+def test_notes_are_sent_with_automatic_parsing_off():
+    # `verbatim` stops Slack linking bare URLs and #channel words in the notes;
+    # bold and the converter's explicit links still render.
+    body = "## Features\n* fix: see https://x.example/ in #general ([#12](https://github.com/o/r/pull/12))"
+    header, notes, link = converter.payload(":rocket: r v1 released", "https://github.com/o/r/releases/tag/v1", body)["blocks"]
+    assert notes["text"] == {
+        "type": "mrkdwn",
+        "text": "*Features*\n• fix: see https://x.example/ in #general (<https://github.com/o/r/pull/12|#12>)",
+        "verbatim": True,
+    }
+    # The header is plain_text, which Slack never parses for links or mentions,
+    # and the full-release link is built from a trusted URL: neither changes.
+    assert header["text"] == {"type": "plain_text", "text": ":rocket: r v1 released", "emoji": True}
+    assert link["text"] == {"type": "mrkdwn", "text": "<https://github.com/o/r/releases/tag/v1|View the full release>"}
+
+
 def test_empty_body_and_truncation():
     assert run_script({"TITLE": "t", "RELEASE_URL": "https://x.example/", "RELEASE_BODY": ""})["blocks"][1]["text"]["text"] == "_(no release notes)_"
     long = "\n".join(f"* line {i:03d} " + "x" * 40 for i in range(200))
@@ -198,6 +214,7 @@ def test_step_posts_the_converted_payload_to_the_webhook(tmp_path):
     assert args is not None and args[-1] == "https://hooks.example/T/B/x"
     payload = json.loads(args[args.index("--data") + 1])
     assert payload["blocks"][1]["text"]["text"] == "• [all](!channel) done"
+    assert payload["blocks"][1]["text"]["verbatim"] is True
 
 
 def test_step_without_a_webhook_posts_nothing(tmp_path):

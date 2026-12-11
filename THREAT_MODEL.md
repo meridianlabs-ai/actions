@@ -217,7 +217,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `pages: write` and `id-token: write`, and it runs no step but
   `actions/deploy-pages`.
 - The release-note converter escapes Slack control syntax and emits only
-  `http(s)` links; callers must supply a trusted release URL for the
+  `http(s)` links, and the notes go to Slack with automatic parsing off
+  (`verbatim`), so plain words are shown as written and a bare URL is not
+  made a link; callers must supply a trusted release URL for the
   separate full-release link, which is not converted.
 - The VS Code release workflow's `build` job, which runs the calling repo's
   code and its dependencies and produces the `.vsix` the `publish` job
