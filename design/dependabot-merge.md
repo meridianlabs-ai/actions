@@ -292,8 +292,17 @@ logs every write it would make.
 auto-merge for a PR whose checks were still running. A request it turned on
 then stays on, and GitHub can finish it without the job's checks at merge
 time. When the job that merges only after the checks pass goes live, turn
-those off. The listing stops with an error if the search has more than one
-page of open Dependabot PRs:
+those off once that job is on `main` and no run of the workflow from an
+earlier commit is queued or running, since such a run can still turn
+auto-merge on. These list the runs not yet finished, with their commits:
+
+```sh
+gh run list --repo meridianlabs-ai/actions --workflow dependabot-merge.yml --status queued --json databaseId,headSha
+gh run list --repo meridianlabs-ai/actions --workflow dependabot-merge.yml --status in_progress --json databaseId,headSha
+```
+
+Then turn the requests off. The listing stops with an error if the search
+has more than one page of open Dependabot PRs:
 
 ```sh
 urls=$(gh api graphql -f query='query{search(query:"org:meridianlabs-ai is:pr is:open author:app/dependabot",type:ISSUE,first:100){issueCount nodes{... on PullRequest{url autoMergeRequest{enabledBy{login}}}}}}' \
