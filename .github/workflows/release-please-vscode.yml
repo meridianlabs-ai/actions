@@ -72,7 +72,7 @@ name: Release Please — VS Code extension (reusable)
 #
 # `release-branches`: the branches the caller releases from, as exact names.
 # Leave it empty for the repository's default branch only. Every run checks
-# its release branch (`target-branch`, or the branch the run started from)
+# its release branch (`target-branch` when set, otherwise the run's ref name)
 # against this list before Release Please runs, so a hotfix branch must be
 # listed to release from it.
 #
@@ -180,14 +180,17 @@ jobs:
           permission-pull-requests: write
 
       # The release branch is the branch Release Please manages in this run
-      # and the branch a publish-tag's commit must be on. It comes from the
-      # target-branch input or the branch the run was started from, both
-      # chosen by whoever starts the run, so it must be one the caller lists
-      # in release-branches (by default only the repository's default branch).
-      # A run on any other branch fails here, before Release Please runs or
-      # publish-tag writes an output, whether or not the branch is protected.
-      # The list holds exact names; an entry that is not a plain branch name,
-      # a pattern such as hotfix/* included, fails the run.
+      # and the branch a publish-tag's commit must be on: the target-branch
+      # input when set, otherwise the run's ref name (github.ref_name). Both
+      # are chosen by whoever starts the run, so the release branch must be
+      # one the caller lists in release-branches (by default only the
+      # repository's default branch). Any other release branch fails here,
+      # before Release Please runs or publish-tag writes an output, whether or
+      # not it is protected. The list holds exact names; an entry that is not
+      # a plain, valid branch name, a pattern such as hotfix/* included, fails
+      # the run. The errors never print a value that failed its shape check,
+      # so a value with a line break cannot become a workflow command. The
+      # output delimiter contains a colon, which no branch name can.
       - name: Release branch
         id: branch
         env:
@@ -196,7 +199,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
-            echo "::error::the release branch must be a plain branch name, got '$RELEASE_BRANCH'"
+            echo "::error::the release branch (target-branch, or the run's ref name) must be a plain branch name"
             exit 1
           fi
           read -ra allowed <<< "${RELEASE_BRANCHES//[,$'\n\t']/ }"
@@ -207,15 +210,17 @@ jobs:
             fi
             allowed=("$DEFAULT_BRANCH")
           fi
-          for name in "${allowed[@]}"; do
-            if ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$name" == *..* ]]; then
-              echo "::error::release-branches must list exact branch names (patterns are not supported), got '$name'"
+          for i in "${!allowed[@]}"; do
+            name="${allowed[$i]}"
+            if ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$name" == *..* ]] \
+                || ! git check-ref-format --branch "$name" > /dev/null 2>&1; then
+              echo "::error::release-branches entry $((i + 1)) is not an exact branch name (patterns are not supported)"
               exit 1
             fi
           done
           for name in "${allowed[@]}"; do
             if [ "$name" = "$RELEASE_BRANCH" ]; then
-              { echo "name<<EOF"; echo "$RELEASE_BRANCH"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+              { echo "name<<END:"; echo "$RELEASE_BRANCH"; echo "END:"; } >> "$GITHUB_OUTPUT"
               echo "Release branch: $RELEASE_BRANCH"
               exit 0
             fi
@@ -552,7 +557,7 @@ jobs:
               fi
             done
           fi
-          text=":rocket: *${REPO}* ${TAG} release (commit ${SHA:0:12} on ${BRANCH}) — Marketplace publish is *awaiting approval*.${mentions} Review: ${ACTIONS_URL}"
+          text=":rocket: *${REPO}* ${TAG} release (commit ${SHA:0:12} on \`${BRANCH}\`) — Marketplace publish is *awaiting approval*.${mentions} Review: ${ACTIONS_URL}"
           curl -sf --max-time 30 -X POST -H 'Content-type: application/json' \
             --data "$(jq -n --arg t "$text" '{text: $t}')" \
             "$SLACK_APPROVALS_WEBHOOK_URL"

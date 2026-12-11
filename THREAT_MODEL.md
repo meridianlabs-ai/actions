@@ -109,11 +109,11 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   Release Please App created at the tag's current commit, that commit must be
   the merge commit of a Release Please PR into the run's release branch,
   which must be protected, and it goes through the same environment
-  approval. The release branch is the `target-branch` input or the branch
-  the run started from, both chosen by whoever starts the run, so every run,
-  with or without `publish-tag`, fails before Release Please runs unless the
-  branch is one the caller lists in `release-branches` (by default only the
-  repository's default branch). Immutability stops later edits to a release
+  approval. The release branch is the `target-branch` input when set,
+  otherwise the run's ref name, both chosen by whoever starts the run, so
+  every run, with or without `publish-tag`, fails before Release Please runs
+  unless the release branch is one the caller lists in `release-branches` (by
+  default only the repository's default branch). Immutability stops later edits to a release
   published while the setting is on, and the author check a release made by
   hand. Neither stops
   a release made by a workflow that reads the App key, which is an org

@@ -1446,9 +1446,10 @@ def test_protected_branch_outside_the_list_is_refused(tmp_path, branch, release_
     assert run.gh_calls == []
 
 
-@pytest.mark.parametrize("entry", ["hotfix/*", "release-?", "[mh]*", "../main"])
+@pytest.mark.parametrize("entry", ["hotfix/*", "release-?", "[mh]*", "../main", "release.lock", "a//b", "hotfix/"])
 def test_release_branches_entry_that_is_not_a_branch_name_is_refused(tmp_path, entry):
-    refused(run_gate(tmp_path, BRANCH, f"main {entry}"), f"release-branches must list exact branch names (patterns are not supported), got '{entry}'")
+    # Patterns are not supported; names Git would refuse as a branch fail too, even next to a valid one.
+    refused(run_gate(tmp_path, BRANCH, f"main {entry}"), "release-branches entry 2 is not an exact branch name (patterns are not supported)")
 
 
 def test_unknown_default_branch_with_no_list_is_refused(tmp_path):
@@ -1456,7 +1457,27 @@ def test_unknown_default_branch_with_no_list_is_refused(tmp_path):
 
 
 def test_gate_refuses_a_release_branch_that_is_not_a_plain_name(tmp_path):
-    refused(run_gate(tmp_path, "main#x", "main#x"), "the release branch must be a plain branch name")
+    refused(run_gate(tmp_path, "main#x", "main#x"), "the release branch (target-branch, or the run's ref name) must be a plain branch name")
+
+
+@pytest.mark.parametrize(
+    "branch, release_branches",
+    [("main\n::notice::injected", ""), ("main\r::notice::injected", ""), ("main", "main,x\r::notice::injected")],
+    ids=["branch-newline", "branch-carriage-return", "entry-carriage-return"],
+)
+def test_gate_errors_never_echo_a_value_that_failed_its_shape_check(tmp_path, branch, release_branches):
+    # Runner stdout is parsed for workflow commands line by line, so a rejected value is never printed.
+    run = run_gate(tmp_path, branch, release_branches)
+    assert run.result.returncode == 1
+    assert run.outputs == {}
+    assert "injected" not in run.result.stdout
+    assert [line for line in re.split(r"[\r\n]", run.result.stdout) if "::" in line] == [run.result.stdout.strip()]
+
+
+def test_branch_named_like_a_heredoc_delimiter_survives_the_output(tmp_path):
+    run = run_gate(tmp_path, "EOF", "main EOF")
+    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
+    assert run.outputs == {"name": "EOF"}
 
 
 @pytest.mark.parametrize("tag", [TAG, VERSION, f"inspect-ai-{TAG}"])
@@ -1743,5 +1764,5 @@ def test_approval_ping_names_the_tag_commit_and_branch(tmp_path):
     result = run_bash(release_please_step(NOTIFY)["run"], cwd=tmp_path, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     text = json.loads(log.read_text())["text"]
-    assert f"*{REPO}* {TAG} release (commit {TAG_SHA[:12]} on hotfix/1.4.x)" in text
+    assert f"*{REPO}* {TAG} release (commit {TAG_SHA[:12]} on `hotfix/1.4.x`)" in text
     assert "*awaiting approval*" in text
