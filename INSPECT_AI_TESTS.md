@@ -15,7 +15,9 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
   "Run workflow"), with these inputs:
   - `run_slow_tests` (default true): run the tests.
   - `inspect_ai_ref`: an inspect_ai branch, a tag, or a commit on its
-    `main`. Empty means `main`.
+    `main`. Empty means `main`. For a Slack report, leave it empty or
+    enter `main`. Other values, such as `refs/heads/main` or the SHA at the
+    tip of `main`, run the tests without one.
   - `pytest_args`: more pytest arguments, split on spaces. Only letters,
     digits and `_./=:,-` are allowed, so no quoting.
   - `test_slack_access` (default false): post a test message to the Slack
@@ -24,10 +26,11 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
 
 ## Jobs
 
-- **`check-commit`** resolves the inspect_ai commit to test. Any run,
-  scheduled, push or dispatch, skips the tests when that commit matches
-  the `last-inspect-ai-sha` of the newest successful scheduled run on the
-  default branch that has one (of the last ten).
+The workflow file is the source for the exact conditions of each job and
+artifact.
+
+- **`check-commit`** resolves the inspect_ai commit to test, and skips the
+  run when a successful scheduled run already tested that commit.
 - **`slow-tests`** runs `pytest --runslow --runapi` with the provider keys,
   as two matrix legs, asyncio and trio (`--runtrio`), on the larger
   `slow_test_runner` runner. It installs inspect_ai's dev dependencies
@@ -38,14 +41,11 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
   the images are absent. The job times out after 180 minutes. The default
   pytest timeout of each test is 900 seconds (asyncio) or 1500 seconds
   (trio). A test's own `timeout` marker overrides it, and so does a
-  `--timeout` in the dispatch `pytest_args`. Each leg uploads
-  `test-durations-<mode>`, per-test timings for people to read, when the
-  tested commit has the reportlog plugin (inspect_ai 0.3.259 and later).
+  `--timeout` in the dispatch `pytest_args`. Each leg can upload
+  `test-durations-<mode>`, per-test timings for people to read.
 - **`static-analysis`** runs upstream's `ruff check`, `ruff format --check`
   and `mypy` with the same locked dependencies.
-- **`report`** posts the result to Slack only when the tested ref is
-  inspect_ai `main` and neither test job was cancelled. It uploads at most
-  one of the two artifacts below.
+- **`report`** posts the result of a run on inspect_ai `main` to Slack.
 - **`test-slack-access`** runs only on a dispatch with `test_slack_access`,
   and posts a test message.
 
@@ -55,18 +55,12 @@ job saving a cache.
 
 ## Outputs
 
-The `report` job uploads these artifacts after the test jobs finish, at
-most one of them per attempt. A dispatch or push run whose tests pass
-uploads neither.
+The `report` job can upload one of two artifacts. A run whose tests pass
+outside the schedule uploads neither.
 
-- `last-inspect-ai-sha`: the tested commit, uploaded only by a scheduled run
-  whose `slow-tests` and `static-analysis` both passed. `check-commit` reads
-  it to decide the skip.
-- `triage-context`: uploaded only when `slow-tests` or `static-analysis` did
-  not pass and the Slack post succeeded. It is one JSON file,
-  `slack_thread.json`, with the Slack `channel` and `thread_ts`, the tested
-  `inspect_ai_sha` and the `inspect_ai_ref`, kept for 7 days. The job logs the artifact's id and
-  digest on one line (`triage-context-artifact id=... digest=sha256:...`)
-  so a triage consumer can check it downloaded the artifact this job
-  uploaded. No workflow here consumes it: the `triage-test-failures.yml`
-  workflow that did was removed with the CI agent workflows.
+- `last-inspect-ai-sha`: the commit that a scheduled run tested and
+  passed. `check-commit` reads it to decide the skip.
+- `triage-context`: after a failed run that posted to Slack, the Slack
+  thread and the tested commit, for a triage consumer. No workflow here
+  consumes it: the `triage-test-failures.yml` workflow that did was
+  removed with the CI agent workflows.
