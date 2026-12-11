@@ -13,9 +13,8 @@ Agent work runs from maintainers' workstations, not from GitHub Actions
 ## The inspect_ai fork
 
 Meridian cannot add workflows or secrets to `UKGovernmentBEIS/inspect_ai`,
-so the automation that needs them runs on the fork,
-`meridianlabs-ai/inspect_ai`. Work branches are pushed to the fork, and
-their PRs are opened upstream.
+so the upstream sync runs on the fork, `meridianlabs-ai/inspect_ai`. Work
+branches are pushed to the fork, and their PRs are opened upstream.
 
 ### Branch layout: `main` pristine, `meridian` default
 

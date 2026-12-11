@@ -16,9 +16,9 @@ on the same day.
 - **Triggers:** every two hours, on a push that changes the workflow file,
   and by dispatch. A dispatch can name an inspect_ai branch, a tag or a
   commit on its `main`, and add pytest arguments.
-- **Skip:** a run skips the tests when the commit that `check-commit`
-  resolves is the one the last successful scheduled run on the default
-  branch tested.
+- **Skip:** a run skips the tests when the inspect_ai commit matches
+  `last-inspect-ai-sha` from the last successful scheduled run on the
+  default branch.
 - **Tests:** `slow-tests` runs upstream's slow tests against the provider
   APIs, with the provider keys. `static-analysis` runs upstream's lint and
   type checks. Both run code this repository does not control: the job

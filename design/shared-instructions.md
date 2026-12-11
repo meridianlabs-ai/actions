@@ -1,12 +1,12 @@
-# Shared agent instructions across Meridian repos — design (proposed)
+# Shared agent instructions across Meridian repos — design
 
 > **Status, 2026-12-10:** this file moved here from the archived
 > `meridianlabs-ai/agents`. In the rest of this file, "here" and "the
 > agents repo" mean that repository. The rollout steps, the consumers and
 > the Claude Code constraints below are as of June 2026 and describe that
-> repository. The inspect_ai fork now inherits upstream's `AGENTS.md` and
-> `CLAUDE.md`: the `--append-system-prompt` flow went with the CI agents
-> (meridianlabs-ai/inspect_ai#658).
+> repository. The inspect_ai fork inherits upstream's `AGENTS.md` and
+> `CLAUDE.md`. meridianlabs-ai/inspect_ai#658 removed the CI-agent callers
+> that passed the fork's `--append-system-prompt`.
 >
 > For the contribution policy only, this repository holds the canonical
 > text of the marker-delimited block in `policy/AGENTS.md` and
