@@ -61,25 +61,19 @@ name: Release Please — VS Code extension (reusable)
 # job then also outputs that tag as created (after checking that it names an
 # immutable, published GitHub release the Release Please App created at the
 # tag's current commit, that the commit is the merge commit of a Release
-# Please PR the App opened into the run's release branch, which must be
-# listed in `release-branches` and protected, and that this run created no
-# other), and the build job checks out the tag's commit, as it does for a
-# release this run creates. The caller must turn on immutable releases; a
-# release published before that passes only once it is republished (set it to
-# draft and publish it). Leave it empty for normal runs. A hotfix tag is
-# retried from its hotfix branch, which must be listed in `release-branches`
-# and protected for the retry to pass.
+# Please PR the App opened into the default branch, which must be protected,
+# and that this run created no other), and the build job checks out the tag's
+# commit, as it does for a release this run creates. The caller must turn on
+# immutable releases; a release published before that passes only once it is
+# republished (set it to draft and publish it). Leave it empty for normal
+# runs.
 #
-# `release-branches`: the branches the caller releases from, as exact names.
-# Leave it empty for the repository's default branch only, as the run's event
-# recorded it when the run started (a rerun keeps that default even after the
-# repository changes it; list the branches to avoid that). A value with no
-# names, such as a lone comma, fails the run. Each name, the default
-# included, must start with a letter or digit, contain only letters, digits,
-# periods, underscores, slashes and hyphens, and be a valid Git branch name.
-# Every run checks its release branch (`target-branch` when set, otherwise the
-# run's ref name) against this list before Release Please runs, so a hotfix
-# branch must be listed to release from it.
+# Releases, normal runs and publish-tag retries alike, run only from the
+# repository's default branch: a run on any other ref fails before Release
+# Please runs. The default is the one the run's event recorded when the run
+# started, so a rerun keeps the default it started with. A hotfix release from
+# another branch needs this check widened in a PR here and the caller's
+# publish environment's deployment branch policy widened in its settings.
 #
 # Caller (in a consuming repo, .github/workflows/release.yml):
 #   name: Release
@@ -99,7 +93,6 @@ name: Release Please — VS Code extension (reusable)
 #       uses: meridianlabs-ai/actions/.github/workflows/release-please-vscode.yml@<commit SHA on main> # main
 #       with:
 #         publish-tag: ${{ inputs.publish-tag }}
-#         release-branches: main # the default; list hotfix branches here too
 #       # Name the secrets, not `secrets: inherit`, which would hand this
 #       # workflow every repository and organization secret.
 #       secrets:
@@ -134,14 +127,6 @@ on:
         default: ".release-please-manifest.json"
       approvers:
         description: "Space/comma-separated GitHub logins to @-mention in the Slack approval ping (resolved via slack-ids.json). Optional."
-        type: string
-        default: ""
-      target-branch:
-        description: "Branch Release Please manages. Leave empty for the default branch (normal releases); set to a maintenance branch (e.g. hotfix/1.4.x) to cut a hotfix release from a released tag."
-        type: string
-        default: ""
-      release-branches:
-        description: "Space/comma-separated branches this repository releases from, as exact names (no patterns). A run whose release branch is not listed fails before Release Please runs. Each name must start with a letter or digit, contain only letters, digits, periods, underscores, slashes and hyphens, and be a name Git accepts as a branch. Leave empty for the repository's default branch only: the default the run's event recorded when the run started, so a rerun of a run started before a default-branch change uses the old default. Pass the list explicitly for a strict policy."
         type: string
         default: ""
       publish-tag:
@@ -184,59 +169,38 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      # The release branch is the branch Release Please manages in this run
-      # and the branch a publish-tag's commit must be on: the target-branch
-      # input when set, otherwise the run's ref name (github.ref_name). Both
-      # are chosen by whoever starts the run, so the release branch must be
-      # one the caller lists in release-branches (by default only the
-      # repository's default branch). Any other release branch fails here,
-      # before Release Please runs or publish-tag writes an output, whether or
-      # not it is protected. The list holds exact names; an entry that is not
-      # a plain, valid branch name, a pattern such as hotfix/* included, fails
-      # the run. The errors never print a value that failed its shape check,
-      # so a value with a line break cannot become a workflow command. The
-      # output delimiter contains a colon, which no branch name can.
+      # Releases run only from the repository's default branch, normal runs
+      # and publish-tag retries alike. The release branch is the run's ref
+      # name, which whoever starts the run chooses, so a run on any other ref
+      # fails here, before Release Please runs or publish-tag writes an
+      # output, whether or not that branch is protected. The default is the
+      # one the run's event recorded when the run started, so a rerun keeps
+      # the default it started with. The errors never print a value that
+      # failed its shape check, so a value with a line break cannot become a
+      # workflow command. The output delimiter contains a colon, which no
+      # branch name can.
       - name: Release branch
         id: branch
         env:
-          RELEASE_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
-          RELEASE_BRANCHES: ${{ inputs.release-branches }}
+          RELEASE_BRANCH: ${{ github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
           LC_ALL: C
         run: |
+          if [ -z "$DEFAULT_BRANCH" ]; then
+            echo "::error::could not determine the repository's default branch"
+            exit 1
+          fi
+          if [ "$RELEASE_BRANCH" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::releases run only from the repository's default branch; this run's ref is another branch"
+            exit 1
+          fi
           if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
-            echo "::error::the release branch (target-branch, or the run's ref name) must be a plain branch name"
+            echo "::error::the repository's default branch name is not supported: it must start with a letter or digit and contain only letters, digits, periods, underscores, slashes and hyphens"
             exit 1
           fi
-          read -ra allowed <<< "${RELEASE_BRANCHES//[,$'\n\t']/ }"
-          if [ -z "$RELEASE_BRANCHES" ]; then
-            if [ -z "$DEFAULT_BRANCH" ]; then
-              echo "::error::could not determine the repository's default branch; list the release branches in release-branches"
-              exit 1
-            fi
-            allowed=("$DEFAULT_BRANCH")
-          elif [ "${#allowed[@]}" -eq 0 ]; then
-            echo "::error::release-branches is set but lists no branch names; leave it empty for the default branch"
-            exit 1
-          fi
-          for i in "${!allowed[@]}"; do
-            name="${allowed[$i]}"
-            if ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$name" == *..* ]] \
-                || ! git check-ref-format --branch "$name" > /dev/null 2>&1; then
-              echo "::error::release-branches entry $((i + 1)) is not an exact branch name (patterns are not supported)"
-              exit 1
-            fi
-          done
-          for name in "${allowed[@]}"; do
-            if [ "$name" = "$RELEASE_BRANCH" ]; then
-              { echo "name<<END:"; echo "$RELEASE_BRANCH"; echo "END:"; } >> "$GITHUB_OUTPUT"
-              echo "Release branch: $RELEASE_BRANCH"
-              exit 0
-            fi
-          done
-          echo "::error::the release branch '$RELEASE_BRANCH' is not one this repository releases from (${allowed[*]}); add it to the release-branches input to release from it"
-          exit 1
+          { echo "name<<END:"; echo "$RELEASE_BRANCH"; echo "END:"; } >> "$GITHUB_OUTPUT"
+          echo "Release branch: $RELEASE_BRANCH"
 
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
@@ -248,14 +212,10 @@ jobs:
           # strategy, include-v-in-tag, changelog-sections).
           config-file: ${{ inputs.config-file }}
           manifest-file: ${{ inputs.manifest-file }}
-          # Default to the branch the run was triggered from (github.ref_name):
-          # push to main → main; a workflow_dispatch from a maintenance branch →
-          # that branch. This keeps the Release Please target on the run's
-          # branch, so a hotfix is driven solely by the "Use workflow from"
-          # branch selector — no separate input to mismatch. The build checks
-          # out the commit Release Please releases (the Release commit step).
-          # The target-branch input remains an optional explicit override.
-          target-branch: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          # The default branch the Release branch step checked. The build
+          # checks out the commit Release Please releases (the Release commit
+          # step).
+          target-branch: ${{ steps.branch.outputs.name }}
 
       # Release Please's changelog template hard-codes "### ⚠ BREAKING CHANGES"
       # (no config option changes it) and rewrites the release PR on every
@@ -271,7 +231,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
-          TARGET_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          TARGET_BRANCH: ${{ steps.branch.outputs.name }}
         run: |
           python3 - <<'PY'
           import base64, json, os, re, subprocess, sys, tempfile
@@ -374,8 +334,8 @@ jobs:
       #   old mutable release edited and republished, so the checks below
       #   bound what gets built;
       # - that commit reachable from the branch Release Please manages in this
-      #   run, which must be listed in release-branches (the Release branch
-      #   step) and be a protected branch;
+      #   run, the default branch (the Release branch step), which must be a
+      #   protected branch;
       # - that commit the merge commit of a merged PR into that branch that the
       #   Release Please App opened from its release branch, so a commit from
       #   inside a merged PR's history, or any other reviewed commit, is
@@ -475,9 +435,8 @@ jobs:
       # publish code the tag doesn't contain. GitHub keeps a tag that already
       # exists when a release is created for it, so the step also requires the
       # tag to point at that commit. The commit must also be the run's commit
-      # or an ancestor of it: the publish environment's branch rule checks the
-      # run's branch, and a target-branch override could otherwise release
-      # another branch's code. No continue-on-error: an empty `sha` output
+      # or an ancestor of it, since the publish environment's branch rule
+      # checks the run's branch. No continue-on-error: an empty `sha` output
       # would make the build check out the triggering commit.
       - name: Release commit
         id: commit
