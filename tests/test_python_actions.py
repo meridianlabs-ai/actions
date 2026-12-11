@@ -731,7 +731,7 @@ def test_every_unlocked_job_sets_a_safe_cache_mode_and_warns(workflow):
 INSTALLER = re.compile(
     r"(?<![\w-])(apt|apt-get|brew|bun|cargo|conda|curl|gem|npm|npx|pip|pip3|pipx|pnpm|pnpx|poetry|uv|uvx|wget|yarn)(?![\w-])"
 )
-LOCAL_ACTION = re.compile(r"(?:\./|\$/|meridianlabs-ai/actions/)([\w-]+)(?:@\S+)?")
+LOCAL_ACTION = re.compile(r"(?:\./|\$/|meridianlabs-ai/actions/)([\w.-]+(?:/[\w.-]+)*)(?:@\S+)?")
 
 INSTALLER_ALLOWLIST = {
     ("dependabot-merge.yml", "merge"): "uv sync --locked from uv.lock, then uv run --no-sync",
@@ -752,7 +752,11 @@ def run_texts(steps: list[dict] | None, root: Path, seen: frozenset[str] = froze
             texts.append(str(step["run"]))
         m = LOCAL_ACTION.fullmatch(str(step.get("uses", "")))
         if m and m.group(1) not in seen:
-            action = yaml.safe_load((root / m.group(1) / "action.yml").read_text())
+            directory = root / m.group(1)
+            manifest = directory / "action.yml"
+            if not manifest.exists():
+                manifest = directory / "action.yaml"  # GitHub accepts either name
+            action = yaml.safe_load(manifest.read_text())
             texts += run_texts(action["runs"].get("steps"), root, seen | {m.group(1)})
     return texts
 
@@ -823,10 +827,12 @@ def test_the_installer_allowlist_has_no_stale_entries():
 
 
 def test_the_installer_check_follows_this_repository_s_composite_actions(tmp_path):
-    (tmp_path / "inner").mkdir()
-    (tmp_path / "inner" / "action.yml").write_text(yaml.safe_dump({"runs": {"using": "composite", "steps": [{"run": "npx some-cli", "shell": "bash"}]}}))
+    # A nested path, and a manifest named action.yaml.
+    inner = tmp_path / ".github" / "actions" / "inner"
+    inner.mkdir(parents=True)
+    (inner / "action.yaml").write_text(yaml.safe_dump({"runs": {"using": "composite", "steps": [{"run": "npx some-cli", "shell": "bash"}]}}))
     (tmp_path / "outer").mkdir()
-    (tmp_path / "outer" / "action.yml").write_text(yaml.safe_dump({"runs": {"using": "composite", "steps": [{"uses": "$/inner"}]}}))
+    (tmp_path / "outer" / "action.yml").write_text(yaml.safe_dump({"runs": {"using": "composite", "steps": [{"uses": "$/.github/actions/inner"}]}}))
     for uses in ("./outer", "meridianlabs-ai/actions/outer@" + "0" * 40):
         (problem,) = installer_problems("t.yml", one_job_workflow([{"uses": uses}]), root=tmp_path)
         assert "runs npx " in problem
@@ -886,7 +892,6 @@ def test_the_self_test_workflow_has_an_unlocked_job():
     # Guard the test above against passing because nothing is unlocked.
     wf = yaml.safe_load(SELF_TEST.read_text())
     assert any(job_has_unlocked_step(job) for job in wf["jobs"].values())
-
 
 
 # --- setup-uv pins uv 0.13.5 or later -----------------------------------------
