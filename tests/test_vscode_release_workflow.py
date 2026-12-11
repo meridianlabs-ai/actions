@@ -1452,6 +1452,12 @@ def test_release_branches_entry_that_is_not_a_branch_name_is_refused(tmp_path, e
     refused(run_gate(tmp_path, BRANCH, f"main {entry}"), "release-branches entry 2 is not an exact branch name (patterns are not supported)")
 
 
+@pytest.mark.parametrize("release_branches", [",", " , ", ",,", " "])
+def test_release_branches_with_no_names_is_refused_not_read_as_the_default(tmp_path, release_branches):
+    # Only an empty input means the default branch; a value of separators alone is a mistake.
+    refused(run_gate(tmp_path, BRANCH, release_branches), "release-branches is set but lists no branch names; leave it empty for the default branch")
+
+
 def test_unknown_default_branch_with_no_list_is_refused(tmp_path):
     refused(run_gate(tmp_path, BRANCH, default_branch=""), "could not determine the repository's default branch")
 

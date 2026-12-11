@@ -71,10 +71,15 @@ name: Release Please — VS Code extension (reusable)
 # and protected for the retry to pass.
 #
 # `release-branches`: the branches the caller releases from, as exact names.
-# Leave it empty for the repository's default branch only. Every run checks
-# its release branch (`target-branch` when set, otherwise the run's ref name)
-# against this list before Release Please runs, so a hotfix branch must be
-# listed to release from it.
+# Leave it empty for the repository's default branch only, as the run's event
+# recorded it when the run started (a rerun keeps that default even after the
+# repository changes it; list the branches to avoid that). A value with no
+# names, such as a lone comma, fails the run. Each name, the default
+# included, must start with a letter or digit, contain only letters, digits,
+# periods, slashes and hyphens, and be a valid Git branch name. Every run
+# checks its release branch (`target-branch` when set, otherwise the run's ref
+# name) against this list before Release Please runs, so a hotfix branch must
+# be listed to release from it.
 #
 # Caller (in a consuming repo, .github/workflows/release.yml):
 #   name: Release
@@ -136,7 +141,7 @@ on:
         type: string
         default: ""
       release-branches:
-        description: "Space/comma-separated branches this repository releases from, as exact names (no patterns). A run whose release branch is not listed fails before Release Please runs. Leave empty for the repository's default branch only."
+        description: "Space/comma-separated branches this repository releases from, as exact names (no patterns). A run whose release branch is not listed fails before Release Please runs. Each name must start with a letter or digit, contain only letters, digits, periods, slashes and hyphens, and be a name Git accepts as a branch. Leave empty for the repository's default branch only: the default the run's event recorded when the run started, so a rerun of a run started before a default-branch change uses the old default. Pass the list explicitly for a strict policy."
         type: string
         default: ""
       publish-tag:
@@ -203,12 +208,15 @@ jobs:
             exit 1
           fi
           read -ra allowed <<< "${RELEASE_BRANCHES//[,$'\n\t']/ }"
-          if [ "${#allowed[@]}" -eq 0 ]; then
+          if [ -z "$RELEASE_BRANCHES" ]; then
             if [ -z "$DEFAULT_BRANCH" ]; then
               echo "::error::could not determine the repository's default branch; list the release branches in release-branches"
               exit 1
             fi
             allowed=("$DEFAULT_BRANCH")
+          elif [ "${#allowed[@]}" -eq 0 ]; then
+            echo "::error::release-branches is set but lists no branch names; leave it empty for the default branch"
+            exit 1
           fi
           for i in "${!allowed[@]}"; do
             name="${allowed[$i]}"
