@@ -131,14 +131,15 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   checks.** The Dependabot merge job (`dependabot-merge.yml`) acts on every
   repository the GitHub App `meridian-dependabot-merger` is installed on.
   It trusts that App and accounts with write access. It reads a PR's
-  author, branch name, base-change events, commits, push record and checks,
-  and trusts nothing else in the PR's content. A commit message is read only
-  from the head commit a Dependabot push produced. Its approval is the one
-  a writer lacks to merge alone, so a writer retargeting a Dependabot PR
-  onto `main` from a branch with other commits is within what it defends.
-  Rewinding `main` is not: every participating repo blocks non-fast-forward
-  updates to it, so that needs an admin bypassing the rule, who can bypass
-  the approval rule too (decision: Ransom, 2026-12-11). Its rules are in
+  author, branch name, push record and checks, GitHub's comparison of the
+  default branch with the head, and the head commit's message, and trusts
+  nothing else in the PR's content. Its approval is the one a writer lacks
+  to merge alone, so a writer retargeting a Dependabot PR onto the default
+  branch from a branch with other commits is within what it defends.
+  Rewinding the default branch is not: the job serves only repos that block
+  non-fast-forward updates to it, so that needs an admin bypassing the rule,
+  who can bypass the approval rule too (decision: Ransom, 2026-12-11). Its
+  rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
   code never holds `id-token: write`.** The App is installed only on the
@@ -280,16 +281,16 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   it checked. It approves and merges only once the repository's required
   checks have passed, and never turns on auto-merge
   (`tests/test_dependabot_merge.py`).
-- The Dependabot merge job acts only on a PR whose one commit, its head, was
-  produced by Dependabot's push and sits directly on the base branch, and
-  whose base never changed, by the base and events it reads again just
-  before the approval and just before the merge
-  (`tests/test_dependabot_merge.py`). GitHub's approve and merge calls pin
-  the head commit, not the base, so a base change in the moment between a
-  read and either call is not caught. After such a change just past the
-  approval the job does not merge, and its approval stays until GitHub
-  dismisses it as stale, which it does when the retarget changes the PR's
-  diff or merge base.
+- The Dependabot merge job acts only on a PR that targets the default
+  branch and whose merge into it brings in only Dependabot's commit: the
+  head, produced by Dependabot's push, one commit ahead of the default
+  branch with one parent (`tests/test_dependabot_merge.py`). A retargeted
+  PR is judged by the same rule. It serves only repos that block
+  non-fast-forward updates to the default branch, so that commit's parent
+  stays on it. GitHub's approve call pins the head, not the base: a person
+  who retargets the PR onto another protected branch in the seconds between
+  the job's read and its approval could have that approval count there,
+  bringing default-branch commits, which are trusted, into that branch.
 - The Dependabot merge job, which holds the `meridian-dependabot-merger` App
   key and token, runs only first-party code: `actions/checkout`,
   `actions/create-github-app-token`, and its script on the runner's Python

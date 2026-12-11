@@ -9,7 +9,6 @@ for it. Run with `python3 -m pytest` from the repo root.
 """
 
 import ast
-import collections
 import importlib.util
 import json
 import re
@@ -31,7 +30,6 @@ spec.loader.exec_module(dm)
 REPO = "meridianlabs-ai/inspect_scout"
 SHA = "d21865bd30511382189b1431621db17f7e2bc0f2"
 OLD_SHA = "0" * 40
-MERGE_SHA = "e" * 40  # the PR's test merge commit
 
 # The head commit message of inspect_scout pr 822 (2026-11-12), trimmed.
 GROUPED_MESSAGE = """build: bump the python-packages group with 3 updates
@@ -78,13 +76,19 @@ def push(after=SHA, actor=dm.DEPENDABOT, kind="push", before=OLD_SHA):
     return {"activity_type": kind, "actor": {"login": actor} if actor else None, "before": before, "after": after}
 
 
-def skip(p, commits, policy, activity=None, events=()):
-    """skip_reason, with the branch created by Dependabot at the PR's head
-    unless `activity` says otherwise, and no PR events unless `events` has
-    some."""
+def compare(*commits, behind_by=0):
+    """GitHub's comparison of the default branch with a head: `commits` are
+    the commits the head has that the branch lacks."""
+    return {"ahead_by": len(commits), "behind_by": behind_by, "commits": list(commits)}
+
+
+def skip(p, commits, policy, activity=None, behind_by=0):
+    """skip_reason, for a head `commits` ahead of the default branch, with the
+    branch created by Dependabot at the PR's head unless `activity` says
+    otherwise."""
     if activity is None:
         activity = [push(p["head"]["sha"], kind="branch_creation", before="0" * 40)]
-    return dm.skip_reason(p, commits, activity, list(events), policy)
+    return dm.skip_reason(p, compare(*commits, behind_by=behind_by), activity, policy)
 
 
 def pr(number=822, ref="dependabot/uv/python-packages-0a0afc6848", sha=SHA, labels=()):
@@ -93,7 +97,6 @@ def pr(number=822, ref="dependabot/uv/python-packages-0a0afc6848", sha=SHA, labe
         "node_id": f"PR_node_{number}",
         "user": {"login": dm.DEPENDABOT},
         "head": {"sha": sha, "ref": ref},
-        "merge_commit_sha": MERGE_SHA,
         "labels": [{"name": n} for n in labels],
         "base": {"ref": "main"},
         "state": "open",
@@ -237,9 +240,13 @@ def test_branch_pushed_by_someone_else(activity, pushers):
     assert reason == f"branch not pushed only by Dependabot (pushed by: {pushers})"
 
 
-def test_head_moved():
-    assert skip(pr(sha="1" * 40), [commit()], POLICY) == "head moved while the job read it"
-    assert skip(pr(), [], POLICY) == "head moved while the job read it"
+def test_default_branch_moved_on_still_qualifies():
+    # The ordinary case: other PRs merged since Dependabot built this one.
+    assert skip(pr(), [commit()], POLICY, behind_by=3) is None
+
+
+def test_head_already_on_the_default_branch():
+    assert skip(pr(), [], POLICY) == "the merge would bring in 0 commits, not only Dependabot's head commit"
 
 
 @pytest.mark.parametrize(
@@ -326,7 +333,7 @@ def test_earlier_commit_with_metadata_is_not_dependabot_s():
     # commit that is not on the base branch. Its message carries a valid
     # block, which any committer can write.
     commits = [commit(sha=OLD_SHA, parents=("2" * 40,)), commit()]
-    assert skip(pr(), commits, POLICY) == "the PR has 2 commits, not only Dependabot's head commit"
+    assert skip(pr(), commits, POLICY) == "the merge would bring in 2 commits, not only Dependabot's head commit"
 
 
 def test_head_merge_commit_is_not_dependabot_s():
@@ -334,13 +341,19 @@ def test_head_merge_commit_is_not_dependabot_s():
     assert reason == "the head commit is a merge commit"
 
 
-@pytest.mark.parametrize("event", ["base_ref_changed", "automatic_base_change_succeeded"])
-def test_base_changed_after_dependabot_opened_it(event):
-    # Dependabot built the PR on another branch; a person retargeted it, or
-    # GitHub did after that branch was merged and deleted.
-    events = [{"event": "labeled"}, {"event": event}]
-    reason = skip(pr(), [commit()], POLICY, events=events)
-    assert reason == "base branch changed after Dependabot opened the PR"
+@pytest.mark.parametrize(
+    "commits, reason",
+    [
+        # A person retargeted it onto the default branch from a branch with a
+        # commit the default branch lacks.
+        ([commit(sha=OLD_SHA, parents=("2" * 40,)), commit()], "the merge would bring in 2 commits, not only Dependabot's head commit"),
+        # GitHub retargeted it to the default branch after its first base
+        # merged there: only Dependabot's commit comes in.
+        ([commit()], None),
+    ],
+)
+def test_retargeted_pr_is_judged_by_what_the_merge_brings_in(commits, reason):
+    assert skip(pr(), commits, POLICY) == reason
 
 
 def test_branch_without_dependency_type():
@@ -454,19 +467,16 @@ def reads(prs, checks=(run("lint"),), labels=("no-auto-merge",), rules=None):
         rf"repos/{REPO}/rules/branches/main\?.*": [
             rules
             if rules is not None
-            else [approval_rule(), checks_rule({"context": "lint", "integration_id": 15368})]
+            else [approval_rule(), checks_rule({"context": "lint", "integration_id": 15368}), NFF]
         ],
         rf"repos/{REPO}/labels\?.*": [[{"name": n} for n in labels]],
         rf"repos/{REPO}/pulls\?state=open&base=main.*": [prs],
         **{f"repos/{REPO}/pulls/{p['number']}": p for p in prs},
-        rf"repos/{REPO}/pulls/\d+/commits\?.*": [[commit()]],
+        rf"repos/{REPO}/compare/main\.\.\.{SHA}\?per_page=2": compare(commit()),
         rf"repos/{REPO}/pulls/\d+/reviews\?.*": [[]],
         rf"repos/{REPO}/activity\?ref=refs/heads/dependabot/uv/.*": [[push(SHA)]],
-        rf"repos/{REPO}/issues/\d+/events\?per_page=100": [[{"event": "labeled"}]],
         rf"repos/{REPO}/commits/{SHA}/check-runs\?.*": [{"check_runs": list(checks)}],
         rf"repos/{REPO}/commits/{SHA}/status\?per_page=100": [{"statuses": []}],
-        rf"repos/{REPO}/commits/{MERGE_SHA}/check-runs\?.*": [{"check_runs": []}],
-        rf"repos/{REPO}/commits/{MERGE_SHA}/status\?per_page=100": [{"statuses": []}],
     }
 
 
@@ -529,15 +539,6 @@ def test_checks_not_passed_get_no_write(fake, checks, reviews):
     assert dm.log_lines[-1] == f"{REPO}#822 skip: required checks not all passed yet"
 
 
-def test_required_check_on_test_merge_commit_is_left_for_a_person(fake):
-    # GitHub may count it instead of the head's; the job reads only the head's.
-    f = fake(prs=[pr()])
-    f.reads[rf"repos/{REPO}/commits/{MERGE_SHA}/check-runs\?.*"] = [{"check_runs": [run("lint")]}]
-    assert dm.handle_repo(REPO, POLICY, live=True)
-    assert f.writes == []
-    assert dm.log_lines[-1] == f"{REPO}#822 skip: a required check reports on the test merge commit"
-
-
 def test_approved_at_head_gets_merge_again_without_approval(fake):
     # The merge after the approval may have failed on an earlier run.
     f = fake(prs=[pr()])
@@ -556,61 +557,13 @@ def test_base_changed_after_listing(fake):
     assert dm.log_lines[-1] == f"{REPO}#822 skip: base changed to release"
 
 
-@pytest.mark.parametrize("event", ["base_ref_changed", "automatic_base_change_succeeded"])
-def test_base_change_event_is_read(fake, event):
+def test_compare_with_the_default_branch_is_read(fake):
+    # Retargeted onto the default branch from a branch with an extra commit.
     f = fake(prs=[pr()])
-    f.reads[rf"repos/{REPO}/issues/\d+/events\?per_page=100"] = [[{"event": event}]]
+    f.reads[rf"repos/{REPO}/compare/main\.\.\.{SHA}\?per_page=2"] = compare(commit(sha=OLD_SHA), commit())
     assert dm.handle_repo(REPO, POLICY, live=True)
     assert f.writes == []
-    assert dm.log_lines[-1] == f"{REPO}#822 skip: base branch changed after Dependabot opened the PR"
-
-
-def change_base_from_read(f, read, change):
-    """From the `read`-th read (1-based) of the PR, or of its events, the
-    base differs: the PR is retargeted ("ref"), or has a base-change event
-    ("event")."""
-    original, counts = f.__call__, collections.Counter()
-    pr_path, events_path = f"repos/{REPO}/pulls/822", f"repos/{REPO}/issues/822/events?per_page=100"
-
-    def gh(*args):
-        path = args[-1]
-        counts[path] += 1
-        if change == "ref" and path == pr_path and counts[path] >= read:
-            return json.dumps(pr() | {"base": {"ref": "release"}})
-        if change == "event" and path == events_path and counts[path] >= read:
-            return json.dumps([[{"event": "base_ref_changed"}]])
-        return original(*args)
-
-    dm.gh = gh
-
-
-@pytest.mark.parametrize(
-    "read, change, written, reason",
-    [
-        # Reported after the job checked the PR, before it approves.
-        (2, "event", [], "base branch changed after Dependabot opened the PR"),
-        (2, "ref", [], "base changed to release"),
-        # Reported after the approval, before the merge.
-        (3, "event", ["reviews"], "base branch changed after Dependabot opened the PR"),
-    ],
-)
-def test_base_read_again_before_each_write(fake, read, change, written, reason):
-    f = fake(prs=[pr()])
-    change_base_from_read(f, read, change)
-    assert dm.handle_repo(REPO, POLICY, live=True)
-    assert [w[3].rsplit("/", 1)[-1] for w in f.writes] == written
-    skipped = dm.log_lines.index(f"{REPO}#822 skip: {reason}")
-    # The approval given just before the base changed stays: the log says so.
-    assert dm.log_lines[skipped + 1 :] == ([f"  the App's approval at {SHA[:10]} stays on the PR"] if written else [])
-
-
-def test_already_approved_reads_base_again_before_merge(fake):
-    f = fake(prs=[pr()])
-    f.reads[rf"repos/{REPO}/pulls/\d+/reviews\?.*"] = [[review()]]
-    change_base_from_read(f, 2, "event")
-    assert dm.handle_repo(REPO, POLICY, live=True)
-    assert f.writes == []
-    assert dm.log_lines[-1] == f"{REPO}#822 skip: base branch changed after Dependabot opened the PR"
+    assert dm.log_lines[-1] == f"{REPO}#822 skip: the merge would bring in 2 commits, not only Dependabot's head commit"
 
 
 def test_closed_after_listing(fake):
@@ -744,6 +697,7 @@ def test_workflow_hourly_and_pinned():
 # --- whole-repository skips ------------------------------------------------
 
 CHECKS = checks_rule({"context": "lint", "integration_id": 15368})
+NFF = {"type": "non_fast_forward"}
 INFO = {"default_branch": "main", "allow_squash_merge": True}
 
 
@@ -765,12 +719,13 @@ SCOUT_RULES = [
     approval_rule(methods=("merge", "squash", "rebase")),
     approval_rule(dismiss=False, count=0),
     CHECKS,
+    NFF,
 ]
 
 
 def test_inspect_scout_rules_pass():
     assert dm.repo_skip_reason(INFO, SCOUT_RULES, dm.required_checks(SCOUT_RULES)) is None
-    last_push = [approval_rule(dismiss=False, last_push=True), CHECKS]
+    last_push = [approval_rule(dismiss=False, last_push=True), CHECKS, NFF]
     assert dm.repo_skip_reason(INFO, last_push, dm.required_checks(last_push)) is None
 
 
@@ -779,11 +734,11 @@ def test_inspect_scout_rules_pass():
     [
         (INFO, [approval_rule()], "no required status checks on main"),
         # The approval may live in classic branch protection, which the rules omit.
-        (INFO, [CHECKS], "no ruleset requires an approval"),
-        (INFO, [approval_rule(dismiss=False, count=0), CHECKS], "no ruleset requires an approval"),
+        (INFO, [CHECKS, NFF], "no ruleset requires an approval"),
+        (INFO, [approval_rule(dismiss=False, count=0), CHECKS, NFF], "no ruleset requires an approval"),
         (
             INFO,
-            [approval_rule(), approval_rule(dismiss=False), CHECKS],
+            [approval_rule(), approval_rule(dismiss=False), CHECKS, NFF],
             "an approval rule neither dismisses stale approvals nor requires approval of the last push",
         ),
         (
@@ -792,8 +747,10 @@ def test_inspect_scout_rules_pass():
             "branches must be up to date before merging",
         ),
         (INFO, [*SCOUT_RULES, {"type": "merge_queue", "parameters": {}}], "merge queue"),
+        # The default branch could move back, off a Dependabot commit's parent.
+        (INFO, [r for r in SCOUT_RULES if r is not NFF], "no rule blocks non-fast-forward updates to main"),
         (INFO | {"allow_squash_merge": False}, SCOUT_RULES, "squash merging is not allowed"),
-        (INFO, [approval_rule(methods=("merge",)), CHECKS], "squash merging is not allowed"),
+        (INFO, [approval_rule(methods=("merge",)), CHECKS, NFF], "squash merging is not allowed"),
     ],
 )
 def test_repo_skipped(info, rules, reason):

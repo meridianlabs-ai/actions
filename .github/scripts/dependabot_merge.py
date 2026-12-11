@@ -4,23 +4,21 @@
 For each repository the `meridian-dependabot-merger` GitHub App is installed
 on (or each `--repo`), the job reads the default branch's rules and the
 repository's settings. It skips the repository when the rules require no
-status checks or no approval, when an approval rule neither dismisses stale
-approvals nor requires approval of the last push, when branches must be up to
-date before merging, when it has a merge queue, or when squash merging is
-off. Otherwise it makes sure the `no-auto-merge` label exists, and looks at
+status checks, no approval or no block on non-fast-forward updates, when an
+approval rule neither dismisses stale approvals nor requires approval of the
+last push, when branches must be up to date before merging, when it has a
+merge queue, or when squash merging is off. Otherwise it makes sure the `no-auto-merge` label exists, and looks at
 every open PR that `dependabot[bot]` opened against the default branch. A PR
 is left alone when:
 
   - it closed while the job worked through earlier PRs;
   - it carries the `no-auto-merge` label;
   - anyone but Dependabot pushed to its branch, by the branch's activity
-    record, or its head moved while the job read it;
-  - its base branch was changed after Dependabot opened it, by a person or
-    by GitHub retargeting it, including just before a write: the job reads
-    the base and its events again before each approval or merge;
-  - the merge would bring in any commit but its head, or the head is not a
-    single commit sitting directly on the base branch: the head is the one
-    commit the activity record shows a Dependabot push produced;
+    record;
+  - the merge into the default branch would bring in any commit but its
+    head, the one commit the activity record shows a Dependabot push
+    produced, or the head is a merge commit: by GitHub's comparison of the
+    default branch with the head;
   - its required checks have not all passed yet: a later run looks again;
   - the policy file (.github/dependabot-merge-policy.json) does not allow
     every package it updates: the dependency type comes from the branch name
@@ -70,10 +68,6 @@ METADATA_LINE_RE = re.compile(
     r"(- |  )([a-z][a-z-]*): "
     r"(?:([A-Za-z0-9][A-Za-z0-9_.:/@+~-]*(?:\[[A-Za-z0-9_.,-]+\])?)|\"([^\"\\]*)\"|'([^']*)')"
 )
-# The issue events GitHub records when a PR's base branch changes: by a person,
-# or by GitHub when it retargets a PR whose base branch was merged and deleted.
-BASE_CHANGES = frozenset({"base_ref_changed", "automatic_base_change_succeeded"})
-BASE_CHANGED = "base branch changed after Dependabot opened the PR"
 
 log_lines: list[str] = []
 
@@ -187,37 +181,33 @@ def approved_at(reviews: list[dict], sha: str) -> bool:
     )
 
 
-def skip_reason(
-    pr: dict,
-    commits: list[dict],
-    activity: list[dict],
-    events: list[dict],
-    policy: Policy,
-) -> str | None:
-    """Why the job leaves this PR alone, or None when it acts on it."""
+def skip_reason(pr: dict, compare: dict, activity: list[dict], policy: Policy) -> str | None:
+    """Why the job leaves this PR alone, or None when it acts on it. `compare`
+    is GitHub's comparison of the default branch with the PR's head."""
     sha = pr["head"]["sha"]
     if OPT_OUT_LABEL in (label["name"] for label in pr["labels"]):
         return f"labeled {OPT_OUT_LABEL}"
     if not pushed_only_by_dependabot(activity, sha):
         pushers = sorted({(a.get("actor") or {}).get("login") or "unknown" for a in activity})
         return f"branch not pushed only by Dependabot (pushed by: {', '.join(pushers) or 'nobody'})"
-    if any(e["event"] in BASE_CHANGES for e in events):
-        return BASE_CHANGED
-    if not commits or commits[-1]["sha"] != sha:
-        return "head moved while the job read it"
-    # The merge brings in every commit between the base and the head. Only the
-    # head is shown to be Dependabot's, by the push that produced it: an
-    # earlier commit has only its message, which any committer can write.
-    # With the head the only commit and one parent, it sits directly on the
-    # base branch, as Dependabot builds it.
-    if len(commits) != 1:
-        return f"the PR has {len(commits)} commits, not only Dependabot's head commit"
-    if len(commits[0]["parents"]) != 1:
+    # A squash merge into the default branch brings in every commit the head
+    # has that the branch lacks. Only the head is shown to be Dependabot's, by
+    # the push that produced it: an earlier commit has only its message, which
+    # any committer can write. One commit ahead with one parent means the head
+    # sits directly on the default branch, which only moves forward, so a
+    # default branch that moved on since still qualifies.
+    ahead = compare["commits"]
+    if compare["ahead_by"] != 1 or [c["sha"] for c in ahead] != [sha]:
+        return (
+            f"the merge would bring in {compare['ahead_by']} commits, "
+            "not only Dependabot's head commit"
+        )
+    if len(ahead[0]["parents"]) != 1:
         return "the head commit is a merge commit"
     branch = BRANCH_RE.match(pr["head"]["ref"])
     if not branch:
         return f"no dependency type in branch {pr['head']['ref']}"
-    deps = updated_dependencies(commits[0]["commit"]["message"])
+    deps = updated_dependencies(ahead[0]["commit"]["message"])
     if deps is None:
         return "the head commit has no readable updated-dependencies block"
     reasons = [reason for dep in deps if (reason := dependency_reason(dep, branch.group(1), policy))]
@@ -274,28 +264,6 @@ def approve(repo: str, n: int, sha: str, live: bool) -> None:
     )
 
 
-def pr_events(repo: str, n: int) -> list[dict]:
-    return [e for page in gh_pages(f"repos/{repo}/issues/{n}/events?per_page=100") for e in page]
-
-
-def base_unchanged(repo: str, n: int, branch: str) -> bool:
-    """Read the PR's base and its events again, just before a write, and log
-    the skip when the base changed since the job checked it. GitHub's approve
-    and merge calls pin the head commit but not the base, so a change between
-    this read and the write is not caught."""
-    base = gh_json("api", f"repos/{repo}/pulls/{n}")["base"]["ref"]
-    reason = (
-        f"base changed to {base}"
-        if base != branch
-        else BASE_CHANGED
-        if any(e["event"] in BASE_CHANGES for e in pr_events(repo, n))
-        else None
-    )
-    if reason:
-        log(f"{repo}#{n} skip: {reason}")
-    return reason is None
-
-
 def commit_checks(repo: str, sha: str) -> tuple[list[dict], list[dict]]:
     """The check runs and commit statuses reported on one commit."""
     runs = [
@@ -320,7 +288,7 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         log(f"{repo}#{n} skip: base changed to {pr['base']['ref']}")
         return
     sha = pr["head"]["sha"]
-    commits = [c for page in gh_pages(f"repos/{repo}/pulls/{n}/commits?per_page=100") for c in page]
+    compare = gh_json("api", f"repos/{repo}/compare/{urllib.parse.quote(branch)}...{sha}?per_page=2")
     reviews = [r for page in gh_pages(f"repos/{repo}/pulls/{n}/reviews?per_page=100") for r in page]
     ref = urllib.parse.quote(f"refs/heads/{pr['head']['ref']}", safe="/")
     activity = [
@@ -328,23 +296,13 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         for page in gh_pages(f"repos/{repo}/activity?ref={ref}&per_page=100")
         for a in page
     ]
-    reason = skip_reason(pr, commits, activity, pr_events(repo, n), policy)
+    reason = skip_reason(pr, compare, activity, policy)
     if reason:
         log(f"{repo}#{n} skip: {reason}")
         return
-    # GitHub may count a required check reported on the PR's test merge commit
-    # rather than on its head. The job reads the head's checks only, so it
-    # leaves such a PR for a person.
-    merge_sha = pr.get("merge_commit_sha")
-    if merge_sha and merge_sha != sha:
-        merge_runs, merge_statuses = commit_checks(repo, merge_sha)
-        reported = {r["name"] for r in merge_runs} | {s["context"] for s in merge_statuses}
-        if reported & {context for context, _ in required}:
-            log(f"{repo}#{n} skip: a required check reports on the test merge commit")
-            return
+    # Approve and merge only once the checks pass; a later hourly run looks at
+    # a PR still waiting.
     runs, statuses = commit_checks(repo, sha)
-    # Approve and merge only once the checks pass, with the base read again
-    # just before each write; a later hourly run looks at a PR still waiting.
     if not checks_passed(required, runs, statuses):
         log(f"{repo}#{n} skip: required checks not all passed yet")
         return
@@ -353,15 +311,7 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
     approved = approved_at(reviews, sha)
     log(f"{repo}#{n} act: required checks passed" + (", already approved" if approved else ""))
     if not approved:
-        if not base_unchanged(repo, n, branch):
-            return
         approve(repo, n, sha, live)
-    if not base_unchanged(repo, n, branch):
-        # The approval call pins the head, not the base, so a base change
-        # just after the last read leaves the App's approval in place.
-        if not approved and live:
-            log(f"  the App's approval at {sha[:10]} stays on the PR")
-        return
     write(
         live,
         f"squash-merge {repo}#{n} at {sha[:10]}",
@@ -384,6 +334,10 @@ def repo_skip_reason(info: dict, rules: list[dict], required) -> str | None:
         return "branches must be up to date before merging"
     if any(r["type"] == "merge_queue" for r in rules):
         return "merge queue"
+    # A Dependabot commit judged to sit on the default branch stays on it only
+    # while the branch moves forward.
+    if not any(r["type"] == "non_fast_forward" for r in rules):
+        return f"no rule blocks non-fast-forward updates to {info['default_branch']}"
     # Otherwise the App's approval would still count after someone else pushed.
     # An approval required by classic branch protection is not in the rules,
     # so a repository needs its approval rule in a ruleset.

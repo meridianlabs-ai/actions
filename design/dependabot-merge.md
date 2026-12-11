@@ -49,7 +49,7 @@ flowchart TD
     B --> S{Repo meets the<br/>participation rules?}
     S -- no --> SK[Skip the repo]
     S -- yes --> P[For each open PR<br/>dependabot opened]
-    P --> R{Only Dependabot pushed,<br/>one Dependabot commit on the base,<br/>base never changed,<br/>no no-auto-merge label?}
+    P --> R{Only Dependabot pushed,<br/>merge brings in only<br/>Dependabot's commit,<br/>no no-auto-merge label?}
     R -- no --> L[Leave it]
     R -- yes --> Q{Policy allows every<br/>package in the PR?}
     Q -- no --> L
@@ -73,6 +73,8 @@ branch rules and settings, and skips the whole repo when any of these holds:
   would fail after the approval. Like the approval rule, the job sees these
   only in a ruleset, not in classic branch protection.
 - Squash merging is off, so a merge would fail after the approval.
+- No rule blocks non-fast-forward updates to the default branch. The PR
+  rules below rely on the default branch only moving forward.
 
 Code-owner review over a manifest or lockfile also blocks the merge, but the
 job does not check it: inspect_scout requires code-owner review for its
@@ -84,36 +86,40 @@ A PR it blocks waits for a person, and each run logs a failing merge call
 **PR rules.** A PR is left alone when:
 
 - Anyone but `dependabot[bot]` pushed to its branch, by GitHub's record of
-  pushes to the branch, or its head moved while the job read it. Who a commit
-  is credited to is not enough, because someone with write access can push a
-  commit credited to Dependabot.
-- The merge would bring in any commit but its head, or the head is a merge
-  commit. Dependabot's PR is one commit sitting directly on the base branch,
-  and only the head is shown to be Dependabot's, by the push that produced
-  it. An earlier commit has only its message, which anyone can write.
-- Its base branch was changed after Dependabot opened it, by the PR's event
-  record: by a person, or by GitHub retargeting it after its base branch was
-  merged and deleted. Dependabot built it on another branch, and a person
-  with write access who retargets it could otherwise get that branch's
-  commits merged under the App's approval. The job reads the base and its
-  events again just before the approval and just before the merge. GitHub's
-  approve and merge calls pin the head commit but not the base, so a change
-  in the moment between a read and the approval call, or the merge call, is
-  not caught. If the base changes just after the approval, the job does not
-  merge, and logs that its approval stays on the PR. The participation rules
-  require stale approvals to be dismissed, and GitHub dismisses an approval
-  when the PR's diff or merge base changes, as a retarget that brings in
-  other commits does.
-  Rewinding the base branch is outside what the job defends: every
-  participating repo blocks non-fast-forward updates to it, so only an
-  admin bypassing that rule can, and an admin can bypass the approval rule
-  too (decision: Ransom, 2026-12-11).
+  pushes to the branch. Who a commit is credited to is not enough, because
+  someone with write access can push a commit credited to Dependabot.
+- It does not target the default branch.
+- The merge into the default branch would bring in anything but
+  Dependabot's commit: by GitHub's comparison of the default branch with the
+  head, the head must be exactly one commit ahead, that commit must be the
+  head Dependabot's push produced, and it must have one parent. Only the
+  head is shown to be Dependabot's, by the push that produced it; an earlier
+  commit has only its message, which anyone can write. A default branch that
+  has moved on since Dependabot built the PR still qualifies.
+
+  So a retargeted PR is judged by what its merge brings in. A person with
+  write access cannot merge alone, and the App's approval is the one they
+  lack (decision: Ransom, 2026-12-11). A PR retargeted onto the default
+  branch from a branch with commits the default branch lacks is left for a
+  person. A PR GitHub retargeted to the default branch after its first base
+  merged there brings in only Dependabot's commit, and merges if it passes
+  the other rules. The rule holds because the default branch only moves
+  forward, so the commit's parent stays on it: the job skips a repo without
+  a non-fast-forward rule. Rewinding the branch takes an admin bypassing
+  that rule, who can bypass the approval rule too, so it is outside what
+  the job defends. If the PR's diff changes after the App approved it,
+  GitHub dismisses that approval as stale, under the rule every
+  participating repo must have.
+
+  One gap remains. GitHub's approve call pins the head, not the base. A
+  person who retargets the PR onto another protected branch in the seconds
+  between the job's read and its approval could have that approval count
+  there. The merge would then bring default-branch commits, which are
+  trusted, into that branch along with Dependabot's.
 - It closed while the job worked through earlier PRs, for example when
   Dependabot superseded it.
 - It carries the `no-auto-merge` label.
 - The merge policy doesn't allow every package it updates.
-- A required check reports on the PR's test merge commit. GitHub may count
-  that one instead of the head's, and the job reads only the head's checks.
 - Its required checks have not all passed yet. A later run looks again.
 
 Running the job twice does no harm. For a PR the App has already approved at
@@ -277,13 +283,16 @@ logs every write it would make.
 
 **Switching from auto-merge.** Before 2026-12-11 the job turned on GitHub's
 auto-merge for a PR whose checks were still running. A request it turned on
-then stays on, and GitHub can finish it without the job's base check before
-the merge. When the job that merges only after the checks pass goes live,
-turn those off:
+then stays on, and GitHub can finish it without the job's checks at merge
+time. When the job that merges only after the checks pass goes live, turn
+those off. The listing stops with an error if the search has more than one
+page of open Dependabot PRs:
 
 ```sh
-gh api graphql -f query='query{search(query:"org:meridianlabs-ai is:pr is:open author:app/dependabot",type:ISSUE,first:100){nodes{... on PullRequest{url autoMergeRequest{enabledBy{login}}}}}}' \
-  --jq '.data.search.nodes[] | select(.autoMergeRequest.enabledBy.login == "meridian-dependabot-merger") | .url' |
+gh api graphql -f query='query{search(query:"org:meridianlabs-ai is:pr is:open author:app/dependabot",type:ISSUE,first:100){issueCount nodes{... on PullRequest{url autoMergeRequest{enabledBy{login}}}}}}' \
+  --jq 'if .data.search.issueCount > (.data.search.nodes | length)
+        then error("\(.data.search.issueCount) open Dependabot PRs, more than one page: list them by repository instead")
+        else .data.search.nodes[] | select(.autoMergeRequest.enabledBy.login == "meridian-dependabot-merger") | .url end' |
   xargs -r -n1 gh pr merge --disable-auto
 ```
 
