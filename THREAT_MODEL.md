@@ -133,7 +133,12 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   It trusts that App and accounts with write access. It reads a PR's
   author, branch name, base-change events, commits, push record and checks,
   and trusts nothing else in the PR's content. A commit message is read only
-  from the head commit a Dependabot push produced. Its rules are in
+  from the head commit a Dependabot push produced. Its approval is the one
+  a writer lacks to merge alone, so a writer retargeting a Dependabot PR
+  onto `main` from a branch with other commits is within what it defends.
+  Rewinding `main` is not: every participating repo blocks non-fast-forward
+  updates to it, so that needs an admin bypassing the rule, who can bypass
+  the approval rule too (decision: Ransom, 2026-12-11). Its rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
   code never holds `id-token: write`.** The App is installed on the
@@ -270,14 +275,16 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   repository setting).
 - The Dependabot merge job approves and merges only what the policy in
   `.github/dependabot-merge-policy.json` allows, pinned to the head commit
-  it checked. It merges only once the repository's required checks pass,
-  itself or through auto-merge (`tests/test_dependabot_merge.py`).
+  it checked. It approves and merges only once the repository's required
+  checks have passed, and never turns on auto-merge
+  (`tests/test_dependabot_merge.py`).
 - The Dependabot merge job acts only on a PR whose one commit, its head, was
   produced by Dependabot's push and sits directly on the base branch, and
   whose base never changed, by the base and events it reads again just
-  before each write (`tests/test_dependabot_merge.py`). GitHub's write calls
-  pin the head commit, not the base, so a base change after that read is
-  not caught.
+  before the approval and just before the merge
+  (`tests/test_dependabot_merge.py`). GitHub's merge call pins the head
+  commit, not the base, so a base change in the moment between that read
+  and the merge call is not caught.
 - The Dependabot merge job, which holds the `meridian-dependabot-merger` App
   key and token, runs only first-party code: `actions/checkout`,
   `actions/create-github-app-token`, and its script on the runner's Python

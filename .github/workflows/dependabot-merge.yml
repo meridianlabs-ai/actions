@@ -1,7 +1,7 @@
 # Hourly Dependabot merge job: approves routine Dependabot version-bump PRs
-# that the merge policy (.github/dependabot-merge-policy.json) allows, then
-# merges each one whose required checks have already passed, or turns on
-# auto-merge so GitHub merges it when they pass. The rules it applies are in
+# that the merge policy (.github/dependabot-merge-policy.json) allows and
+# whose required checks have passed, then merges them. A PR whose checks are
+# still running waits for a later run. The rules it applies are in
 # .github/scripts/dependabot_merge.py. Deterministic — no agent invocation.
 #
 # Identity: the GitHub App `meridian-dependabot-merger` (Metadata read, Pull

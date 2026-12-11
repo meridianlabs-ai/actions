@@ -30,16 +30,16 @@ flowchart LR
     end
     J <-->|1 · get a token| T
     D -->|opens PRs| PR
-    J -->|2 · approve, then merge<br/>or turn on auto-merge| PR
+    J -->|2 · once the checks pass:<br/>approve, then merge| PR
     PR --> CI --> M
 ```
 
-The job approves a PR, then merges it if the repo's required checks have
-already passed. If they are still running, it turns on GitHub's auto-merge
-instead, and GitHub merges when they pass. GitHub refuses auto-merge on a PR
-that can already merge, which is why the job needs both paths. Either way,
-nothing merges until the required checks pass. If a check never passes, the
-PR stays open for a person. The job never updates a branch.
+The job approves and merges a PR only once the repo's required checks have
+passed. If they are still running, it leaves the PR for a later run, so an
+eligible PR merges on the first hourly run after its checks pass. The job
+does not use GitHub's auto-merge: GitHub would merge later, after the job's
+last look at the PR's base (decision: Ransom, 2026-12-11). If a check never
+passes, the PR stays open for a person. The job never updates a branch.
 
 ## Each run
 
@@ -49,16 +49,14 @@ flowchart TD
     B --> S{Repo meets the<br/>participation rules?}
     S -- no --> SK[Skip the repo]
     S -- yes --> P[For each open PR<br/>dependabot opened]
-    P --> R{Only Dependabot pushed,<br/>one Dependabot commit on the base,<br/>no no-auto-merge label,<br/>not approved at head with auto-merge on?}
+    P --> R{Only Dependabot pushed,<br/>one Dependabot commit on the base,<br/>base never changed,<br/>no no-auto-merge label?}
     R -- no --> L[Leave it]
     R -- yes --> Q{Policy allows every<br/>package in the PR?}
     Q -- no --> L
-    Q -- yes --> AP[Approve at the head commit,<br/>unless already approved there]
-    AP --> AM{Auto-merge<br/>already on?}
-    AM -- yes --> DONE[Done]
-    AM -- no --> C{Required checks<br/>all passed?}
-    C -- yes --> MG[Squash-merge, pinned to the head]
-    C -- no --> EA[Turn on auto-merge, pinned to the head]
+    Q -- yes --> C{Required checks<br/>all passed?}
+    C -- no --> L2[Leave it for a later run]
+    C -- yes --> AP[Approve at the head commit,<br/>unless already approved there]
+    AP --> MG[Squash-merge, pinned to the head]
 ```
 
 **Participation rules.** On every run the job reads each repo's default
@@ -74,15 +72,14 @@ branch rules and settings, and skips the whole repo when any of these holds:
   queue. The job never updates a branch or adds a PR to a queue, so a merge
   would fail after the approval. Like the approval rule, the job sees these
   only in a ruleset, not in classic branch protection.
-- Allow auto-merge or squash merging is off, so a merge would fail after the
-  approval.
+- Squash merging is off, so a merge would fail after the approval.
 
 Code-owner review over a manifest or lockfile also blocks the merge, but the
 job does not check it: inspect_scout requires code-owner review for its
 CHANGELOG and release manifest, and telling those apart from dependency files
 would mean matching CODEOWNERS patterns. It stays a Rollout preparation step.
-A PR it blocks waits for a person, and while its auto-merge is off each run
-logs a failing merge call (see below).
+A PR it blocks waits for a person, and each run logs a failing merge call
+(see below).
 
 **PR rules.** A PR is left alone when:
 
@@ -96,25 +93,29 @@ logs a failing merge call (see below).
   it. An earlier commit has only its message, which anyone can write.
 - Its base branch was changed after Dependabot opened it, by the PR's event
   record: by a person, or by GitHub retargeting it after its base branch was
-  merged and deleted. Dependabot built it on another branch. The job reads
-  the base and its events again just before each approval or merge.
-  GitHub's approve, merge and auto-merge calls pin the head commit but not
-  the base, so a change in the moment between that read and the write, or
-  after auto-merge is on, is not caught.
+  merged and deleted. Dependabot built it on another branch, and a person
+  with write access who retargets it could otherwise get that branch's
+  commits merged under the App's approval. The job reads the base and its
+  events again just before the approval and just before the merge. GitHub's
+  approve and merge calls pin the head commit but not the base, so the
+  remaining gap is the moment between that read and the merge call.
+  Rewinding the base branch is outside what the job defends: every
+  participating repo blocks non-fast-forward updates to it, so only an
+  admin bypassing that rule can, and an admin can bypass the approval rule
+  too (decision: Ransom, 2026-12-11).
 - It closed while the job worked through earlier PRs, for example when
   Dependabot superseded it.
 - It carries the `no-auto-merge` label.
-- The App has already approved its current head and auto-merge is on.
 - The merge policy doesn't allow every package it updates.
+- Its required checks have not all passed yet. A later run looks again.
 
-Running the job twice does no harm. A PR the App has already approved at its
-current head, with auto-merge on, is left as it is. With auto-merge off, the
-next run runs the merge or auto-merge step again without approving again, so
-a merge call that failed after the approval is retried every hour. A repo rule
-the job does not check then shows as a failing call in each run's log. If a
-later push cancels the approval, for example when Dependabot rebases the PR
-after another bump merges, the next run approves it again and leaves
-auto-merge as it is.
+Running the job twice does no harm. For a PR the App has already approved at
+its current head, the next run tries the merge again without approving again,
+so a merge call that failed after the approval is retried every hour. A repo
+rule the job does not check then shows as a failing call in each run's log.
+If a later push cancels the approval, for example when Dependabot rebases the
+PR after another bump merges, the next run approves it again once the checks
+on the new head pass.
 
 ## Identity and credentials
 
@@ -125,7 +126,7 @@ the installed repos only.
 | App permission | Level | Why it's needed |
 | --- | --- | --- |
 | Metadata | Read | Required by GitHub for every App |
-| Pull requests | Write | List Dependabot PRs, approve them, merge them and turn on auto-merge |
+| Pull requests | Write | List Dependabot PRs, approve them and merge them |
 | Contents | Write | Needed for a merge to write to the default branch |
 | Workflows | None | See below |
 
@@ -234,14 +235,11 @@ built-in equivalent. The job creates it in each repo it serves. To stop a
 Dependabot PR merging on its own, for example before a release or when the
 new version is known to break something:
 
-1. Add the `no-auto-merge` label. If auto-merge is already on, also turn it
-   off on the PR.
-2. Every later run skips the PR, so the job never turns auto-merge back on.
-3. To hand the PR back, remove the label. The next hourly run picks it up.
+1. Add the `no-auto-merge` label. Every later run skips the PR.
+2. To hand the PR back, remove the label. The next hourly run picks it up.
 
-The label is needed because turning auto-merge off by hand lasts only until
-the next run. Closing the PR, or commenting `@dependabot ignore this version`,
-also works and needs no label.
+Closing the PR, or commenting `@dependabot ignore this version`, also works
+and needs no label.
 
 **Cooldown.** Each repo's `dependabot.yml` sets a `cooldown`, so Dependabot
 only proposes releases that are some days old. Dependabot's cooldown counts
@@ -255,7 +253,7 @@ such a package wait for a person instead, add it to `always_ask`.
 
 ```mermaid
 flowchart TD
-    P0[0 · Prepare<br/>required checks, 1 approval, auto-merge on, up-to-date rule off,<br/>no catch-all CODEOWNERS line. Create and install the App]
+    P0[0 · Prepare<br/>required checks, 1 approval, up-to-date rule off,<br/>no catch-all CODEOWNERS line. Create and install the App]
     P1[1 · Dry run<br/>the job runs on inspect_scout, logs each decision, changes nothing]
     P2[2 · Pilot<br/>the job goes live on inspect_scout]
     P3[3 · All ready repos<br/>install the App on each repo that meets the participation rules]
@@ -277,8 +275,8 @@ Dependabot's.
 
 ## Failure handling
 
-Kept to the minimum on purpose. A PR whose required checks fail stays open
-with auto-merge on, and a person sees the red check. A failed PR or repo is
+Kept to the minimum on purpose. A PR whose required checks fail stays open,
+unapproved, and a person sees the red check. A failed PR or repo is
 logged as an error and fails the run. The next hourly run is the only retry.
 There are no alerts or dashboard; add one only when a real failure shows
 it's needed.

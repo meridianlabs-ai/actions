@@ -6,8 +6,8 @@ on (or each `--repo`), the job reads the default branch's rules and the
 repository's settings. It skips the repository when the rules require no
 status checks or no approval, when an approval rule neither dismisses stale
 approvals nor requires approval of the last push, when branches must be up to
-date before merging, when it has a merge queue, or when auto-merge or
-squash merging is off. Otherwise it makes sure the `no-auto-merge` label exists, and looks at
+date before merging, when it has a merge queue, or when squash merging is
+off. Otherwise it makes sure the `no-auto-merge` label exists, and looks at
 every open PR that `dependabot[bot]` opened against the default branch. A PR
 is left alone when:
 
@@ -21,7 +21,7 @@ is left alone when:
   - the merge would bring in any commit but its head, or the head is not a
     single commit sitting directly on the base branch: the head is the one
     commit the activity record shows a Dependabot push produced;
-  - the App already approved its current head and auto-merge is on;
+  - its required checks have not all passed yet: a later run looks again;
   - the policy file (.github/dependabot-merge-policy.json) does not allow
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
@@ -29,11 +29,9 @@ is left alone when:
     merges. A block not in the shape Dependabot writes is not read.
 
 Any other PR is approved at its head commit, unless the App already approved
-that commit. If auto-merge is already on (Dependabot rebased a PR the job
-approved, and the rules dismissed that approval), that is all. Otherwise the
-job then merges it (squash, pinned to that commit) when every required check
-has already passed, or turns on auto-merge (pinned to that commit) when not.
-The job never updates a branch and does nothing about a failed check.
+that commit, and merged (squash, pinned to that commit). So an eligible PR
+merges on the first run after its checks pass. The job never turns on
+auto-merge, never updates a branch and does nothing about a failed check.
 
 Without `--live` (the default) the job writes nothing: it logs every
 decision and every write it would make. Every write goes through `write()`.
@@ -194,7 +192,6 @@ def skip_reason(
     commits: list[dict],
     activity: list[dict],
     events: list[dict],
-    reviews: list[dict],
     policy: Policy,
 ) -> str | None:
     """Why the job leaves this PR alone, or None when it acts on it."""
@@ -217,10 +214,6 @@ def skip_reason(
         return f"the PR has {len(commits)} commits, not only Dependabot's head commit"
     if len(commits[0]["parents"]) != 1:
         return "the head commit is a merge commit"
-    # Without auto-merge on, an approved PR gets the merge or auto-merge step
-    # again: that step may have failed on the run that approved it.
-    if pr["auto_merge"] and approved_at(reviews, sha):
-        return "already approved at this head, auto-merge on"
     branch = BRANCH_RE.match(pr["head"]["ref"])
     if not branch:
         return f"no dependency type in branch {pr['head']['ref']}"
@@ -287,10 +280,9 @@ def pr_events(repo: str, n: int) -> list[dict]:
 
 def base_unchanged(repo: str, n: int, branch: str) -> bool:
     """Read the PR's base and its events again, just before a write, and log
-    the skip when the base changed since the job checked it. GitHub's approve,
-    merge and auto-merge calls pin the head commit but not the base, so a
-    change between this read and the write, or after auto-merge is on, is
-    not caught."""
+    the skip when the base changed since the job checked it. GitHub's approve
+    and merge calls pin the head commit but not the base, so a change between
+    this read and the write is not caught."""
     base = gh_json("api", f"repos/{repo}/pulls/{n}")["base"]["ref"]
     reason = (
         f"base changed to {base}"
@@ -323,14 +315,9 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         for page in gh_pages(f"repos/{repo}/activity?ref={ref}&per_page=100")
         for a in page
     ]
-    reason = skip_reason(pr, commits, activity, pr_events(repo, n), reviews, policy)
+    reason = skip_reason(pr, commits, activity, pr_events(repo, n), policy)
     if reason:
         log(f"{repo}#{n} skip: {reason}")
-        return
-    if pr["auto_merge"]:
-        log(f"{repo}#{n} act: auto-merge already on, approval only")
-        if base_unchanged(repo, n, branch):
-            approve(repo, n, sha, live)
         return
     runs = [
         r
@@ -340,34 +327,27 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
     statuses = [
         s for page in gh_pages(f"repos/{repo}/commits/{sha}/status?per_page=100") for s in page["statuses"]
     ]
-    passed = checks_passed(required, runs, statuses)
+    # Approve and merge only once the checks pass, with the base read again
+    # just before each write; a later hourly run looks at a PR still waiting.
+    if not checks_passed(required, runs, statuses):
+        log(f"{repo}#{n} skip: required checks not all passed yet")
+        return
+    # An approved PR gets the merge again: it may have failed on the run that
+    # approved it.
     approved = approved_at(reviews, sha)
-    log(
-        f"{repo}#{n} act: required checks {'passed' if passed else 'not all passed yet'}"
-        + (", already approved" if approved else "")
-    )
+    log(f"{repo}#{n} act: required checks passed" + (", already approved" if approved else ""))
     if not approved:
         if not base_unchanged(repo, n, branch):
             return
         approve(repo, n, sha, live)
     if not base_unchanged(repo, n, branch):
         return
-    if passed:
-        write(
-            live,
-            f"squash-merge {repo}#{n} at {sha[:10]}",
-            "api", "-X", "PUT", f"repos/{repo}/pulls/{n}/merge",
-            "-f", f"sha={sha}", "-f", "merge_method=squash",
-        )
-    else:
-        write(
-            live,
-            f"enable auto-merge (squash) on {repo}#{n} at {sha[:10]}",
-            "api", "graphql",
-            "-f", "query=mutation($pr:ID!,$sha:GitObjectID!){enablePullRequestAutoMerge("
-            "input:{pullRequestId:$pr,mergeMethod:SQUASH,expectedHeadOid:$sha}){clientMutationId}}",
-            "-f", f"pr={pr['node_id']}", "-f", f"sha={sha}",
-        )
+    write(
+        live,
+        f"squash-merge {repo}#{n} at {sha[:10]}",
+        "api", "-X", "PUT", f"repos/{repo}/pulls/{n}/merge",
+        "-f", f"sha={sha}", "-f", "merge_method=squash",
+    )
 
 
 def repo_skip_reason(info: dict, rules: list[dict], required) -> str | None:
@@ -392,9 +372,7 @@ def repo_skip_reason(info: dict, rules: list[dict], required) -> str | None:
         return "no ruleset requires an approval"
     if not all(p["dismiss_stale_reviews_on_push"] or p["require_last_push_approval"] for p in approval_rules):
         return "an approval rule neither dismisses stale approvals nor requires approval of the last push"
-    # Otherwise an approved PR could never merge, and later runs leave it alone.
-    if info.get("allow_auto_merge") is False:
-        return "Allow auto-merge is off"
+    # Otherwise an approved PR could never merge.
     if info.get("allow_squash_merge") is False or any(
         "squash" not in p.get("allowed_merge_methods", ["squash"]) for p in pr_rules
     ):
@@ -412,8 +390,8 @@ def handle_repo(repo: str, policy: Policy, live: bool) -> bool:
     if reason:
         log(f"{repo} skip: {reason}")
         return True
-    if "allow_auto_merge" not in info or "allow_squash_merge" not in info:
-        log(f"{repo}: this token cannot read Allow auto-merge or squash merging; not checked")
+    if "allow_squash_merge" not in info:
+        log(f"{repo}: this token cannot read whether squash merging is allowed; not checked")
     ensure_label(repo, live)
     prs = [
         pr
