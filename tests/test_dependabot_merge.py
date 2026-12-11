@@ -3,11 +3,12 @@
 
 The rules before the policy, the policy itself, the required-check reading,
 and the writes: none in a dry run, and in a live run an approval followed by
-a merge or by auto-merge, each pinned to the head commit the job checked.
+a merge, each pinned to the head commit the job checked.
 Every `gh` call goes through the module's `gh()`, so the tests stand in a fake
 for it. Run with `python3 -m pytest` from the repo root.
 """
 
+import ast
 import importlib.util
 import json
 import re
@@ -15,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github" / "scripts" / "dependabot_merge.py"
@@ -66,30 +68,36 @@ def message(*deps: tuple[str, str | None]) -> str:
     return f"build: bump\n\n---\nupdated-dependencies:\n{entries}...\n\nSigned-off-by: dependabot[bot]\n"
 
 
-def commit(sha=SHA, msg=GROUPED_MESSAGE):
-    return {"sha": sha, "commit": {"message": msg}}
+def commit(sha=SHA, msg=GROUPED_MESSAGE, parents=(OLD_SHA,)):
+    return {"sha": sha, "commit": {"message": msg}, "parents": [{"sha": p} for p in parents]}
 
 
 def push(after=SHA, actor=dm.DEPENDABOT, kind="push", before=OLD_SHA):
     return {"activity_type": kind, "actor": {"login": actor} if actor else None, "before": before, "after": after}
 
 
-def skip(p, commits, reviews, policy, activity=None):
-    """skip_reason, with the branch created by Dependabot at the PR's head
-    unless `activity` says otherwise."""
+def compare(*commits, behind_by=0):
+    """GitHub's comparison of the default branch with a head: `commits` are
+    the commits the head has that the branch lacks."""
+    return {"ahead_by": len(commits), "behind_by": behind_by, "commits": list(commits)}
+
+
+def skip(p, commits, policy, activity=None, behind_by=0):
+    """skip_reason, for a head `commits` ahead of the default branch, with the
+    branch created by Dependabot at the PR's head unless `activity` says
+    otherwise."""
     if activity is None:
         activity = [push(p["head"]["sha"], kind="branch_creation", before="0" * 40)]
-    return dm.skip_reason(p, commits, activity, reviews, policy)
+    return dm.skip_reason(p, compare(*commits, behind_by=behind_by), activity, policy)
 
 
-def pr(number=822, ref="dependabot/uv/python-packages-0a0afc6848", sha=SHA, labels=(), auto_merge=None):
+def pr(number=822, ref="dependabot/uv/python-packages-0a0afc6848", sha=SHA, labels=()):
     return {
         "number": number,
         "node_id": f"PR_node_{number}",
         "user": {"login": dm.DEPENDABOT},
         "head": {"sha": sha, "ref": ref},
         "labels": [{"name": n} for n in labels],
-        "auto_merge": auto_merge,
         "base": {"ref": "main"},
         "state": "open",
     }
@@ -99,7 +107,7 @@ def review(user=dm.APP_BOT, state="APPROVED", commit_id=SHA):
     return {"user": {"login": user}, "state": state, "commit_id": commit_id}
 
 
-POLICY = dm.load_policy((ROOT / ".github" / "dependabot-merge-policy.yml").read_text())
+POLICY = dm.load_policy((ROOT / ".github" / "dependabot-merge-policy.json").read_text())
 
 
 # --- the policy file -------------------------------------------------------
@@ -112,18 +120,23 @@ def test_policy_file_shape():
     assert POLICY.always_ask == frozenset()
 
 
+def policy_text(allow, always_ask=()):
+    return json.dumps({"allow": allow, "always_ask": list(always_ask)})
+
+
 @pytest.mark.parametrize(
     "text",
     [
-        "allow: {uv: [patch]}\nalways_ask: []\nextra: 1\n",
-        "allow: {uv: [patch]}\n",
-        "allow: {uv: [semver-patch]}\nalways_ask: []\n",
+        '{"allow": {"uv": ["patch"]}, "always_ask": [], "extra": 1}',
+        '{"allow": {"uv": ["patch"]}}',
+        '{"allow": {"uv": ["semver-patch"]}, "always_ask": []}',
         # A string would otherwise become a set of its letters.
-        "allow: {uv: [patch]}\nalways_ask: requests\n",
-        "allow: {uv: [patch]}\nalways_ask: {requests: 1}\n",
-        "allow: {uv: patch}\nalways_ask: []\n",
-        "allow: [uv]\nalways_ask: []\n",
-        "- allow\n",
+        '{"allow": {"uv": ["patch"]}, "always_ask": "requests"}',
+        '{"allow": {"uv": ["patch"]}, "always_ask": {"requests": 1}}',
+        '{"allow": {"uv": "patch"}, "always_ask": []}',
+        '{"allow": ["uv"], "always_ask": []}',
+        '["allow"]',
+        "allow: {uv: [patch]}\nalways_ask: []\n",
     ],
 )
 def test_policy_rejects_bad_shape(text):
@@ -151,21 +164,61 @@ def test_updated_dependencies_absent():
     assert dm.updated_dependencies("Merge branch 'main' into dependabot/uv/x") is None
 
 
+def test_updated_dependencies_quoted_values():
+    # ts-mono and inspect_swarm commits: a scoped npm name, a quoted version.
+    msg = (
+        "build: bump\n\n---\nupdated-dependencies:\n"
+        '- dependency-name: "@codemirror/view"\n'
+        "  dependency-version: '3.21'\n"
+        "  update-type: version-update:semver-patch\n"
+        "- dependency-name: setuptools-scm[toml]\n"
+        "  dependency-type: direct:production\n"
+        "- dependency-name: psycopg[binary,pool]\n"
+        "  update-type: version-update:semver-patch\n"
+        "...\n"
+    )
+    assert dm.updated_dependencies(msg) == [
+        {"dependency-name": "@codemirror/view", "dependency-version": "3.21", "update-type": "version-update:semver-patch"},
+        {"dependency-name": "setuptools-scm[toml]", "dependency-type": "direct:production"},
+        {"dependency-name": "psycopg[binary,pool]", "update-type": "version-update:semver-patch"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # YAML that PyYAML would read, in a shape Dependabot does not write.
+        ["- {dependency-name: pandas, update-type: version-update:semver-major}"],
+        ['- dependency-name: "pan\\x64as"', "  update-type: version-update:semver-patch"],
+        ["- dependency-name: pandas # comment", "  update-type: version-update:semver-patch"],
+        ["- dependency-name: pandas,numpy", "  update-type: version-update:semver-patch"],
+        ["- dependency-name: pandas", "  update-type: version-update:semver-patch", "  update-type: version-update:semver-major"],
+        ["  dependency-name: pandas"],
+        ["- update-type: version-update:semver-patch"],
+        ["- dependency-name: pandas", "", "  update-type: version-update:semver-patch"],
+        [],
+    ],
+)
+def test_updated_dependencies_off_shape_is_not_read(lines):
+    msg = "build: bump\n\n---\nupdated-dependencies:\n" + "".join(f"{line}\n" for line in lines) + "...\n"
+    assert dm.updated_dependencies(msg) is None
+
+
 # --- the rules and the policy, per PR --------------------------------------
 
 
 def test_allowed_grouped_pr_is_acted_on():
-    assert skip(pr(), [commit()], [], POLICY) is None
+    assert skip(pr(), [commit()], POLICY) is None
 
 
 def test_opt_out_label():
-    reason = skip(pr(labels=["dependencies", "no-auto-merge"]), [commit()], [], POLICY)
+    reason = skip(pr(labels=["dependencies", "no-auto-merge"]), [commit()], POLICY)
     assert reason == "labeled no-auto-merge"
 
 
 def test_dependabot_rebase_is_still_dependabot():
     activity = [push(SHA, kind="force_push"), push(OLD_SHA, kind="branch_creation", before="0" * 40)]
-    assert skip(pr(), [commit()], [], POLICY, activity) is None
+    assert skip(pr(), [commit()], POLICY, activity) is None
 
 
 @pytest.mark.parametrize(
@@ -183,28 +236,17 @@ def test_dependabot_rebase_is_still_dependabot():
 )
 def test_branch_pushed_by_someone_else(activity, pushers):
     # The commits themselves look like Dependabot's; only the pushes tell.
-    reason = skip(pr(), [commit()], [], POLICY, activity)
+    reason = skip(pr(), [commit()], POLICY, activity)
     assert reason == f"branch not pushed only by Dependabot (pushed by: {pushers})"
 
 
-def test_head_moved():
-    assert skip(pr(sha="1" * 40), [commit()], [], POLICY) == "head moved while the job read it"
-    assert skip(pr(), [], [], POLICY) == "head moved while the job read it"
+def test_default_branch_moved_on_still_qualifies():
+    # The ordinary case: other PRs merged since Dependabot built this one.
+    assert skip(pr(), [commit()], POLICY, behind_by=3) is None
 
 
-def test_auto_merge_on_without_approval_at_head_is_acted_on():
-    # Dependabot rebased a PR the job approved; the rules dismissed the approval.
-    assert skip(pr(auto_merge={"merge_method": "squash"}), [commit()], [], POLICY) is None
-
-
-def test_auto_merge_on_and_approved_at_head():
-    p = pr(auto_merge={"merge_method": "squash"})
-    assert skip(p, [commit()], [review()], POLICY) == "already approved at this head, auto-merge on"
-
-
-def test_approved_at_head_without_auto_merge_is_acted_on():
-    # The merge or auto-merge call after the approval may have failed.
-    assert skip(pr(), [commit()], [review()], POLICY) is None
+def test_head_already_on_the_default_branch():
+    assert skip(pr(), [], POLICY) == "the merge would bring in 0 commits, not only Dependabot's head commit"
 
 
 @pytest.mark.parametrize(
@@ -216,7 +258,8 @@ def test_approved_at_head_without_auto_merge_is_acted_on():
     ],
 )
 def test_other_reviews_do_not_count_as_approved(other):
-    assert skip(pr(), [commit()], [other], POLICY) is None
+    assert dm.approved_at([review()], SHA)
+    assert not dm.approved_at([other], SHA)
 
 
 def test_authorless_review_before_app_approval():
@@ -224,9 +267,6 @@ def test_authorless_review_before_app_approval():
     authorless = review() | {"user": None}
     assert dm.approved_at([authorless, review()], SHA)
     assert not dm.approved_at([authorless], SHA)
-    p = pr(auto_merge={"merge_method": "squash"})
-    assert skip(p, [commit()], [authorless, review()], POLICY) == "already approved at this head, auto-merge on"
-    assert skip(pr(), [commit()], [authorless, review()], POLICY) is None
 
 
 def test_authorless_pr_in_list_is_ignored(fake):
@@ -240,7 +280,6 @@ def test_github_actions_waits_for_a_person():
     reason = skip(
         pr(ref="dependabot/github_actions/github-actions-7477375a64"),
         [commit(msg=message(("pnpm/action-setup", "patch")))],
-        [],
         POLICY,
     )
     assert reason == "pnpm/action-setup: patch bump not allowed for github_actions"
@@ -248,29 +287,29 @@ def test_github_actions_waits_for_a_person():
 
 def test_major_allowed_for_npm():
     p = pr(ref="dependabot/npm_and_yarn/react-19.0.0")
-    assert skip(p, [commit(msg=message(("react", "major")))], [], POLICY) is None
+    assert skip(p, [commit(msg=message(("react", "major")))], POLICY) is None
 
 
 def test_bump_type_limited_by_policy():
-    policy = dm.load_policy("allow: {uv: [patch, minor]}\nalways_ask: []\n")
-    reason = skip(pr(), [commit(msg=message(("pandas", "major")))], [], policy)
+    policy = dm.load_policy(policy_text({"uv": ["patch", "minor"]}))
+    reason = skip(pr(), [commit(msg=message(("pandas", "major")))], policy)
     assert reason == "pandas: major bump not allowed for uv"
 
 
 def test_grouped_pr_needs_every_package_allowed():
-    policy = dm.load_policy("allow: {uv: [patch, minor, major]}\nalways_ask: [pydantic]\n")
-    assert skip(pr(), [commit()], [], policy) == "pydantic is in always_ask"
+    policy = dm.load_policy(policy_text({"uv": ["patch", "minor", "major"]}, ["pydantic"]))
+    assert skip(pr(), [commit()], policy) == "pydantic is in always_ask"
 
 
 def test_always_ask_names_compare_as_pip_does():
-    policy = dm.load_policy("allow: {uv: [patch, minor, major]}\nalways_ask: [Arize_Phoenix.Client]\n")
-    assert skip(pr(), [commit()], [], policy) == "arize-phoenix-client is in always_ask"
+    policy = dm.load_policy(policy_text({"uv": ["patch", "minor", "major"]}, ["Arize_Phoenix.Client"]))
+    assert skip(pr(), [commit()], policy) == "arize-phoenix-client is in always_ask"
 
 
 def test_unknown_dependency_type_segment():
     # A multi-ecosystem group puts its own name where the dependency type goes.
     p = pr(ref="dependabot/python-deps/python-deps-0a0afc6848")
-    assert skip(p, [commit()], [], POLICY) == (
+    assert skip(p, [commit()], POLICY) == (
         "pandas: patch bump not allowed for python-deps; pydantic: patch bump not allowed for "
         "python-deps; arize-phoenix-client: minor bump not allowed for python-deps"
     )
@@ -279,18 +318,46 @@ def test_unknown_dependency_type_segment():
 def test_missing_update_type_is_not_allowed():
     # Dependabot omits update-type for a bump between commit SHAs.
     msg = message(("pandas", "patch"), ("some-git-dep", None))
-    assert skip(pr(), [commit(msg=msg)], [], POLICY) == (
+    assert skip(pr(), [commit(msg=msg)], POLICY) == (
         "some-git-dep: unknown bump not allowed for uv"
     )
 
 
 def test_commit_without_metadata():
-    commits = [commit(sha=OLD_SHA), commit(msg="fix lockfile")]
-    assert skip(pr(), commits, [], POLICY) == "a commit has no updated-dependencies block"
+    reason = skip(pr(), [commit(msg="fix lockfile")], POLICY)
+    assert reason == "the head commit has no readable updated-dependencies block"
+
+
+def test_earlier_commit_with_metadata_is_not_dependabot_s():
+    # The branch was created by Dependabot's push, but the head sits on a
+    # commit that is not on the base branch. Its message carries a valid
+    # block, which any committer can write.
+    commits = [commit(sha=OLD_SHA, parents=("2" * 40,)), commit()]
+    assert skip(pr(), commits, POLICY) == "the merge would bring in 2 commits, not only Dependabot's head commit"
+
+
+def test_head_merge_commit_is_not_dependabot_s():
+    reason = skip(pr(), [commit(parents=(OLD_SHA, "2" * 40))], POLICY)
+    assert reason == "the head commit is a merge commit"
+
+
+@pytest.mark.parametrize(
+    "commits, reason",
+    [
+        # A person retargeted it onto the default branch from a branch with a
+        # commit the default branch lacks.
+        ([commit(sha=OLD_SHA, parents=("2" * 40,)), commit()], "the merge would bring in 2 commits, not only Dependabot's head commit"),
+        # GitHub retargeted it to the default branch after its first base
+        # merged there: only Dependabot's commit comes in.
+        ([commit()], None),
+    ],
+)
+def test_retargeted_pr_is_judged_by_what_the_merge_brings_in(commits, reason):
+    assert skip(pr(), commits, POLICY) == reason
 
 
 def test_branch_without_dependency_type():
-    assert skip(pr(ref="dependabot-uv-pandas"), [commit()], [], POLICY) == (
+    assert skip(pr(ref="dependabot-uv-pandas"), [commit()], POLICY) == (
         "no dependency type in branch dependabot-uv-pandas"
     )
 
@@ -396,16 +463,16 @@ class FakeGH:
 
 def reads(prs, checks=(run("lint"),), labels=("no-auto-merge",), rules=None):
     return {
-        f"repos/{REPO}": {"default_branch": "main", "allow_auto_merge": True, "allow_squash_merge": True},
+        f"repos/{REPO}": {"default_branch": "main", "allow_squash_merge": True},
         rf"repos/{REPO}/rules/branches/main\?.*": [
             rules
             if rules is not None
-            else [approval_rule(), checks_rule({"context": "lint", "integration_id": 15368})]
+            else [approval_rule(), checks_rule({"context": "lint", "integration_id": 15368}), NFF]
         ],
         rf"repos/{REPO}/labels\?.*": [[{"name": n} for n in labels]],
         rf"repos/{REPO}/pulls\?state=open&base=main.*": [prs],
         **{f"repos/{REPO}/pulls/{p['number']}": p for p in prs},
-        rf"repos/{REPO}/pulls/\d+/commits\?.*": [[commit()]],
+        rf"repos/{REPO}/compare/main\.\.\.{SHA}\?per_page=2": compare(commit()),
         rf"repos/{REPO}/pulls/\d+/reviews\?.*": [[]],
         rf"repos/{REPO}/activity\?ref=refs/heads/dependabot/uv/.*": [[push(SHA)]],
         rf"repos/{REPO}/commits/{SHA}/check-runs\?.*": [{"check_runs": list(checks)}],
@@ -454,42 +521,32 @@ def test_live_approves_then_merges_at_head(fake):
     assert {"sha=" + SHA, "merge_method=squash"} <= set(merge)
 
 
-def test_live_pending_checks_enable_auto_merge_at_head(fake):
-    f = fake(prs=[pr()], checks=[run("lint", None, status="queued")])
-    assert dm.handle_repo(REPO, POLICY, live=True)
-    approve, auto = f.writes
-    assert approve[3] == f"repos/{REPO}/pulls/822/reviews"
-    assert auto[:2] == ("api", "graphql")
-    assert "enablePullRequestAutoMerge" in auto[3] and "expectedHeadOid:$sha" in auto[3]
-    assert {"pr=PR_node_822", "sha=" + SHA} <= set(auto)
-
-
-def test_auto_merge_on_gets_approval_only(fake):
-    f = fake(prs=[pr(auto_merge={"merge_method": "squash"})])
-    assert dm.handle_repo(REPO, POLICY, live=True)
-    (approve,) = f.writes
-    assert approve[3] == f"repos/{REPO}/pulls/822/reviews" and "commit_id=" + SHA in approve
-    assert dm.log_lines[-2] == f"{REPO}#822 act: auto-merge already on, approval only"
-
-
 @pytest.mark.parametrize(
-    "checks, write",
-    [((run("lint"),), ("api", "-X", "PUT")), ((run("lint", None, status="queued"),), ("api", "graphql"))],
+    "checks, reviews",
+    [
+        ([run("lint", None, status="queued")], []),
+        # CI failure: the job does nothing special; the PR waits for a person.
+        ([run("lint", "failure")], []),
+        ([run("lint", None, status="queued")], [review()]),
+    ],
 )
-def test_approved_at_head_gets_merge_step_again_without_approval(fake, checks, write):
+def test_checks_not_passed_get_no_write(fake, checks, reviews):
+    # No approval and no auto-merge: a later hourly run looks at the PR again.
     f = fake(prs=[pr()], checks=checks)
+    f.reads[rf"repos/{REPO}/pulls/\d+/reviews\?.*"] = [reviews]
+    assert dm.handle_repo(REPO, POLICY, live=True)
+    assert f.writes == []
+    assert dm.log_lines[-1] == f"{REPO}#822 skip: required checks not all passed yet"
+
+
+def test_approved_at_head_gets_merge_again_without_approval(fake):
+    # The merge after the approval may have failed on an earlier run.
+    f = fake(prs=[pr()])
     f.reads[rf"repos/{REPO}/pulls/\d+/reviews\?.*"] = [[review()]]
     assert dm.handle_repo(REPO, POLICY, live=True)
-    (only,) = f.writes
-    assert only[: len(write)] == write
+    (merge,) = f.writes
+    assert merge[:4] == ("api", "-X", "PUT", f"repos/{REPO}/pulls/822/merge")
     assert dm.log_lines[-2].endswith(", already approved")
-
-
-def test_failed_check_still_gets_auto_merge(fake):
-    # CI failure: the job does nothing special; the PR waits with auto-merge on.
-    f = fake(prs=[pr()], checks=[run("lint", "failure")])
-    assert dm.handle_repo(REPO, POLICY, live=True)
-    assert [w[1] for w in f.writes] == ["-X", "graphql"]
 
 
 def test_base_changed_after_listing(fake):
@@ -498,6 +555,15 @@ def test_base_changed_after_listing(fake):
     assert dm.handle_repo(REPO, POLICY, live=True)
     assert f.writes == []
     assert dm.log_lines[-1] == f"{REPO}#822 skip: base changed to release"
+
+
+def test_compare_with_the_default_branch_is_read(fake):
+    # Retargeted onto the default branch from a branch with an extra commit.
+    f = fake(prs=[pr()])
+    f.reads[rf"repos/{REPO}/compare/main\.\.\.{SHA}\?per_page=2"] = compare(commit(sha=OLD_SHA), commit())
+    assert dm.handle_repo(REPO, POLICY, live=True)
+    assert f.writes == []
+    assert dm.log_lines[-1] == f"{REPO}#822 skip: the merge would bring in 2 commits, not only Dependabot's head commit"
 
 
 def test_closed_after_listing(fake):
@@ -568,7 +634,47 @@ WORKFLOW_TEXT = WORKFLOW.read_text()
 
 
 def test_workflow_runs_live():
-    assert re.search(r"^\s+run: uv run --no-sync python3 \.github/scripts/dependabot_merge\.py --live$", WORKFLOW_TEXT, re.M)
+    assert re.search(r"^\s+run: python3 -I -S \.github/scripts/dependabot_merge\.py --live$", WORKFLOW_TEXT, re.M)
+
+
+# The only actions a job that holds the App key may use: GitHub's own.
+FIRST_PARTY_ACTIONS = {"actions/checkout", "actions/create-github-app-token"}
+# -I -S: no site packages or .pth startup hooks, no PYTHON* variables.
+MERGE_COMMAND = "python3 -I -S .github/scripts/dependabot_merge.py --live"
+
+
+def test_credentialed_job_runs_only_first_party_code():
+    # No setup action, package install or cache in a job that can read the
+    # key: the script runs on the runner's own Python, standard library only.
+    jobs = yaml.safe_load(WORKFLOW_TEXT)["jobs"]
+    credentialed = {name: job for name, job in jobs.items() if "secrets." in json.dumps(job) or "environment" in job}
+    assert list(credentialed) == ["merge"]
+    for job in credentialed.values():
+        # No container, services or job env: each could run third-party code or change the job's environment.
+        assert set(job) <= {"runs-on", "timeout-minutes", "environment", "cache-mode", "steps"}
+        steps = job["steps"]
+        assert {s["uses"].split("@")[0] for s in steps if "uses" in s} <= FIRST_PARTY_ACTIONS
+        assert [s["run"] for s in steps if "run" in s] == [MERGE_COMMAND]
+        assert job["cache-mode"] == "none"
+        # The token is minted last, just before the one step that uses it.
+        mint, merge = steps[-2:]
+        assert mint["uses"].startswith("actions/create-github-app-token@")
+        assert merge["run"] == MERGE_COMMAND and "steps.mint.outputs.token" in merge["env"]["GH_TOKEN"]
+
+
+def test_script_imports_only_the_standard_library():
+    tree = ast.parse(SCRIPT.read_text())
+    imports = {
+        name.split(".")[0]
+        for node in ast.walk(tree)
+        for name in (
+            [a.name for a in node.names] if isinstance(node, ast.Import)
+            else [node.module or "."] if isinstance(node, ast.ImportFrom) and node.level == 0
+            else ["."] if isinstance(node, ast.ImportFrom)
+            else []
+        )
+    }
+    assert imports and imports <= sys.stdlib_module_names
 
 
 def test_workflow_token_has_only_the_writes_it_needs():
@@ -593,7 +699,8 @@ def test_workflow_hourly_and_pinned():
 # --- whole-repository skips ------------------------------------------------
 
 CHECKS = checks_rule({"context": "lint", "integration_id": 15368})
-INFO = {"default_branch": "main", "allow_auto_merge": True, "allow_squash_merge": True}
+NFF = {"type": "non_fast_forward"}
+INFO = {"default_branch": "main", "allow_squash_merge": True}
 
 
 def approval_rule(dismiss=True, last_push=False, count=1, methods=("squash",)):
@@ -614,12 +721,13 @@ SCOUT_RULES = [
     approval_rule(methods=("merge", "squash", "rebase")),
     approval_rule(dismiss=False, count=0),
     CHECKS,
+    NFF,
 ]
 
 
 def test_inspect_scout_rules_pass():
     assert dm.repo_skip_reason(INFO, SCOUT_RULES, dm.required_checks(SCOUT_RULES)) is None
-    last_push = [approval_rule(dismiss=False, last_push=True), CHECKS]
+    last_push = [approval_rule(dismiss=False, last_push=True), CHECKS, NFF]
     assert dm.repo_skip_reason(INFO, last_push, dm.required_checks(last_push)) is None
 
 
@@ -628,11 +736,11 @@ def test_inspect_scout_rules_pass():
     [
         (INFO, [approval_rule()], "no required status checks on main"),
         # The approval may live in classic branch protection, which the rules omit.
-        (INFO, [CHECKS], "no ruleset requires an approval"),
-        (INFO, [approval_rule(dismiss=False, count=0), CHECKS], "no ruleset requires an approval"),
+        (INFO, [CHECKS, NFF], "no ruleset requires an approval"),
+        (INFO, [approval_rule(dismiss=False, count=0), CHECKS, NFF], "no ruleset requires an approval"),
         (
             INFO,
-            [approval_rule(), approval_rule(dismiss=False), CHECKS],
+            [approval_rule(), approval_rule(dismiss=False), CHECKS, NFF],
             "an approval rule neither dismisses stale approvals nor requires approval of the last push",
         ),
         (
@@ -641,9 +749,10 @@ def test_inspect_scout_rules_pass():
             "branches must be up to date before merging",
         ),
         (INFO, [*SCOUT_RULES, {"type": "merge_queue", "parameters": {}}], "merge queue"),
-        (INFO | {"allow_auto_merge": False}, SCOUT_RULES, "Allow auto-merge is off"),
+        # The default branch could move back, off a Dependabot commit's parent.
+        (INFO, [r for r in SCOUT_RULES if r is not NFF], "no rule blocks non-fast-forward updates to main"),
         (INFO | {"allow_squash_merge": False}, SCOUT_RULES, "squash merging is not allowed"),
-        (INFO, [approval_rule(methods=("merge",)), CHECKS], "squash merging is not allowed"),
+        (INFO, [approval_rule(methods=("merge",)), CHECKS, NFF], "squash merging is not allowed"),
     ],
 )
 def test_repo_skipped(info, rules, reason):
@@ -655,7 +764,7 @@ def test_unreadable_settings_are_logged_not_skipped(fake):
     f = fake(prs=[])
     f.reads[f"repos/{REPO}"] = {"default_branch": "main"}
     assert dm.handle_repo(REPO, POLICY, live=False)
-    assert f"{REPO}: this token cannot read Allow auto-merge or squash merging; not checked" in dm.log_lines
+    assert f"{REPO}: this token cannot read whether squash merging is allowed; not checked" in dm.log_lines
 
 
 def test_skipped_repo_gets_no_write(fake):
