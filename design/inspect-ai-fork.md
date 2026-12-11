@@ -1,22 +1,14 @@
-# Architecture
+# The inspect_ai fork
 
-How agent work runs at Meridian, and two pieces of Meridian's GitHub setup
-that the rest of the org relies on: the inspect_ai fork and the Claude
-GitHub App. This file moved here from the archived
+How Meridian's fork of inspect_ai, `meridianlabs-ai/inspect_ai`, is laid
+out and kept in sync. This file moved here from the archived
 `meridianlabs-ai/agents`.
 
-## Agent work
-
-Agent work runs from maintainers' workstations, not from GitHub Actions
-(decision: Ransom, 2026-12-01).
-
-## The inspect_ai fork
-
 Meridian cannot add workflows or secrets to `UKGovernmentBEIS/inspect_ai`,
-so the upstream sync runs on the fork, `meridianlabs-ai/inspect_ai`. Work
-branches are pushed to the fork, and their PRs are opened upstream.
+so the upstream sync runs on the fork. Work branches are pushed to the
+fork, and their PRs are opened upstream.
 
-### Branch layout: `main` pristine, `meridian` default
+## Branch layout: `main` pristine, `meridian` default
 
 Scheduled workflows run only on the default branch. If the default
 branch were a mirror of upstream `main`, adding a workflow to it would
@@ -31,7 +23,7 @@ branch cut from it. So the fork has two branches:
 
 The delta branch is named for who owns it, not for what it holds today.
 
-### Keeping the fork in sync
+## Keeping the fork in sync
 
 `sync-upstream.yml`, on `meridian`, runs hourly and on dispatch: it
 fast-forwards `main` to upstream `main` and merges upstream into
@@ -41,12 +33,5 @@ workflow's header describes its identity and credentials.
 Two rulesets guard both branches. "Sync branch integrity" blocks deletion
 and force-push; "Sync branch updates" also blocks updates, so a PR into the
 mirror cannot be merged by accident. Repository admins may bypass both;
-the sync's App may bypass the second.
-
-## The Claude GitHub App
-
-Claude Security's hosted scanner needs the Claude GitHub App to read a
-repository, so the App is installed only on the repositories Claude
-Security scans (decision: Ransom, 2026-10-05). The rules that follow from
-the installation are in [`THREAT_MODEL.md`](../THREAT_MODEL.md), under
-"Trust boundaries specific to this repo".
+the sync's App, `meridian-inspect-sync`, may bypass the second. A third
+ruleset, "Protect tags", blocks creating, updating and deleting any tag.

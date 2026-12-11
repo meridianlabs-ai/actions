@@ -135,9 +135,10 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   nothing else in the PR's content. Its rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
-  code never holds `id-token: write`.** The App is installed on the
-  repositories Claude Security scans and is not suspended between scans
-  (decision: Ransom, 2026-12-01). While it is installed, any job there with
+  code never holds `id-token: write`.** The App is installed only on the
+  repositories Claude Security scans, because its hosted scanner needs the
+  App to read a repository (decision: Ransom, 2026-10-05), and it is not
+  suspended between scans (decision: Ransom, 2026-12-01). While it is installed, any job there with
   `id-token: write` can exchange its OIDC token at Anthropic's endpoint for
   an installation token with Contents, Pull requests and Workflows write.
   GitHub cannot limit the audiences a job requests, and the exchange checks
