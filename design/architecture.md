@@ -1,16 +1,14 @@
 # Architecture
 
-What this repository runs, and two pieces of Meridian's GitHub setup that
-the rest of the org relies on: the inspect_ai fork and the Claude GitHub
-App.
+How agent work runs at Meridian, and two pieces of Meridian's GitHub setup
+that the rest of the org relies on: the inspect_ai fork and the Claude
+GitHub App. This file moved here from the archived
+`meridianlabs-ai/agents`.
 
-## This repository
+## Agent work
 
 Agent work runs from maintainers' workstations, not from GitHub Actions
-(decision: Ransom, 2026-12-01). No workflow here runs an agent or holds a
-model credential. One workflow remains: `tests.yml`, this repository's
-CI, the unit tests, with a read-only token and no secrets. The hourly
-Dependabot merge job moved to `meridianlabs-ai/actions`.
+(decision: Ransom, 2026-12-01).
 
 ## The inspect_ai fork
 
@@ -51,13 +49,7 @@ repository, so the App is installed only on the repositories Claude
 Security scans (decision: Ransom, 2026-10-05). It is no longer suspended
 between scans (decision: Ransom, 2026-12-01).
 
-While the installation is active, any job on a selected repository that
-has `id-token: write` can exchange its OIDC token at Anthropic's endpoint
-for an installation token. GitHub cannot limit which audiences a job
-requests, and the exchange checks only that the OIDC `actor` has write
-access. The App's permissions include Contents, Pull requests and
-Workflows, all read and write. So on those repositories, a job that runs
-untrusted code must not have `id-token: write`.
-
-`claude[bot]` is trusted nowhere. The scanner only reads, so any push,
-comment, label, review or PR by `claude[bot]` is unexpected.
+The rule for the Claude GitHub App is in
+[`THREAT_MODEL.md`](../THREAT_MODEL.md), under "Trust boundaries specific
+to this repo": the App is trusted nowhere, and a job that runs untrusted
+code never holds `id-token: write`.

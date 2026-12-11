@@ -1,10 +1,11 @@
 # The scheduled inspect_ai tests
 
-The slow tests of upstream inspect_ai run in `meridianlabs-ai/actions`, not
-on the fork. The workflow's own header has the details and its security
-contract.
+The slow tests of upstream inspect_ai run in this repository, not on the
+fork, in `.github/workflows/inspect-ai-scheduled-tests.yml`. The workflow's
+own header has the details and its security contract.
 
-The plan this file used to hold, moving the tests and their triage onto the
+This file moved here from the archived `meridianlabs-ai/agents`. The plan
+it held there, moving the tests and their triage onto the
 fork's `meridian` branch so the fork's dev agent could open fix PRs, was
 dropped with the CI agent workflows (decision: Ransom, 2026-12-01). The
 `triage-test-failures.yml` workflow that triaged failures in CI was removed

@@ -1,14 +1,25 @@
 # Shared agent instructions across Meridian repos — design (proposed)
 
+> **Status, 2026-12-10:** this file moved here from the archived
+> `meridianlabs-ai/agents`. In the rest of this file, "here" and "the
+> agents repo" mean that repository. This repository has the
+> marker-delimited shared block that the design recommends, for the
+> contribution policy only: `policy/AGENTS.md` and `policy/CONTRIBUTING.md`
+> hold the shared text, and the `policy-text-check` action fails a repo's
+> CI when its copy differs (see `README.md`). The action checks for drift.
+> No automation in this repository opens sync PRs. Neither repository has
+> `templates/AGENTS.md` or `scripts/enable-claude.sh`.
+>
 > **Note, 2026-12-01:** the CI agent workflows this sketch relies on
 > (`claude-code-action` runs, `@claude` / `@review`, `enable-claude.sh`)
 > were removed (decision: Ransom, 2026-12-01). Agent work runs from
 > maintainers' workstations, so the CI rollout parts below describe
 > workflows that no longer exist.
 
-**Status: proposed, not yet implemented.** This documents the plan for sharing
-`CLAUDE.md` / `AGENTS.md` instructions across Meridian repos. Nothing here is
-built yet; it's the agreed design to implement when we're ready.
+**Status: proposed.** This documents the plan for sharing
+`CLAUDE.md` / `AGENTS.md` instructions across Meridian repos. Apart from the
+contribution policy above, it's the agreed design to implement when we're
+ready.
 
 ## Goal
 
