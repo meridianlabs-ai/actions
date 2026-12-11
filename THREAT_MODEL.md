@@ -131,8 +131,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   checks.** The Dependabot merge job (`dependabot-merge.yml`) acts on every
   repository the GitHub App `meridian-dependabot-merger` is installed on.
   It trusts that App and accounts with write access. It reads a PR's
-  author, branch name, commit messages, push record and checks, and trusts
-  nothing else in the PR's content. Its rules are in
+  author, branch name, base-change events, commits, push record and checks,
+  and trusts nothing else in the PR's content. A commit message is read only
+  from the head commit a Dependabot push produced. Its rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
   code never holds `id-token: write`.** The App is installed on the
@@ -268,25 +269,28 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   (`tests/test_dependabot_merge.py`; the environment's branch policy is a
   repository setting).
 - The Dependabot merge job approves and merges only what the policy in
-  `.github/dependabot-merge-policy.yml` allows, pinned to the head commit
+  `.github/dependabot-merge-policy.json` allows, pinned to the head commit
   it checked. It merges only once the repository's required checks pass,
   itself or through auto-merge (`tests/test_dependabot_merge.py`).
+- The Dependabot merge job acts only on a PR whose one commit, its head, was
+  produced by Dependabot's push and sits directly on the base branch, and
+  whose base never changed (`tests/test_dependabot_merge.py`).
+- The Dependabot merge job, which holds the `meridian-dependabot-merger` App
+  key and token, runs only first-party code: `actions/checkout`,
+  `actions/create-github-app-token`, and its script on the runner's Python
+  with the standard library. No setup action, package install or cache
+  (`tests/test_dependabot_merge.py`). This supersedes the exception that let
+  it install and run PyYAML and the setup actions after its move from
+  `meridianlabs-ai/agents` (decision: Eric, 2026-12-09; superseded:
+  Ransom, 2026-12-11).
 
 ## By design, not a finding
 
 - The merge job's App has no Workflows permission, so it cannot merge a
   change under `.github/workflows/`, and the policy leaves out GitHub
   Actions updates.
-- The App is never installed on this repository: the job would then merge
-  bumps of the code it runs with its own token.
-- The Dependabot merge job (`dependabot-merge.yml`) installs and runs
-  third-party code in the job that holds the `meridian-dependabot-merger`
-  App key: PyYAML from `uv.lock`, and the `actions/setup-python` and
-  `astral-sh/setup-uv` actions. This is a deliberate exception to the rule
-  in `AGENTS.md` that keeps write credentials out of a job that runs
-  third-party code. The job is a straight move from
-  `meridianlabs-ai/agents`, where it ran the same way until agents#236
-  (decision: Eric, 2026-12-09).
+- The App is never installed on this repository: its token could then
+  change the job's own code.
 
 ## Adding or changing a workflow here
 

@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github" / "scripts" / "dependabot_merge.py"
@@ -66,20 +67,21 @@ def message(*deps: tuple[str, str | None]) -> str:
     return f"build: bump\n\n---\nupdated-dependencies:\n{entries}...\n\nSigned-off-by: dependabot[bot]\n"
 
 
-def commit(sha=SHA, msg=GROUPED_MESSAGE):
-    return {"sha": sha, "commit": {"message": msg}}
+def commit(sha=SHA, msg=GROUPED_MESSAGE, parents=(OLD_SHA,)):
+    return {"sha": sha, "commit": {"message": msg}, "parents": [{"sha": p} for p in parents]}
 
 
 def push(after=SHA, actor=dm.DEPENDABOT, kind="push", before=OLD_SHA):
     return {"activity_type": kind, "actor": {"login": actor} if actor else None, "before": before, "after": after}
 
 
-def skip(p, commits, reviews, policy, activity=None):
+def skip(p, commits, reviews, policy, activity=None, events=()):
     """skip_reason, with the branch created by Dependabot at the PR's head
-    unless `activity` says otherwise."""
+    unless `activity` says otherwise, and no PR events unless `events` has
+    some."""
     if activity is None:
         activity = [push(p["head"]["sha"], kind="branch_creation", before="0" * 40)]
-    return dm.skip_reason(p, commits, activity, reviews, policy)
+    return dm.skip_reason(p, commits, activity, list(events), reviews, policy)
 
 
 def pr(number=822, ref="dependabot/uv/python-packages-0a0afc6848", sha=SHA, labels=(), auto_merge=None):
@@ -99,7 +101,7 @@ def review(user=dm.APP_BOT, state="APPROVED", commit_id=SHA):
     return {"user": {"login": user}, "state": state, "commit_id": commit_id}
 
 
-POLICY = dm.load_policy((ROOT / ".github" / "dependabot-merge-policy.yml").read_text())
+POLICY = dm.load_policy((ROOT / ".github" / "dependabot-merge-policy.json").read_text())
 
 
 # --- the policy file -------------------------------------------------------
@@ -112,18 +114,23 @@ def test_policy_file_shape():
     assert POLICY.always_ask == frozenset()
 
 
+def policy_text(allow, always_ask=()):
+    return json.dumps({"allow": allow, "always_ask": list(always_ask)})
+
+
 @pytest.mark.parametrize(
     "text",
     [
-        "allow: {uv: [patch]}\nalways_ask: []\nextra: 1\n",
-        "allow: {uv: [patch]}\n",
-        "allow: {uv: [semver-patch]}\nalways_ask: []\n",
+        '{"allow": {"uv": ["patch"]}, "always_ask": [], "extra": 1}',
+        '{"allow": {"uv": ["patch"]}}',
+        '{"allow": {"uv": ["semver-patch"]}, "always_ask": []}',
         # A string would otherwise become a set of its letters.
-        "allow: {uv: [patch]}\nalways_ask: requests\n",
-        "allow: {uv: [patch]}\nalways_ask: {requests: 1}\n",
-        "allow: {uv: patch}\nalways_ask: []\n",
-        "allow: [uv]\nalways_ask: []\n",
-        "- allow\n",
+        '{"allow": {"uv": ["patch"]}, "always_ask": "requests"}',
+        '{"allow": {"uv": ["patch"]}, "always_ask": {"requests": 1}}',
+        '{"allow": {"uv": "patch"}, "always_ask": []}',
+        '{"allow": ["uv"], "always_ask": []}',
+        '["allow"]',
+        "allow: {uv: [patch]}\nalways_ask: []\n",
     ],
 )
 def test_policy_rejects_bad_shape(text):
@@ -149,6 +156,42 @@ def test_updated_dependencies_needs_exactly_one_block():
 
 def test_updated_dependencies_absent():
     assert dm.updated_dependencies("Merge branch 'main' into dependabot/uv/x") is None
+
+
+def test_updated_dependencies_quoted_values():
+    # ts-mono and inspect_swarm commits: a scoped npm name, a quoted version.
+    msg = (
+        "build: bump\n\n---\nupdated-dependencies:\n"
+        '- dependency-name: "@codemirror/view"\n'
+        "  dependency-version: '3.21'\n"
+        "  update-type: version-update:semver-patch\n"
+        "- dependency-name: setuptools-scm[toml]\n"
+        "  dependency-type: direct:production\n"
+        "...\n"
+    )
+    assert dm.updated_dependencies(msg) == [
+        {"dependency-name": "@codemirror/view", "dependency-version": "3.21", "update-type": "version-update:semver-patch"},
+        {"dependency-name": "setuptools-scm[toml]", "dependency-type": "direct:production"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # YAML that PyYAML would read, in a shape Dependabot does not write.
+        ["- {dependency-name: pandas, update-type: version-update:semver-major}"],
+        ['- dependency-name: "pan\\x64as"', "  update-type: version-update:semver-patch"],
+        ["- dependency-name: pandas # comment", "  update-type: version-update:semver-patch"],
+        ["- dependency-name: pandas", "  update-type: version-update:semver-patch", "  update-type: version-update:semver-major"],
+        ["  dependency-name: pandas"],
+        ["- update-type: version-update:semver-patch"],
+        ["- dependency-name: pandas", "", "  update-type: version-update:semver-patch"],
+        [],
+    ],
+)
+def test_updated_dependencies_off_shape_is_not_read(lines):
+    msg = "build: bump\n\n---\nupdated-dependencies:\n" + "".join(f"{line}\n" for line in lines) + "...\n"
+    assert dm.updated_dependencies(msg) is None
 
 
 # --- the rules and the policy, per PR --------------------------------------
@@ -252,18 +295,18 @@ def test_major_allowed_for_npm():
 
 
 def test_bump_type_limited_by_policy():
-    policy = dm.load_policy("allow: {uv: [patch, minor]}\nalways_ask: []\n")
+    policy = dm.load_policy(policy_text({"uv": ["patch", "minor"]}))
     reason = skip(pr(), [commit(msg=message(("pandas", "major")))], [], policy)
     assert reason == "pandas: major bump not allowed for uv"
 
 
 def test_grouped_pr_needs_every_package_allowed():
-    policy = dm.load_policy("allow: {uv: [patch, minor, major]}\nalways_ask: [pydantic]\n")
+    policy = dm.load_policy(policy_text({"uv": ["patch", "minor", "major"]}, ["pydantic"]))
     assert skip(pr(), [commit()], [], policy) == "pydantic is in always_ask"
 
 
 def test_always_ask_names_compare_as_pip_does():
-    policy = dm.load_policy("allow: {uv: [patch, minor, major]}\nalways_ask: [Arize_Phoenix.Client]\n")
+    policy = dm.load_policy(policy_text({"uv": ["patch", "minor", "major"]}, ["Arize_Phoenix.Client"]))
     assert skip(pr(), [commit()], [], policy) == "arize-phoenix-client is in always_ask"
 
 
@@ -285,8 +328,28 @@ def test_missing_update_type_is_not_allowed():
 
 
 def test_commit_without_metadata():
-    commits = [commit(sha=OLD_SHA), commit(msg="fix lockfile")]
-    assert skip(pr(), commits, [], POLICY) == "a commit has no updated-dependencies block"
+    reason = skip(pr(), [commit(msg="fix lockfile")], [], POLICY)
+    assert reason == "the head commit has no readable updated-dependencies block"
+
+
+def test_earlier_commit_with_metadata_is_not_dependabot_s():
+    # The branch was created by Dependabot's push, but the head sits on a
+    # commit that is not on the base branch. Its message carries a valid
+    # block, which any committer can write.
+    commits = [commit(sha=OLD_SHA, parents=("2" * 40,)), commit()]
+    assert skip(pr(), commits, [], POLICY) == "the PR has 2 commits, not only Dependabot's head commit"
+
+
+def test_head_merge_commit_is_not_dependabot_s():
+    reason = skip(pr(), [commit(parents=(OLD_SHA, "2" * 40))], [], POLICY)
+    assert reason == "the head commit is a merge commit"
+
+
+def test_base_changed_after_dependabot_opened_it():
+    # Dependabot built the PR on another branch; someone retargeted it.
+    events = [{"event": "labeled"}, {"event": "base_ref_changed"}]
+    reason = skip(pr(), [commit()], [], POLICY, events=events)
+    assert reason == "base branch changed after Dependabot opened the PR"
 
 
 def test_branch_without_dependency_type():
@@ -408,6 +471,7 @@ def reads(prs, checks=(run("lint"),), labels=("no-auto-merge",), rules=None):
         rf"repos/{REPO}/pulls/\d+/commits\?.*": [[commit()]],
         rf"repos/{REPO}/pulls/\d+/reviews\?.*": [[]],
         rf"repos/{REPO}/activity\?ref=refs/heads/dependabot/uv/.*": [[push(SHA)]],
+        rf"repos/{REPO}/issues/\d+/events\?per_page=100": [[{"event": "labeled"}]],
         rf"repos/{REPO}/commits/{SHA}/check-runs\?.*": [{"check_runs": list(checks)}],
         rf"repos/{REPO}/commits/{SHA}/status\?per_page=100": [{"statuses": []}],
     }
@@ -500,6 +564,14 @@ def test_base_changed_after_listing(fake):
     assert dm.log_lines[-1] == f"{REPO}#822 skip: base changed to release"
 
 
+def test_base_change_event_is_read(fake):
+    f = fake(prs=[pr()])
+    f.reads[rf"repos/{REPO}/issues/\d+/events\?per_page=100"] = [[{"event": "base_ref_changed"}]]
+    assert dm.handle_repo(REPO, POLICY, live=True)
+    assert f.writes == []
+    assert dm.log_lines[-1] == f"{REPO}#822 skip: base branch changed after Dependabot opened the PR"
+
+
 def test_closed_after_listing(fake):
     # Dependabot closes a superseded PR, or a person merges it, during the run.
     f = fake(prs=[pr()])
@@ -568,7 +640,34 @@ WORKFLOW_TEXT = WORKFLOW.read_text()
 
 
 def test_workflow_runs_live():
-    assert re.search(r"^\s+run: uv run --no-sync python3 \.github/scripts/dependabot_merge\.py --live$", WORKFLOW_TEXT, re.M)
+    assert re.search(r"^\s+run: python3 \.github/scripts/dependabot_merge\.py --live$", WORKFLOW_TEXT, re.M)
+
+
+# The only actions a job that holds the App key may use: GitHub's own.
+FIRST_PARTY_ACTIONS = {"actions/checkout", "actions/create-github-app-token"}
+MERGE_COMMAND = "python3 .github/scripts/dependabot_merge.py --live"
+
+
+def test_credentialed_job_runs_only_first_party_code():
+    # No setup action, package install or cache in a job that can read the
+    # key: the script runs on the runner's own Python, standard library only.
+    jobs = yaml.safe_load(WORKFLOW_TEXT)["jobs"]
+    credentialed = {name: job for name, job in jobs.items() if "secrets." in json.dumps(job) or "environment" in job}
+    assert list(credentialed) == ["merge"]
+    for job in credentialed.values():
+        steps = job["steps"]
+        assert {s["uses"].split("@")[0] for s in steps if "uses" in s} <= FIRST_PARTY_ACTIONS
+        assert [s["run"] for s in steps if "run" in s] == [MERGE_COMMAND]
+        assert job["cache-mode"] == "none"
+        # The token is minted last, just before the one step that uses it.
+        mint, merge = steps[-2:]
+        assert mint["uses"].startswith("actions/create-github-app-token@")
+        assert merge["run"] == MERGE_COMMAND and "steps.mint.outputs.token" in merge["env"]["GH_TOKEN"]
+
+
+def test_script_imports_only_the_standard_library():
+    imports = re.findall(r"^(?:import|from) (\w+)", SCRIPT.read_text(), re.M)
+    assert imports and set(imports) <= sys.stdlib_module_names
 
 
 def test_workflow_token_has_only_the_writes_it_needs():

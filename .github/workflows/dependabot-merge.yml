@@ -1,5 +1,5 @@
 # Hourly Dependabot merge job: approves routine Dependabot version-bump PRs
-# that the merge policy (.github/dependabot-merge-policy.yml) allows, then
+# that the merge policy (.github/dependabot-merge-policy.json) allows, then
 # merges each one whose required checks have already passed, or turns on
 # auto-merge so GitHub merges it when they pass. The rules it applies are in
 # .github/scripts/dependabot_merge.py. Deterministic — no agent invocation.
@@ -13,10 +13,15 @@
 # 1-approval rule, so its token can approve PRs. That is why the key is a
 # secret of the `dependabot-merger` environment, which only `main` may use:
 # a run on any other branch cannot read it. The App is never installed on
-# actions itself: the job would then merge bumps of the code it runs with
-# that token (PyYAML from uv.lock). The check-run and commit-status reads
-# work without Checks or Commit statuses permissions only because every
-# repository it serves is public; a private one needs both, read-only.
+# actions itself: its token could then change the job's own code. The
+# check-run and commit-status reads work without Checks or Commit statuses
+# permissions only because every repository it serves is public; a private
+# one needs both, read-only.
+#
+# Only first-party code runs in this job, which holds the key and the token:
+# actions/checkout, actions/create-github-app-token, and the script on the
+# runner's own Python with the standard library. No setup action, package
+# install or cache (decision: Ransom, 2026-12-11; tests/test_dependabot_merge.py).
 #
 # LIVE: the run step passes `--live`, so the job makes the writes above and
 # logs every decision and every write. The token below has Pull requests
@@ -44,9 +49,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: dependabot-merger
+    cache-mode: none
     steps:
-      # One-hour installation token for every repository the App is
-      # installed on, with the write permissions the live job needs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Minted last, for the one step that uses it: a one-hour installation
+      # token for every repository the App is installed on, with the write
+      # permissions the live job needs.
       - name: Mint the App's token
         id: mint
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -58,20 +69,7 @@ jobs:
           permission-pull-requests: write
           permission-contents: write
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      # PyYAML from uv.lock, with no Actions cache.
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.5"
-          enable-cache: false
-      - run: uv sync --locked --no-dev --python 3.12
-
       - name: Merge
         env:
           GH_TOKEN: ${{ steps.mint.outputs.token }}
-        run: uv run --no-sync python3 .github/scripts/dependabot_merge.py --live
+        run: python3 .github/scripts/dependabot_merge.py --live

@@ -15,12 +15,16 @@ is left alone when:
   - it carries the `no-auto-merge` label;
   - anyone but Dependabot pushed to its branch, by the branch's activity
     record, or its head moved while the job read it;
+  - its base branch was changed after Dependabot opened it;
+  - the merge would bring in any commit but its head, or the head is not a
+    single commit sitting directly on the base branch: the head is the one
+    commit the activity record shows a Dependabot push produced;
   - the App already approved its current head and auto-merge is on;
-  - the policy file (.github/dependabot-merge-policy.yml) does not allow
+  - the policy file (.github/dependabot-merge-policy.json) does not allow
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
-    block of the commit messages, and a package in `always_ask` never
-    merges.
+    block of the head commit's message, and a package in `always_ask` never
+    merges. A block not in the shape Dependabot writes is not read.
 
 Any other PR is approved at its head commit, unless the App already approved
 that commit. If auto-merge is already on (Dependabot rebased a PR the job
@@ -31,6 +35,9 @@ The job never updates a branch and does nothing about a failed check.
 
 Without `--live` (the default) the job writes nothing: it logs every
 decision and every write it would make. Every write goes through `write()`.
+
+The job runs this script with the runner's own Python while it holds the
+App's token, so it uses the standard library only.
 """
 
 import argparse
@@ -43,12 +50,10 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
 DEPENDABOT = "dependabot[bot]"
 APP_BOT = "meridian-dependabot-merger[bot]"
 OPT_OUT_LABEL = "no-auto-merge"
-POLICY_PATH = Path(__file__).resolve().parents[1] / "dependabot-merge-policy.yml"
+POLICY_PATH = Path(__file__).resolve().parents[1] / "dependabot-merge-policy.json"
 BUMPS = {
     "version-update:semver-patch": "patch",
     "version-update:semver-minor": "minor",
@@ -58,6 +63,12 @@ BUMPS = {
 PASSING = frozenset({"success", "neutral", "skipped"})
 BRANCH_RE = re.compile(r"dependabot/([^/]+)/")
 METADATA_RE = re.compile(r"^---\n(updated-dependencies:\n.*?)^\.\.\.$", re.M | re.S)
+# One line of that block as Dependabot writes it: `- key: value` starts an
+# entry, `  key: value` continues it, and the value is plain or quoted without
+# escapes. Any other line (YAML flow syntax, escapes, comments) is not read.
+METADATA_LINE_RE = re.compile(
+    r"(- |  )([a-z][a-z-]*): (?:([A-Za-z0-9][A-Za-z0-9_.:/@+~\[\]-]*)|\"([^\"\\]*)\"|'([^']*)')"
+)
 
 log_lines: list[str] = []
 
@@ -107,7 +118,7 @@ def normalized(name: str) -> str:
 
 
 def load_policy(text: str) -> Policy:
-    data = yaml.safe_load(text)
+    data = json.loads(text)
     if not isinstance(data, dict) or set(data) != {"allow", "always_ask"}:
         raise ValueError("policy: the keys must be allow and always_ask")
     allow, always_ask = data["allow"] or {}, data["always_ask"] or []
@@ -124,11 +135,25 @@ def load_policy(text: str) -> Policy:
     )
 
 
-def updated_dependencies(message: str) -> list[dict] | None:
+def updated_dependencies(message: str) -> list[dict[str, str]] | None:
     """The `updated-dependencies` entries of a Dependabot commit message, or
-    None unless the message has exactly one such block."""
+    None unless the message has exactly one such block, every line of it in
+    the shape Dependabot writes, and every entry names its dependency."""
     blocks = METADATA_RE.findall(message)
-    return yaml.safe_load(blocks[0])["updated-dependencies"] if len(blocks) == 1 else None
+    if len(blocks) != 1:
+        return None
+    entries: list[dict[str, str]] = []
+    for line in blocks[0].splitlines()[1:]:
+        m = METADATA_LINE_RE.fullmatch(line)
+        if not m or (m[1] == "  " and not entries):
+            return None
+        if m[1] == "- ":
+            entries.append({})
+        key, value = m[2], next(v for v in m.groups()[2:] if v is not None)
+        if key in entries[-1]:
+            return None
+        entries[-1][key] = value
+    return entries if entries and all("dependency-name" in e for e in entries) else None
 
 
 def pushed_only_by_dependabot(activity: list[dict], sha: str) -> bool:
@@ -158,7 +183,12 @@ def approved_at(reviews: list[dict], sha: str) -> bool:
 
 
 def skip_reason(
-    pr: dict, commits: list[dict], activity: list[dict], reviews: list[dict], policy: Policy
+    pr: dict,
+    commits: list[dict],
+    activity: list[dict],
+    events: list[dict],
+    reviews: list[dict],
+    policy: Policy,
 ) -> str | None:
     """Why the job leaves this PR alone, or None when it acts on it."""
     sha = pr["head"]["sha"]
@@ -167,8 +197,19 @@ def skip_reason(
     if not pushed_only_by_dependabot(activity, sha):
         pushers = sorted({(a.get("actor") or {}).get("login") or "unknown" for a in activity})
         return f"branch not pushed only by Dependabot (pushed by: {', '.join(pushers) or 'nobody'})"
+    if any(e["event"] == "base_ref_changed" for e in events):
+        return "base branch changed after Dependabot opened the PR"
     if not commits or commits[-1]["sha"] != sha:
         return "head moved while the job read it"
+    # The merge brings in every commit between the base and the head. Only the
+    # head is shown to be Dependabot's, by the push that produced it: an
+    # earlier commit has only its message, which any committer can write.
+    # With the head the only commit and one parent, it sits directly on the
+    # base branch, as Dependabot builds it.
+    if len(commits) != 1:
+        return f"the PR has {len(commits)} commits, not only Dependabot's head commit"
+    if len(commits[0]["parents"]) != 1:
+        return "the head commit is a merge commit"
     # Without auto-merge on, an approved PR gets the merge or auto-merge step
     # again: that step may have failed on the run that approved it.
     if pr["auto_merge"] and approved_at(reviews, sha):
@@ -176,15 +217,10 @@ def skip_reason(
     branch = BRANCH_RE.match(pr["head"]["ref"])
     if not branch:
         return f"no dependency type in branch {pr['head']['ref']}"
-    blocks = [updated_dependencies(c["commit"]["message"]) for c in commits]
-    if None in blocks:
-        return "a commit has no updated-dependencies block"
-    reasons = [
-        reason
-        for block in blocks
-        for dep in block
-        if (reason := dependency_reason(dep, branch.group(1), policy))
-    ]
+    deps = updated_dependencies(commits[0]["commit"]["message"])
+    if deps is None:
+        return "the head commit has no readable updated-dependencies block"
+    reasons = [reason for dep in deps if (reason := dependency_reason(dep, branch.group(1), policy))]
     return "; ".join(reasons) or None
 
 
@@ -257,7 +293,8 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         for page in gh_pages(f"repos/{repo}/activity?ref={ref}&per_page=100")
         for a in page
     ]
-    reason = skip_reason(pr, commits, activity, reviews, policy)
+    events = [e for page in gh_pages(f"repos/{repo}/issues/{n}/events?per_page=100") for e in page]
+    reason = skip_reason(pr, commits, activity, events, reviews, policy)
     if reason:
         log(f"{repo}#{n} skip: {reason}")
         return

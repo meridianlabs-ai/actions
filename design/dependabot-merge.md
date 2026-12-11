@@ -49,7 +49,7 @@ flowchart TD
     B --> S{Repo meets the<br/>participation rules?}
     S -- no --> SK[Skip the repo]
     S -- yes --> P[For each open PR<br/>dependabot opened]
-    P --> R{Only Dependabot pushed,<br/>no no-auto-merge label,<br/>not approved at head with auto-merge on?}
+    P --> R{Only Dependabot pushed,<br/>one Dependabot commit on the base,<br/>no no-auto-merge label,<br/>not approved at head with auto-merge on?}
     R -- no --> L[Leave it]
     R -- yes --> Q{Policy allows every<br/>package in the PR?}
     Q -- no --> L
@@ -90,6 +90,12 @@ logs a failing merge call (see below).
   pushes to the branch, or its head moved while the job read it. Who a commit
   is credited to is not enough, because someone with write access can push a
   commit credited to Dependabot.
+- The merge would bring in any commit but its head, or the head is a merge
+  commit. Dependabot's PR is one commit sitting directly on the base branch,
+  and only the head is shown to be Dependabot's, by the push that produced
+  it. An earlier commit has only its message, which anyone can write.
+- Its base branch was changed after Dependabot opened it, by the PR's event
+  record. Dependabot built it on another branch.
 - It closed while the job worked through earlier PRs, for example when
   Dependabot superseded it.
 - It carries the `no-auto-merge` label.
@@ -139,8 +145,8 @@ main reason the key is restricted to `main`. Files with a code owner still
 wait for that person, because the App's approval doesn't count as a code
 owner's.
 
-**Tokens.** At the start of each run the job exchanges the App's private key
-for an installation token. The token lasts one hour, covers only the installed
+**Tokens.** Each run exchanges the App's private key for an installation
+token, in the step just before the one that uses it. The token lasts one hour, covers only the installed
 repos, and carries only the permissions above.
 
 **The key.** The private key is the secret `DEPENDABOT_MERGER_PRIVATE_KEY` in
@@ -149,9 +155,17 @@ use, so a workflow on any other branch can't read it. The App ID is the
 environment variable `DEPENDABOT_MERGER_APP_ID`. To revoke the job's access,
 delete the App's private key or uninstall the App.
 
-**Never install the App on actions.** The job's own dependencies live here
-(PyYAML, from `uv.lock`), so it would approve and merge bumps of the code it
-runs with that token.
+**What runs with the key.** Only first-party code: `actions/checkout`,
+`actions/create-github-app-token`, and the script on the runner's own Python
+with the standard library. No setup action, package install or cache, so no
+third-party code ever runs where it could read the key or the token
+(decision: Ransom, 2026-12-11). The token action stays because the standard
+library cannot sign the App's JWT. The script reads the policy as JSON, and
+reads Dependabot's `updated-dependencies` block line by line in the shape
+Dependabot writes, without a YAML parser.
+
+**Never install the App on actions.** Its token could then change the job's
+own code here.
 
 ### Creating the App
 
@@ -175,34 +189,33 @@ A Meridian org owner does this once:
 
 ## Merge policy
 
-The policy file, `.github/dependabot-merge-policy.yml`, sets which bump types
-may merge for each dependency type, and lists packages that always wait for a
-person:
+The policy file, `.github/dependabot-merge-policy.json`, sets which bump types
+may merge for each dependency type (`allow`), and lists packages that always
+wait for a person, whatever the bump (`always_ask`):
 
-```yaml
-# Which Dependabot bumps the job may auto-merge.
-# A dependency type left out here never auto-merges.
-allow:
-  uv:             [patch, minor, major]
-  pip:            [patch, minor, major]
-  npm_and_yarn:   [patch, minor, major]
-  # github_actions waits for a person until the App has Workflows: write.
-  # github_actions: [patch, minor, major]
-
-# Packages that always wait for a person, whatever the bump.
-# Covers packages Dependabot names, not others a lockfile update moves with them.
-always_ask: []
+```json
+{
+  "allow": {
+    "uv": ["patch", "minor", "major"],
+    "pip": ["patch", "minor", "major"],
+    "npm_and_yarn": ["patch", "minor", "major"]
+  },
+  "always_ask": []
+}
 ```
 
+A dependency type left out of `allow` never merges on its own;
+`github_actions` waits for a person until the App has Workflows: write.
 Every bump type merges for Python and npm. To make major bumps wait for a
 person in every repo, change `[patch, minor, major]` to `[patch, minor]`. To
 hold back one package, add its name to `always_ask`.
 
 **How the job reads a PR.** The dependency type comes from Dependabot's branch
 name, such as `dependabot/uv/...`. The bump type comes from the
-`updated-dependencies` block in Dependabot's commit messages, such as
+`updated-dependencies` block in the message of Dependabot's commit, such as
 `update-type: version-update:semver-minor`, the same places the
-`dependabot/fetch-metadata` action reads. A grouped PR merges only if every
+`dependabot/fetch-metadata` action reads. A block in any other shape is not
+read, and the PR waits for a person. A grouped PR merges only if every
 package in it is allowed.
 
 `always_ask` and the bump limits apply only to the packages Dependabot names
