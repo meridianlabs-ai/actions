@@ -15,7 +15,9 @@ is left alone when:
   - it carries the `no-auto-merge` label;
   - anyone but Dependabot pushed to its branch, by the branch's activity
     record, or its head moved while the job read it;
-  - its base branch was changed after Dependabot opened it;
+  - its base branch was changed after Dependabot opened it, by a person or
+    by GitHub retargeting it, including just before a write: the job reads
+    the base and its events again before each approval or merge;
   - the merge would bring in any commit but its head, or the head is not a
     single commit sitting directly on the base branch: the head is the one
     commit the activity record shows a Dependabot push produced;
@@ -67,8 +69,13 @@ METADATA_RE = re.compile(r"^---\n(updated-dependencies:\n.*?)^\.\.\.$", re.M | r
 # entry, `  key: value` continues it, and the value is plain or quoted without
 # escapes. Any other line (YAML flow syntax, escapes, comments) is not read.
 METADATA_LINE_RE = re.compile(
-    r"(- |  )([a-z][a-z-]*): (?:([A-Za-z0-9][A-Za-z0-9_.:/@+~\[\]-]*)|\"([^\"\\]*)\"|'([^']*)')"
+    r"(- |  )([a-z][a-z-]*): "
+    r"(?:([A-Za-z0-9][A-Za-z0-9_.:/@+~-]*(?:\[[A-Za-z0-9_.,-]+\])?)|\"([^\"\\]*)\"|'([^']*)')"
 )
+# The issue events GitHub records when a PR's base branch changes: by a person,
+# or by GitHub when it retargets a PR whose base branch was merged and deleted.
+BASE_CHANGES = frozenset({"base_ref_changed", "automatic_base_change_succeeded"})
+BASE_CHANGED = "base branch changed after Dependabot opened the PR"
 
 log_lines: list[str] = []
 
@@ -197,8 +204,8 @@ def skip_reason(
     if not pushed_only_by_dependabot(activity, sha):
         pushers = sorted({(a.get("actor") or {}).get("login") or "unknown" for a in activity})
         return f"branch not pushed only by Dependabot (pushed by: {', '.join(pushers) or 'nobody'})"
-    if any(e["event"] == "base_ref_changed" for e in events):
-        return "base branch changed after Dependabot opened the PR"
+    if any(e["event"] in BASE_CHANGES for e in events):
+        return BASE_CHANGED
     if not commits or commits[-1]["sha"] != sha:
         return "head moved while the job read it"
     # The merge brings in every commit between the base and the head. Only the
@@ -274,6 +281,29 @@ def approve(repo: str, n: int, sha: str, live: bool) -> None:
     )
 
 
+def pr_events(repo: str, n: int) -> list[dict]:
+    return [e for page in gh_pages(f"repos/{repo}/issues/{n}/events?per_page=100") for e in page]
+
+
+def base_unchanged(repo: str, n: int, branch: str) -> bool:
+    """Read the PR's base and its events again, just before a write, and log
+    the skip when the base changed since the job checked it. GitHub's approve,
+    merge and auto-merge calls pin the head commit but not the base, so a
+    change between this read and the write, or after auto-merge is on, is
+    not caught."""
+    base = gh_json("api", f"repos/{repo}/pulls/{n}")["base"]["ref"]
+    reason = (
+        f"base changed to {base}"
+        if base != branch
+        else BASE_CHANGED
+        if any(e["event"] in BASE_CHANGES for e in pr_events(repo, n))
+        else None
+    )
+    if reason:
+        log(f"{repo}#{n} skip: {reason}")
+    return reason is None
+
+
 def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bool) -> None:
     # Read now, not from the repository's PR list: a PR closed, a label added,
     # or a base changed while the job worked through earlier PRs counts.
@@ -293,14 +323,14 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         for page in gh_pages(f"repos/{repo}/activity?ref={ref}&per_page=100")
         for a in page
     ]
-    events = [e for page in gh_pages(f"repos/{repo}/issues/{n}/events?per_page=100") for e in page]
-    reason = skip_reason(pr, commits, activity, events, reviews, policy)
+    reason = skip_reason(pr, commits, activity, pr_events(repo, n), reviews, policy)
     if reason:
         log(f"{repo}#{n} skip: {reason}")
         return
     if pr["auto_merge"]:
         log(f"{repo}#{n} act: auto-merge already on, approval only")
-        approve(repo, n, sha, live)
+        if base_unchanged(repo, n, branch):
+            approve(repo, n, sha, live)
         return
     runs = [
         r
@@ -317,7 +347,11 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         + (", already approved" if approved else "")
     )
     if not approved:
+        if not base_unchanged(repo, n, branch):
+            return
         approve(repo, n, sha, live)
+    if not base_unchanged(repo, n, branch):
+        return
     if passed:
         write(
             live,

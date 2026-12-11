@@ -8,6 +8,8 @@ Every `gh` call goes through the module's `gh()`, so the tests stand in a fake
 for it. Run with `python3 -m pytest` from the repo root.
 """
 
+import ast
+import collections
 import importlib.util
 import json
 import re
@@ -167,11 +169,14 @@ def test_updated_dependencies_quoted_values():
         "  update-type: version-update:semver-patch\n"
         "- dependency-name: setuptools-scm[toml]\n"
         "  dependency-type: direct:production\n"
+        "- dependency-name: psycopg[binary,pool]\n"
+        "  update-type: version-update:semver-patch\n"
         "...\n"
     )
     assert dm.updated_dependencies(msg) == [
         {"dependency-name": "@codemirror/view", "dependency-version": "3.21", "update-type": "version-update:semver-patch"},
         {"dependency-name": "setuptools-scm[toml]", "dependency-type": "direct:production"},
+        {"dependency-name": "psycopg[binary,pool]", "update-type": "version-update:semver-patch"},
     ]
 
 
@@ -182,6 +187,7 @@ def test_updated_dependencies_quoted_values():
         ["- {dependency-name: pandas, update-type: version-update:semver-major}"],
         ['- dependency-name: "pan\\x64as"', "  update-type: version-update:semver-patch"],
         ["- dependency-name: pandas # comment", "  update-type: version-update:semver-patch"],
+        ["- dependency-name: pandas,numpy", "  update-type: version-update:semver-patch"],
         ["- dependency-name: pandas", "  update-type: version-update:semver-patch", "  update-type: version-update:semver-major"],
         ["  dependency-name: pandas"],
         ["- update-type: version-update:semver-patch"],
@@ -345,9 +351,11 @@ def test_head_merge_commit_is_not_dependabot_s():
     assert reason == "the head commit is a merge commit"
 
 
-def test_base_changed_after_dependabot_opened_it():
-    # Dependabot built the PR on another branch; someone retargeted it.
-    events = [{"event": "labeled"}, {"event": "base_ref_changed"}]
+@pytest.mark.parametrize("event", ["base_ref_changed", "automatic_base_change_succeeded"])
+def test_base_changed_after_dependabot_opened_it(event):
+    # Dependabot built the PR on another branch; a person retargeted it, or
+    # GitHub did after that branch was merged and deleted.
+    events = [{"event": "labeled"}, {"event": event}]
     reason = skip(pr(), [commit()], [], POLICY, events=events)
     assert reason == "base branch changed after Dependabot opened the PR"
 
@@ -564,9 +572,64 @@ def test_base_changed_after_listing(fake):
     assert dm.log_lines[-1] == f"{REPO}#822 skip: base changed to release"
 
 
-def test_base_change_event_is_read(fake):
+@pytest.mark.parametrize("event", ["base_ref_changed", "automatic_base_change_succeeded"])
+def test_base_change_event_is_read(fake, event):
     f = fake(prs=[pr()])
-    f.reads[rf"repos/{REPO}/issues/\d+/events\?per_page=100"] = [[{"event": "base_ref_changed"}]]
+    f.reads[rf"repos/{REPO}/issues/\d+/events\?per_page=100"] = [[{"event": event}]]
+    assert dm.handle_repo(REPO, POLICY, live=True)
+    assert f.writes == []
+    assert dm.log_lines[-1] == f"{REPO}#822 skip: base branch changed after Dependabot opened the PR"
+
+
+def change_base_from_read(f, read, change):
+    """From the `read`-th read (1-based) of the PR, or of its events, the
+    base differs: the PR is retargeted ("ref"), or has a base-change event
+    ("event")."""
+    original, counts = f.__call__, collections.Counter()
+    pr_path, events_path = f"repos/{REPO}/pulls/822", f"repos/{REPO}/issues/822/events?per_page=100"
+
+    def gh(*args):
+        path = args[-1]
+        counts[path] += 1
+        if change == "ref" and path == pr_path and counts[path] >= read:
+            return json.dumps(pr() | {"base": {"ref": "release"}})
+        if change == "event" and path == events_path and counts[path] >= read:
+            return json.dumps([[{"event": "base_ref_changed"}]])
+        return original(*args)
+
+    dm.gh = gh
+
+
+@pytest.mark.parametrize(
+    "read, change, written, reason",
+    [
+        # Reported after the job checked the PR, before it approves.
+        (2, "event", [], "base branch changed after Dependabot opened the PR"),
+        (2, "ref", [], "base changed to release"),
+        # Reported after the approval, before the merge.
+        (3, "event", ["reviews"], "base branch changed after Dependabot opened the PR"),
+    ],
+)
+def test_base_read_again_before_each_write(fake, read, change, written, reason):
+    f = fake(prs=[pr()])
+    change_base_from_read(f, read, change)
+    assert dm.handle_repo(REPO, POLICY, live=True)
+    assert [w[3].rsplit("/", 1)[-1] for w in f.writes] == written
+    assert dm.log_lines[-1] == f"{REPO}#822 skip: {reason}"
+
+
+def test_base_read_again_before_approval_only(fake):
+    f = fake(prs=[pr(auto_merge={"merge_method": "squash"})])
+    change_base_from_read(f, 2, "event")
+    assert dm.handle_repo(REPO, POLICY, live=True)
+    assert f.writes == []
+    assert dm.log_lines[-1] == f"{REPO}#822 skip: base branch changed after Dependabot opened the PR"
+
+
+def test_already_approved_reads_base_again_before_merge(fake):
+    f = fake(prs=[pr()])
+    f.reads[rf"repos/{REPO}/pulls/\d+/reviews\?.*"] = [[review()]]
+    change_base_from_read(f, 2, "event")
     assert dm.handle_repo(REPO, POLICY, live=True)
     assert f.writes == []
     assert dm.log_lines[-1] == f"{REPO}#822 skip: base branch changed after Dependabot opened the PR"
@@ -640,12 +703,13 @@ WORKFLOW_TEXT = WORKFLOW.read_text()
 
 
 def test_workflow_runs_live():
-    assert re.search(r"^\s+run: python3 \.github/scripts/dependabot_merge\.py --live$", WORKFLOW_TEXT, re.M)
+    assert re.search(r"^\s+run: python3 -I -S \.github/scripts/dependabot_merge\.py --live$", WORKFLOW_TEXT, re.M)
 
 
 # The only actions a job that holds the App key may use: GitHub's own.
 FIRST_PARTY_ACTIONS = {"actions/checkout", "actions/create-github-app-token"}
-MERGE_COMMAND = "python3 .github/scripts/dependabot_merge.py --live"
+# -I -S: no site packages or .pth startup hooks, no PYTHON* variables.
+MERGE_COMMAND = "python3 -I -S .github/scripts/dependabot_merge.py --live"
 
 
 def test_credentialed_job_runs_only_first_party_code():
@@ -666,8 +730,18 @@ def test_credentialed_job_runs_only_first_party_code():
 
 
 def test_script_imports_only_the_standard_library():
-    imports = re.findall(r"^(?:import|from) (\w+)", SCRIPT.read_text(), re.M)
-    assert imports and set(imports) <= sys.stdlib_module_names
+    tree = ast.parse(SCRIPT.read_text())
+    imports = {
+        name.split(".")[0]
+        for node in ast.walk(tree)
+        for name in (
+            [a.name for a in node.names] if isinstance(node, ast.Import)
+            else [node.module or "."] if isinstance(node, ast.ImportFrom) and node.level == 0
+            else ["."] if isinstance(node, ast.ImportFrom)
+            else []
+        )
+    }
+    assert imports and imports <= sys.stdlib_module_names
 
 
 def test_workflow_token_has_only_the_writes_it_needs():

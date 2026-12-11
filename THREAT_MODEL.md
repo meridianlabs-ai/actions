@@ -274,11 +274,15 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   itself or through auto-merge (`tests/test_dependabot_merge.py`).
 - The Dependabot merge job acts only on a PR whose one commit, its head, was
   produced by Dependabot's push and sits directly on the base branch, and
-  whose base never changed (`tests/test_dependabot_merge.py`).
+  whose base never changed, by the base and events it reads again just
+  before each write (`tests/test_dependabot_merge.py`). GitHub's write calls
+  pin the head commit, not the base, so a base change after that read is
+  not caught.
 - The Dependabot merge job, which holds the `meridian-dependabot-merger` App
   key and token, runs only first-party code: `actions/checkout`,
   `actions/create-github-app-token`, and its script on the runner's Python
-  with the standard library. No setup action, package install or cache
+  with the standard library, with no site packages or startup hooks
+  (`python3 -I -S`). No setup action, package install or cache
   (`tests/test_dependabot_merge.py`). This supersedes the exception that let
   it install and run PyYAML and the setup actions after its move from
   `meridianlabs-ai/agents` (decision: Eric, 2026-12-09; superseded:

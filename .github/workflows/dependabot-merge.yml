@@ -20,8 +20,9 @@
 #
 # Only first-party code runs in this job, which holds the key and the token:
 # actions/checkout, actions/create-github-app-token, and the script on the
-# runner's own Python with the standard library. No setup action, package
-# install or cache (decision: Ransom, 2026-12-11; tests/test_dependabot_merge.py).
+# runner's own Python with the standard library and no site packages or
+# startup hooks (-I -S). No setup action, package install or cache
+# (decision: Ransom, 2026-12-11; tests/test_dependabot_merge.py).
 #
 # LIVE: the run step passes `--live`, so the job makes the writes above and
 # logs every decision and every write. The token below has Pull requests
@@ -72,4 +73,5 @@ jobs:
       - name: Merge
         env:
           GH_TOKEN: ${{ steps.mint.outputs.token }}
-        run: python3 .github/scripts/dependabot_merge.py --live
+        # -I -S: no site packages or .pth startup hooks, no PYTHON* variables.
+        run: python3 -I -S .github/scripts/dependabot_merge.py --live

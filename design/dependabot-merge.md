@@ -95,7 +95,12 @@ logs a failing merge call (see below).
   and only the head is shown to be Dependabot's, by the push that produced
   it. An earlier commit has only its message, which anyone can write.
 - Its base branch was changed after Dependabot opened it, by the PR's event
-  record. Dependabot built it on another branch.
+  record: by a person, or by GitHub retargeting it after its base branch was
+  merged and deleted. Dependabot built it on another branch. The job reads
+  the base and its events again just before each approval or merge.
+  GitHub's approve, merge and auto-merge calls pin the head commit but not
+  the base, so a change in the moment between that read and the write, or
+  after auto-merge is on, is not caught.
 - It closed while the job worked through earlier PRs, for example when
   Dependabot superseded it.
 - It carries the `no-auto-merge` label.
@@ -157,7 +162,8 @@ delete the App's private key or uninstall the App.
 
 **What runs with the key.** Only first-party code: `actions/checkout`,
 `actions/create-github-app-token`, and the script on the runner's own Python
-with the standard library. No setup action, package install or cache, so no
+with the standard library, run with `-I -S` so no site package or `.pth`
+startup hook loads. No setup action, package install or cache, so no
 third-party code ever runs where it could read the key or the token
 (decision: Ransom, 2026-12-11). The token action stays because the standard
 library cannot sign the App's JWT. The script reads the policy as JSON, and
@@ -207,7 +213,7 @@ wait for a person, whatever the bump (`always_ask`):
 A dependency type left out of `allow` never merges on its own;
 `github_actions` waits for a person until the App has Workflows: write.
 Every bump type merges for Python and npm. To make major bumps wait for a
-person in every repo, change `[patch, minor, major]` to `[patch, minor]`. To
+person in every repo, change `["patch", "minor", "major"]` to `["patch", "minor"]`. To
 hold back one package, add its name to `always_ask`.
 
 **How the job reads a PR.** The dependency type comes from Dependabot's branch
