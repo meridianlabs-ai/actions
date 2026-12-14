@@ -159,9 +159,11 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   update the fork's `main`. Its token has Contents and Workflows write on
   the fork. The key is a secret of the `inspect-ai-fork-sync` environment,
   which only `main` here may use, so anyone who can change `main` here can
-  run code with it. Moving the job here from the fork took the key out of
-  reach of the upstream workflows the fork merged and of the fork's
-  admins; it is only as strong as the rules on `main` here. The job trusts
+  run code with it. Moving the job here takes the key out of reach of the
+  upstream workflows the fork merged and of the fork's admins only once the
+  fork's `upstream-sync` environment is deleted and the App key it holds is
+  revoked; until then the fork's old key still works. The move is only as
+  strong as the rules on `main` here. The job trusts
   upstream's `main` (see "Upstream `main` is trusted"): whatever commit it
   fetches becomes the fork's `main`, as long as that is a fast-forward.
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted

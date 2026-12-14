@@ -87,11 +87,19 @@ def test_sync_job_is_bound_to_the_environment_and_this_repos_main():
     assert job["if"] == (
         "github.repository == 'meridianlabs-ai/actions' && github.ref == 'refs/heads/main'"
     )
+    # The concurrency group is on the guarded job only, so a refused run
+    # never displaces a pending sync on main.
+    assert "concurrency" not in workflow()
+    assert job["concurrency"] == {"group": "inspect-ai-fork-sync", "cancel-in-progress": False}
 
 
 def test_actions_are_pinned_to_commit_shas():
-    uses = re.findall(r"uses: (\S+)", WORKFLOW_TEXT)
-    assert uses and all(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", u) for u in uses)
+    # The job holds the App key, so a tag moved upstream must not change the
+    # code it runs.
+    uses = [s["uses"] for job in workflow()["jobs"].values() for s in job["steps"] if "uses" in s]
+    assert len(uses) == 2
+    for u in uses:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", u), u
 
 
 def test_key_job_runs_only_first_party_code():
@@ -102,13 +110,13 @@ def test_key_job_runs_only_first_party_code():
                     if "SYNC_APP" in json.dumps(job) or "environment" in job]
     assert credentialed == ["sync"]
     job = jobs["sync"]
-    assert set(job) == {"if", "runs-on", "timeout-minutes", "environment", "cache-mode", "steps"}
+    assert set(job) == {"if", "concurrency", "runs-on", "timeout-minutes", "environment", "cache-mode", "steps"}
     assert job["cache-mode"] == "none"
     mint, sync = job["steps"]
     assert mint["uses"].startswith("actions/create-github-app-token@")
     assert sync["name"] == SYNC_STEP_NAME and "uses" not in sync
     for line in sync["run"].strip().splitlines():
-        assert re.match(r'(git |fetched="\$\(git |echo ")', line), line
+        assert re.match(r'(git |timeout \d+m git |fetched="\$\(git |echo ")', line), line
 
 
 def test_mint_step_scopes_the_app_token_to_the_fork():
@@ -145,14 +153,19 @@ def test_sync_step_authenticates_through_step_scoped_helper():
     script = step["run"]
     assert "${{" not in script, "the script must not interpolate expressions"
     assert "x-access-token" not in script and "extraheader" not in script
-    fetches = re.findall(r"^\s*git fetch.*$", script, flags=re.MULTILINE)
+    fetches = re.findall(r"^\s*timeout \d+m git fetch.*$", script, flags=re.MULTILINE)
+    # A deadline inside the job's 15 minutes: a stalled transfer fails the
+    # step, so the job fails and `notify` reports it, instead of a job
+    # timeout that GitHub may conclude as cancelled.
     assert fetches == [
-        f"git fetch --no-tags {UPSTREAM_URL} +refs/heads/main:refs/remotes/upstream/main"
+        f"timeout 8m git fetch --no-tags {UPSTREAM_URL} +refs/heads/main:refs/remotes/upstream/main"
     ]
-    pushes = re.findall(r"^\s*git push.*$", script, flags=re.MULTILINE)
-    assert pushes == [f'git push {FORK_URL} "${{fetched}}^{{commit}}:refs/heads/main"'], (
+    pushes = re.findall(r"^\s*timeout 4m git push.*$", script, flags=re.MULTILINE)
+    assert pushes == [f'timeout 4m git push {FORK_URL} "${{fetched}}^{{commit}}:refs/heads/main"'], (
         "one plain, non-force update of the fully named ref"
     )
+    assert len(re.findall(r"\bgit (fetch|push)\b", script)) == 2
+    assert sync_job()["timeout-minutes"] > 8 + 4
 
 
 def test_slack_report_runs_only_on_failure_without_the_key():
@@ -160,8 +173,11 @@ def test_slack_report_runs_only_on_failure_without_the_key():
     assert notify["needs"] == "sync"
     assert notify["if"] == "failure()"
     assert "environment" not in notify
+    assert notify["cache-mode"] == "none"
     [step] = notify["steps"]
     assert step["uses"].startswith("slackapi/slack-github-action@")
+    # A message Slack refuses fails the job, so a lost alert shows.
+    assert step["with"]["errors"] is True
     assert "Failed" in json.loads(step["with"]["payload"].replace("\n", " "))["text"]
 
 

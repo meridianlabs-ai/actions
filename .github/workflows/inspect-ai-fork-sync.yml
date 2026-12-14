@@ -30,10 +30,6 @@ on:
     - cron: "17 * * * *"
   workflow_dispatch:
 
-concurrency:
-  group: inspect-ai-fork-sync
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
@@ -43,6 +39,11 @@ jobs:
     # the `if` refuses the job outright from any other repository, branch
     # or tag, so a stray dispatch does not reach a runner at all.
     if: github.repository == 'meridianlabs-ai/actions' && github.ref == 'refs/heads/main'
+    # On the guarded job, not the workflow: a run refused by the `if` never
+    # joins the group, so it cannot displace a pending sync on `main`.
+    concurrency:
+      group: inspect-ai-fork-sync
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: inspect-ai-fork-sync
@@ -65,7 +66,9 @@ jobs:
       # in full (a commit id or refs/...), never a short name git would
       # resolve. The fetch is not shallow, so the fork's current `main`, an
       # ancestor of upstream's, is known locally and the push sends only
-      # the new commits.
+      # the new commits. `timeout` ends a stalled fetch or push well inside
+      # the job's 15 minutes, so the job fails (and `notify` runs) rather
+      # than timing out, which GitHub may report as cancelled.
       - name: Fast-forward the fork's main
         env:
           GIT_TOKEN: ${{ steps.mint.outputs.token }}
@@ -76,10 +79,10 @@ jobs:
           GIT_CONFIG_VALUE_1: '!f() { echo username=x-access-token; echo "password=$GIT_TOKEN"; }; f'
         run: |
           git init -q
-          git fetch --no-tags https://github.com/UKGovernmentBEIS/inspect_ai.git +refs/heads/main:refs/remotes/upstream/main
+          timeout 8m git fetch --no-tags https://github.com/UKGovernmentBEIS/inspect_ai.git +refs/heads/main:refs/remotes/upstream/main
           fetched="$(git rev-parse --verify 'refs/remotes/upstream/main^{commit}')"
           echo "upstream main is $fetched"
-          git push https://github.com/meridianlabs-ai/inspect_ai.git "${fetched}^{commit}:refs/heads/main"
+          timeout 4m git push https://github.com/meridianlabs-ai/inspect_ai.git "${fetched}^{commit}:refs/heads/main"
 
   # Failures only: a successful hourly sync posts nothing.
   notify:
@@ -87,11 +90,14 @@ jobs:
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    cache-mode: none
     steps:
       - name: Report the failure to Slack
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           method: chat.postMessage
+          # Fail the job if Slack refuses the message, so a lost alert shows.
+          errors: true
           token: ${{ secrets.SLACK_BOT_TOKEN }}
           payload: |
             {
