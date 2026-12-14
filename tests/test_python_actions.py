@@ -879,9 +879,9 @@ SAVE_CHECK_JOBS = {"locked-read-write", "locked-restore-only", "locked-none"}
 
 
 def test_only_the_jobs_check_action_save_reads_can_write_the_actions_cache():
-    # The fixtures' [build-system] requires an unpinned hatchling, and their
-    # empty [tool.uv] turns the cooldown off, so a job that builds a fixture
-    # runs build code nobody reviewed. Such code can save any key in the
+    # The fixtures' [build-system] requires hatchling from PyPI (held to
+    # releases at least 7 days old), so a job that builds a fixture runs build
+    # code nobody here reviewed. Such code can save any key in the
     # branch's cache scope. So the workflow's token refuses a save, and only
     # the three jobs check-action-save reads get one that can save (so a
     # regression in setup-uv's save rule shows). Those build nothing: their
@@ -1168,8 +1168,74 @@ def test_the_self_test_checks_the_stale_lock_text_that_install_sh_matches():
 
 @pytest.mark.parametrize("fixture", ["locked-project", "stale-lock"])
 def test_the_locked_fixtures_stop_uv_at_their_own_tool_uv_table(fixture):
-    # Without it, uv applies the root [tool.uv] exclude-newer and --locked fails for the wrong reason.
+    # Keep these fixture locks independent of future changes to the root's cooldown.
     assert "uv" in tomllib.loads((FIXTURES / fixture / "pyproject.toml").read_text())["tool"]
+
+
+def backend_is_pinned(data: dict) -> bool:
+    """Whether a hatchling.build backend is pinned with == in [build-system] requires.
+
+    The fixtures all use hatchling; a pin on any other backend is not recognised.
+    """
+    if data["build-system"].get("build-backend") != "hatchling.build":
+        return False
+    return any(re.fullmatch(r"hatchling\s*==\s*[0-9][0-9A-Za-z.]*", r.strip(), re.IGNORECASE) for r in data["build-system"]["requires"])
+
+
+def build_cooldown_problem(pyproject: Path, root_cooldown: str) -> str | None:
+    """Say why a fixture's build is not held to the cooldown, or None if it is.
+
+    It passes if its own [tool.uv] sets the root's exclude-newer, or if its
+    build backend is pinned with ==.
+    """
+    data = tomllib.loads(pyproject.read_text())
+    if root_cooldown and data.get("tool", {}).get("uv", {}).get("exclude-newer") == root_cooldown:
+        return None
+    if backend_is_pinned(data):
+        return None
+    backend = data["build-system"].get("build-backend")
+    if backend != "hatchling.build":
+        return f"{pyproject}: set exclude-newer = {root_cooldown!r} in its [tool.uv]; a pin is recognised only for hatchling.build, not {backend!r}"
+    return f"{pyproject}: set exclude-newer = {root_cooldown!r} in its [tool.uv] or pin hatchling with =="
+
+
+ROOT_COOLDOWN = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]["exclude-newer"]
+BUILT_FIXTURES = sorted(p for p in FIXTURES.rglob("pyproject.toml") if "build-system" in tomllib.loads(p.read_text()))
+
+
+@pytest.mark.parametrize("pyproject", BUILT_FIXTURES, ids=lambda p: str(p.parent.relative_to(FIXTURES)))
+def test_every_built_fixture_holds_its_build_to_the_cooldown(pyproject):
+    assert build_cooldown_problem(pyproject, ROOT_COOLDOWN) is None
+
+
+def test_local_pkg_pins_its_build_backend():
+    # The self-test builds local-pkg unlocked, where install.sh ignores uv
+    # settings and turns the cooldown off, so only a pin holds its build. Add
+    # any other fixture the self-test builds that way here.
+    local_pkg = FIXTURES / "local-pkg" / "pyproject.toml"
+    assert local_pkg in BUILT_FIXTURES
+    assert backend_is_pinned(tomllib.loads(local_pkg.read_text()))
+
+
+BUILD_SYSTEM = '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+
+
+@pytest.mark.parametrize(
+    "build_system",
+    [BUILD_SYSTEM, '[build-system]\nrequires = ["setuptools==80.9.0"]\nbuild-backend = "setuptools.build_meta"\n'],
+    ids=["unpinned", "pin-on-another-backend"],
+)
+def test_the_cooldown_check_refuses_a_fixture_with_neither(tmp_path, build_system):
+    (tmp_path / "pyproject.toml").write_text(f"{build_system}[tool.uv]\n")
+    assert build_cooldown_problem(tmp_path / "pyproject.toml", "7 days")
+
+
+def test_a_pin_is_recognised_in_any_case_and_spacing():
+    assert backend_is_pinned(tomllib.loads(BUILD_SYSTEM.replace('"hatchling"', '"Hatchling == 1.33.0"')))
+
+
+def test_an_own_cooldown_is_not_a_pin():
+    assert not backend_is_pinned(tomllib.loads(f'{BUILD_SYSTEM}[tool.uv]\nexclude-newer = "7 days"\n'))
 
 
 def test_the_check_inputs_step_passes_project_uv_settings_unchanged():
