@@ -152,6 +152,18 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   bypass the approval rule too (decision: Ransom, 2026-12-11). Its
   rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
+- **The inspect_ai fork sync's key is as safe as `main` here.** The
+  sync job (`inspect-ai-fork-sync.yml`) holds the key of the GitHub App
+  `meridian-inspect-sync`, which is installed only on the fork
+  meridianlabs-ai/inspect_ai and is the one actor the fork's ruleset lets
+  update the fork's `main`. Its token has Contents and Workflows write on
+  the fork. The key is a secret of the `inspect-ai-fork-sync` environment,
+  which only `main` here may use, so anyone who can change `main` here can
+  run code with it. Moving the job here from the fork took the key out of
+  reach of the upstream workflows the fork merged and of the fork's
+  admins; it is only as strong as the rules on `main` here. The job trusts
+  upstream's `main` (see "Upstream `main` is trusted"): whatever commit it
+  fetches becomes the fork's `main`, as long as that is a fast-forward.
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
   code never holds `id-token: write`.** The App is installed only on the
   repositories Claude Security scans, because its hosted scanner needs the
@@ -313,6 +325,19 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   it install and run PyYAML and the setup actions after its move from
   `meridianlabs-ai/agents` (decision: Eric, 2026-12-09; superseded:
   Ransom, 2026-12-11).
+- The inspect_ai fork sync's App key is a secret of the
+  `inspect-ai-fork-sync` environment, which only `main` may use, and the
+  sync job refuses to start in any other repository or on any other ref.
+  That job runs only first-party code: `actions/create-github-app-token`
+  and git in plain shell, with no checkout, setup action, package install
+  or cache. The token is minted for the fork alone with Contents and
+  Workflows write, and git reads it only through a step-scoped credential
+  helper keyed to the server URL. The job only fast-forwards the fork's
+  `main` to the commit it fetched from upstream's `main`: the push is never
+  forced and nothing is merged, so a fork `main` with a commit upstream
+  lacks fails the run. Its Slack report runs in a separate job without the
+  key (`tests/test_inspect_ai_fork_sync.py`; the environment's branch
+  policy is a repository setting).
 
 ## By design, not a finding
 

@@ -1,0 +1,129 @@
+# Hourly fast-forward of the meridianlabs-ai/inspect_ai fork's `main` to
+# UKGovernmentBEIS/inspect_ai `main`, so the fork stays a pure mirror of
+# upstream. Moved here from the fork's own `sync-upstream.yml` (decision:
+# Ransom, 2026-12-14), which also merged upstream into the fork's `meridian`
+# branch; this job updates `main` only.
+#
+# Fast-forward only: the push is a plain, non-force update of
+# `refs/heads/main` to the exact commit fetched from upstream. If the fork's
+# `main` has a commit upstream lacks, git rejects the push and the run fails;
+# nothing merges and nothing is forced.
+#
+# Identity: the GitHub App `meridian-inspect-sync` (Contents write, Workflows
+# write), installed only on the fork and the only actor the fork's ruleset
+# lets update `main`. Its key is a secret of the `inspect-ai-fork-sync`
+# environment, which only `main` here may use; the job's `if` also refuses
+# any other repository or ref before a runner starts. The token is minted
+# per run for the fork alone and revoked when the job ends. Nothing falls
+# back to another identity: if the mint fails, the run fails. The key is
+# only as safe as `main` here, so whoever can change `main` can use it.
+#
+# Only first-party code runs in the job that holds the key:
+# actions/create-github-app-token and git in plain shell. No checkout,
+# setup action, package install or cache. The Slack report runs in its own
+# job, which holds no key (tests/test_inspect_ai_fork_sync.py).
+
+name: Inspect AI Fork Sync
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: inspect-ai-fork-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    # The environment's branch policy already restricts the key to `main`;
+    # the `if` refuses the job outright from any other repository, branch
+    # or tag, so a stray dispatch does not reach a runner at all.
+    if: github.repository == 'meridianlabs-ai/actions' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: inspect-ai-fork-sync
+    cache-mode: none
+    steps:
+      - name: Mint the sync App's token
+        id: mint
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+          owner: meridianlabs-ai
+          repositories: inspect_ai
+          permission-contents: write
+          permission-workflows: write
+
+      # The App token reaches git only through this step's credential helper,
+      # keyed to github.server_url so no other host is ever answered with it;
+      # nothing is written to .git/config or a remote URL. Every ref is named
+      # in full (a commit id or refs/...), never a short name git would
+      # resolve. The fetch is not shallow, so the fork's current `main`, an
+      # ancestor of upstream's, is known locally and the push sends only
+      # the new commits.
+      - name: Fast-forward the fork's main
+        env:
+          GIT_TOKEN: ${{ steps.mint.outputs.token }}
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ""
+          GIT_CONFIG_KEY_1: credential.${{ github.server_url }}.helper
+          GIT_CONFIG_VALUE_1: '!f() { echo username=x-access-token; echo "password=$GIT_TOKEN"; }; f'
+        run: |
+          git init -q
+          git fetch --no-tags https://github.com/UKGovernmentBEIS/inspect_ai.git +refs/heads/main:refs/remotes/upstream/main
+          fetched="$(git rev-parse --verify 'refs/remotes/upstream/main^{commit}')"
+          echo "upstream main is $fetched"
+          git push https://github.com/meridianlabs-ai/inspect_ai.git "${fetched}^{commit}:refs/heads/main"
+
+  # Failures only: a successful hourly sync posts nothing.
+  notify:
+    needs: sync
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Report the failure to Slack
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload: |
+            {
+              "channel": "${{ secrets.SLACK_CHANNEL_ID }}",
+              "text": "🚨 Inspect AI Fork Sync Failed",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "🚨 Inspect AI Fork Sync Failed"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Trigger:*\n${{ github.event_name }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Workflow:*\n<https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
+                    }
+                  ]
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "The fork's `main` was not fast-forwarded to upstream `main`. The run log says why: a diverged fork `main` is rejected, not forced."
+                  }
+                }
+              ]
+            }
