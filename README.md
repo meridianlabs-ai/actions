@@ -99,7 +99,7 @@ Every hour at :17, fast-forwards `main` of the fork meridianlabs-ai/inspect_ai t
 - **Design**: [design/inspect-ai-fork.md](design/inspect-ai-fork.md)
 - Pushes as the GitHub App `meridian-inspect-sync`, installed only on the fork. The job runs only on `main` of this repository, in the `inspect-ai-fork-sync` environment, which holds the App key (secret `SYNC_APP_PRIVATE_KEY`) and its ID (variable `SYNC_APP_ID`).
 - Never merges or forces. If the fork's `main` has a commit upstream lacks, the push is rejected and the run fails.
-- A failed run posts to Slack. A successful run posts nothing.
+- A failed or cancelled run posts to Slack. A successful run posts nothing.
 
 ### Inspect AI Scheduled Tests
 

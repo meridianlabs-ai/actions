@@ -116,7 +116,7 @@ def test_key_job_runs_only_first_party_code():
     assert mint["uses"].startswith("actions/create-github-app-token@")
     assert sync["name"] == SYNC_STEP_NAME and "uses" not in sync
     for line in sync["run"].strip().splitlines():
-        assert re.match(r'(git |timeout \d+m git |fetched="\$\(git |echo ")', line), line
+        assert re.match(r'(git |fetched="\$\(git |echo ")', line), line
 
 
 def test_mint_step_scopes_the_app_token_to_the_fork():
@@ -153,32 +153,36 @@ def test_sync_step_authenticates_through_step_scoped_helper():
     script = step["run"]
     assert "${{" not in script, "the script must not interpolate expressions"
     assert "x-access-token" not in script and "extraheader" not in script
-    fetches = re.findall(r"^\s*timeout \d+m git fetch.*$", script, flags=re.MULTILINE)
-    # A deadline inside the job's 15 minutes: a stalled transfer fails the
-    # step, so the job fails and `notify` reports it, instead of a job
-    # timeout that GitHub may conclude as cancelled.
+    fetches = re.findall(r"^\s*git fetch.*$", script, flags=re.MULTILINE)
     assert fetches == [
-        f"timeout 8m git fetch --no-tags {UPSTREAM_URL} +refs/heads/main:refs/remotes/upstream/main"
+        f"git fetch --no-tags {UPSTREAM_URL} +refs/heads/main:refs/remotes/upstream/main"
     ]
-    pushes = re.findall(r"^\s*timeout 4m git push.*$", script, flags=re.MULTILINE)
-    assert pushes == [f'timeout 4m git push {FORK_URL} "${{fetched}}^{{commit}}:refs/heads/main"'], (
+    pushes = re.findall(r"^\s*git push.*$", script, flags=re.MULTILINE)
+    assert pushes == [f'git push {FORK_URL} "${{fetched}}^{{commit}}:refs/heads/main"'], (
         "one plain, non-force update of the fully named ref"
     )
     assert len(re.findall(r"\bgit (fetch|push)\b", script)) == 2
-    assert sync_job()["timeout-minutes"] > 8 + 4
 
 
-def test_slack_report_runs_only_on_failure_without_the_key():
+def test_slack_report_runs_on_a_failed_or_cancelled_sync_without_the_key():
     notify = workflow()["jobs"]["notify"]
     assert notify["needs"] == "sync"
-    assert notify["if"] == "failure()"
+    # A sync that hits its job timeout can end as cancelled, which
+    # `failure()` misses; a skipped sync (a refused ref) posts nothing.
+    assert notify["if"] == (
+        "always() && contains(fromJSON('[\"failure\",\"cancelled\"]'), needs.sync.result)"
+    )
     assert "environment" not in notify
     assert notify["cache-mode"] == "none"
     [step] = notify["steps"]
     assert step["uses"].startswith("slackapi/slack-github-action@")
     # A message Slack refuses fails the job, so a lost alert shows.
     assert step["with"]["errors"] is True
-    assert "Failed" in json.loads(step["with"]["payload"].replace("\n", " "))["text"]
+    payload = json.loads(step["with"]["payload"].replace("\n", " "))
+    assert "Failed" in payload["text"]
+    # A push cut off mid-way can still have moved the fork, so the alert
+    # reports the run, not the fork's state.
+    assert "not fast-forwarded" not in json.dumps(payload)
 
 
 # --- credential helper -----------------------------------------------------

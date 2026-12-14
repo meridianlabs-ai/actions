@@ -155,9 +155,10 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 - **The inspect_ai fork sync's key is as safe as `main` here.** The
   sync job (`inspect-ai-fork-sync.yml`) holds the key of the GitHub App
   `meridian-inspect-sync`, which is installed only on the fork
-  meridianlabs-ai/inspect_ai and is the one actor the fork's ruleset lets
-  update the fork's `main`. Its token has Contents and Workflows write on
-  the fork. The key is a secret of the `inspect-ai-fork-sync` environment,
+  meridianlabs-ai/inspect_ai. Once the fork's cutover narrows its
+  rulesets, the App is the one actor they let update the fork's `main`;
+  until then the fork's admins can bypass them too. Its token has
+  Contents and Workflows write on the fork. The key is a secret of the `inspect-ai-fork-sync` environment,
   which only `main` here may use, so anyone who can change `main` here can
   run code with it. Moving the job here takes the key out of reach of the
   upstream workflows the fork merged and of the fork's admins only once the

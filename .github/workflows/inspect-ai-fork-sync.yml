@@ -10,8 +10,9 @@
 # nothing merges and nothing is forced.
 #
 # Identity: the GitHub App `meridian-inspect-sync` (Contents write, Workflows
-# write), installed only on the fork and the only actor the fork's ruleset
-# lets update `main`. Its key is a secret of the `inspect-ai-fork-sync`
+# write), installed only on the fork. Once the fork's cutover narrows its
+# rulesets, it is the only actor they let update `main`; until then the
+# fork's admins can bypass them too. Its key is a secret of the `inspect-ai-fork-sync`
 # environment, which only `main` here may use; the job's `if` also refuses
 # any other repository or ref before a runner starts. The token is minted
 # per run for the fork alone and revoked when the job ends. Nothing falls
@@ -66,9 +67,7 @@ jobs:
       # in full (a commit id or refs/...), never a short name git would
       # resolve. The fetch is not shallow, so the fork's current `main`, an
       # ancestor of upstream's, is known locally and the push sends only
-      # the new commits. `timeout` ends a stalled fetch or push well inside
-      # the job's 15 minutes, so the job fails (and `notify` runs) rather
-      # than timing out, which GitHub may report as cancelled.
+      # the new commits.
       - name: Fast-forward the fork's main
         env:
           GIT_TOKEN: ${{ steps.mint.outputs.token }}
@@ -79,15 +78,17 @@ jobs:
           GIT_CONFIG_VALUE_1: '!f() { echo username=x-access-token; echo "password=$GIT_TOKEN"; }; f'
         run: |
           git init -q
-          timeout 8m git fetch --no-tags https://github.com/UKGovernmentBEIS/inspect_ai.git +refs/heads/main:refs/remotes/upstream/main
+          git fetch --no-tags https://github.com/UKGovernmentBEIS/inspect_ai.git +refs/heads/main:refs/remotes/upstream/main
           fetched="$(git rev-parse --verify 'refs/remotes/upstream/main^{commit}')"
           echo "upstream main is $fetched"
-          timeout 4m git push https://github.com/meridianlabs-ai/inspect_ai.git "${fetched}^{commit}:refs/heads/main"
+          git push https://github.com/meridianlabs-ai/inspect_ai.git "${fetched}^{commit}:refs/heads/main"
 
-  # Failures only: a successful hourly sync posts nothing.
+  # A failed or cancelled sync posts; a successful or skipped one does not.
+  # A sync that hits its timeout can end as cancelled, not failed, so
+  # `failure()` alone would miss it. Cancelling a run by hand posts too.
   notify:
     needs: sync
-    if: failure()
+    if: always() && contains(fromJSON('["failure","cancelled"]'), needs.sync.result)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     cache-mode: none
@@ -128,7 +129,7 @@ jobs:
                   "type": "section",
                   "text": {
                     "type": "mrkdwn",
-                    "text": "The fork's `main` was not fast-forwarded to upstream `main`. The run log says why: a diverged fork `main` is rejected, not forced."
+                    "text": "The run failed or was cancelled. Its log says why."
                   }
                 }
               ]
