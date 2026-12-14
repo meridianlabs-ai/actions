@@ -85,10 +85,9 @@ the running commit; those findings don't count against a change. Neither does
   that runs an agent or third-party code; such a job gets the job token and
   nothing else, and its writes land in a separate job from what it
   produced. Mint the narrowest token for a write, in the job that writes;
-  every App token step names its permissions (`permission-*`). One
-  exception: the
-  Dependabot merge job installs and runs PyYAML from `uv.lock` in the job
-  that holds its App key (see `THREAT_MODEL.md`).
+  every App token step names its permissions (`permission-*`). The
+  Dependabot merge job holds its App key and runs only first-party actions
+  and the standard library (see `THREAT_MODEL.md`).
 
 These rules hold as well. Review checks them; no test checks them in every
 workflow.
@@ -96,7 +95,8 @@ workflow.
 - A GitHub App's token is minted by its job's first step, for only the
   repositories the job uses (`owner` and `repositories`; by default the
   job's own), and later steps read it only from that step's
-  `outputs.token`.
+  `outputs.token`. The Dependabot merge job mints it after its checkout,
+  just before the one step that uses it (decision: Ransom, 2026-12-11).
 - A step that fetches or pushes authenticates through a step-scoped
   credential helper defined in that step's `GIT_CONFIG_*` env, reading the
   token from `GIT_TOKEN`, under the key

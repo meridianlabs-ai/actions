@@ -45,11 +45,16 @@ def step(workflow: Path = WORKFLOWS[0]) -> dict:
 # --- Wiring -----------------------------------------------------------------------
 
 
+def without_target(s: dict) -> dict:
+    return {**s, "env": {k: v for k, v in s["env"].items() if k != "TARGET_BRANCH"}}
+
+
 def test_both_workflows_run_the_same_step_right_after_release_please():
+    # Only the target branch differs: the VS Code workflow releases from the default branch its Release branch step checked.
     for workflow in WORKFLOWS:
         names = [s.get("id") or s.get("name") for s in steps(workflow)]
         assert names.index(NAME) == names.index("release") + 1, workflow
-        assert step(workflow) == step(), workflow
+        assert without_target(step(workflow)) == without_target(step()), workflow
 
 
 def test_step_uses_the_app_token_and_release_pleases_target_branch():
