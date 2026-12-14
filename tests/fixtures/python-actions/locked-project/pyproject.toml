@@ -2,7 +2,7 @@
 name = "ipd-fixture"
 version = "0.0.1"
 description = "Fixture project for the install-python-dependencies self-test."
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = ["six==1.16.0"]
 
 [project.optional-dependencies]
