@@ -1,14 +1,13 @@
 # The inspect_ai fork
 
-How Meridian's fork of inspect_ai, `meridianlabs-ai/inspect_ai`, is laid
-out and kept in sync. This file moved here from the archived
-`meridianlabs-ai/agents`.
+Meridian's fork of inspect_ai, `meridianlabs-ai/inspect_ai`, exists so
+Claude Security can scan inspect_ai. The scanner needs the Claude GitHub
+App, which Meridian can install only on repositories in its own
+organization, so it scans the fork instead of `UKGovernmentBEIS/inspect_ai`.
 
-A change to inspect_ai itself goes on a work branch pushed to the fork,
-with its PR opened upstream in `UKGovernmentBEIS/inspect_ai`. Meridian
-cannot add workflows or secrets upstream, and any file added to the fork
-would make it diverge from upstream, so the sync runs in this repository.
-A change to the sync workflow or its test is a PR here.
+The fork is a mirror of upstream, so no file may be added to it. Its sync
+runs in this repository, and a change to the sync workflow or its test is
+a PR here.
 
 ## Branch layout: `main` only
 
@@ -19,8 +18,6 @@ bypass both sync rulesets.
 
 The fork has one long-lived branch, `main`, its default branch. It is a
 byte-pristine mirror of upstream `main` and carries no Meridian files.
-Work branches are cut from it, so their diff against it is what upstream
-sees.
 
 ## Keeping the fork in sync
 
