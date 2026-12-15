@@ -131,7 +131,8 @@ def test_mint_step_scopes_the_app_token_to_the_fork():
         "permission-workflows": "write",
     }
     # A failed mint fails the run: no `continue-on-error`, no `if`, and the
-    # token is revoked when the job ends (`skip-token-revoke` unset).
+    # action attempts to revoke the token in its post-job cleanup
+    # (`skip-token-revoke` unset).
     assert set(mint) == {"name", "id", "uses", "with"}
 
 
@@ -199,7 +200,9 @@ def helper_env(tmp_path):
     """The sync step's environment as the runner sets it, with an isolated
     HOME and a global config whose own helper must be ignored."""
     global_config = tmp_path / "gitconfig"
-    global_config.write_text("[credential]\n\thelper = !echo username=wrong; echo password=wrong\n")
+    # Quoted: an unquoted `;` starts a git config comment, which would drop
+    # the password and let the helper lose without the reset.
+    global_config.write_text('[credential]\n\thelper = "!echo username=wrong; echo password=wrong"\n')
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path),

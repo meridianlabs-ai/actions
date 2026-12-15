@@ -166,7 +166,10 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   run code with it. Moving the job here takes the key out of reach of the
   upstream workflows the fork merged and of the fork's admins only once the
   fork's `upstream-sync` environment is deleted and the App key it holds is
-  revoked; until then the fork's old key still works. The move is only as
+  revoked; until then the fork's old key still works. Deleting the key
+  stops new tokens only: an installation token the old workflow minted
+  before then can still act as the App until it is revoked or expires,
+  one hour after minting. The move is only as
   strong as the rules on `main` here. The job trusts
   upstream's `main` (see "Upstream `main` is trusted"): whatever commit it
   fetches becomes the fork's `main`, as long as that is a fast-forward.

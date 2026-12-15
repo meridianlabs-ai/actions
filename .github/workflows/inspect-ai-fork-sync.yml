@@ -88,11 +88,11 @@ jobs:
           echo "upstream main is $fetched"
           git push https://github.com/meridianlabs-ai/inspect_ai.git "${fetched}^{commit}:refs/heads/main"
 
-  # A failed or cancelled sync posts; a successful or skipped one does not.
-  # A sync that hits its timeout can end as cancelled, not failed, so
-  # `failure()` alone would miss it. A run cancelled by hand posts too. A
-  # force-cancel stops the whole run, this job included, so it posts
-  # nothing.
+  # Posts when GitHub runs it after a failed or cancelled sync; a
+  # successful or skipped sync posts nothing. A sync that hits its timeout
+  # can end as cancelled, not failed, so `failure()` alone would miss it. A
+  # cancellation can stop this job before it starts, and a force-cancel can
+  # prevent delivery, so a cancelled run may post nothing.
   notify:
     needs: sync
     if: always() && contains(fromJSON('["failure","cancelled"]'), needs.sync.result)
