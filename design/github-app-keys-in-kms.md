@@ -44,7 +44,8 @@ Goals:
 
 - No readable copy of either App's private key exists; signing with it goes
   through KMS.
-- Each job keeps the token, gate and first-party code it has today.
+- Each job keeps the token and gate it has today, and the first-party
+  rule, which now admits the runner's AWS CLI.
 
 Non-goals:
 
@@ -128,10 +129,11 @@ Guarantees:
   the only early end. A final step attempts it whenever it receives a
   token, whether the job's work succeeded, failed or was cancelled, as long
   as the runner still runs it, as the action's post step does today; a
-  failed attempt logs a warning and does not change the job's result. A
-  job forcibly terminated before that step, or a token whose issue
-  response was lost or whose output was not written, leaves the token
-  valid until its hour is up.
+  failed attempt logs a warning and does not change the job's result.
+  Whenever that revocation does not finish (a failed attempt, a job
+  cancelled, timed out or forcibly terminated before it completes, or a
+  token whose issue response was lost or whose output was not written),
+  the token stays valid until its hour is up.
 - **Minting failure is loud and has no fallback.** Any failing call while
   minting (OIDC, STS, KMS, GitHub) fails the job with the call and status
   in the log and no token, JWT or credential in it. Nothing falls back to
@@ -151,9 +153,9 @@ names, and keep their own App ID variable, repositories and permissions.
 
 ## Compatibility and migration
 
-The two jobs' steps and permissions change; their triggers, configuration
-and what a successful run does do not. Neither job is reusable, so no other
-repository is affected. Both jobs now depend on AWS and the runner's AWS
+The two jobs' steps, permissions and environment settings change; their
+triggers and what a successful run does do not. Neither job is reusable, so
+no caller workflow needs updating. Both jobs now depend on AWS and the runner's AWS
 CLI: when either is unavailable, minting fails, so the Dependabot job merges
 nothing across its installation and the fork's `main` waits for the next
 successful sync. The repository's rules and docs that name the key or the token
@@ -188,9 +190,9 @@ action change with the code, as listed in rollout step 2.
   AWS rejects a token whose `sub` differs from the configured value, so a
   change to the repository's OIDC subject template that changes `sub` fails
   closed. Before deleting or recreating either environment, suspend its
-  role's trust and wait until the suspension has taken effect; if a job
-  could have assumed the role in between, revoke the sessions issued then.
-  The trust comes back only under the restore condition below, with the
+  role's trust and wait until the suspension has taken effect, so the
+  environment never exists without its gate while AWS trusts it. The
+  trust comes back only under the restore condition below, with the
   `main`-only policy verified again.
 - **Ending access.** There are two ways to stop signing. Either suspend the
   role's trust, so no new session starts, and once that has taken effect
@@ -199,10 +201,15 @@ action change with the code, as listed in rollout step 2.
   stops every signature once it takes effect.
 - **Restoring signing.** Whether after an incident or an environment
   replacement, the role may sign again, even with a replacement key, only
-  once: no run that could misuse it can start again, including a re-run of
-  an earlier run, which uses that run's original commit; every affected
-  job has ended and its OIDC token has expired; and every AWS session from
-  the period has expired or been revoked.
+  once:
+  - no run that could misuse it can start again. A re-run uses its
+    original commit and still passes the `main`-only gate, so the cause is
+    fixed on `main` and every run of an affected commit is deleted (a
+    deleted run cannot be re-run) or past GitHub's 30-day re-run window;
+  - AWS no longer accepts any affected job's OIDC token: the job has ended
+    and the token's `exp`, plus the five minutes AWS allows for clock skew,
+    has passed;
+  - every AWS session from the period has expired or been revoked.
 - **What outlives a cutoff.** None of the above ends what was already
   issued. GitHub accepts a JWT with a valid signature, the App as issuer,
   and time claims whose `exp` is at most ten minutes ahead when it is
@@ -239,10 +246,12 @@ runs from `main` here and the fork's cutover has deleted its `upstream-sync`
 environment and the old sync key.
 
 1. **AWS.** Verify that the job's environment admits only `main`. An App
-   owner lists the App's existing keys by fingerprint, with what uses each
-   (the job's environment secret, a backup, and for the sync App the fork's
-   outgoing sync until its cutover), and generates a new private key. aws-config imports it
-   into the job's KMS key and builds the role. The base64 SHA-256 of the
+   owner lists the App's existing keys by fingerprint, with what uses each:
+   the key in the job's environment secret, kept as the rollback key
+   through step 2, and any backup of it. (For the sync App the fork's own
+   key is already gone: its cutover comes first.) The owner then generates
+   a new private key; aws-config imports it into the job's KMS key and
+   builds the role. The base64 SHA-256 of the
    KMS key's DER public key (`GetPublicKey`) must equal the new key's
    fingerprint in the App's settings. Then every recoverable copy of the
    new key outside KMS is deleted: the downloaded PEM and every file made
@@ -253,7 +262,8 @@ environment and the old sync key.
    names the key or the token action: `tests/test_repository.py`'s
    App-token check; `AGENTS.md`, its rules that a job's App token is
    minted by its first step and that an OIDC trust pins its workflow;
-   `THREAT_MODEL.md`, the job's key guarantees and the list of jobs holding
+   `THREAT_MODEL.md`, the job's key guarantees, its list of first-party
+   code (now with the runner's AWS CLI) and the list of jobs holding
    `id-token: write`; `README.md`, whose fork sync entry names its key
    secret; and the job's design doc (`design/dependabot-merge.md` or
    `design/inspect-ai-fork.md`). Set the environment's two variables,
