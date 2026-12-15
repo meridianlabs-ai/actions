@@ -75,8 +75,6 @@ Non-goals:
   once, as a PEM; it keeps only the public half and shows its fingerprint,
   the base64 SHA-256 of the DER public key, in the App's settings. An App
   may hold several keys at once, and App owners can add one at any time.
-  GitHub accepts a JWT whose `exp` is at most ten minutes ahead when it is
-  presented.
 
 ## Design
 
@@ -99,25 +97,19 @@ admins:
 
 ### The minting script
 
-`.github/scripts/mint_app_token.py` replaces `create-github-app-token` in
-both jobs, run like `dependabot_merge.py`: `python3 -I -S`, standard library
-only. It takes the owner, repositories and permissions from the workflow
-step, and supports exactly the two grants the jobs use today: Metadata
-read, Pull requests write and Contents write across the Dependabot App's
-whole installation, and Contents write and Workflows write on
-`meridianlabs-ai/inspect_ai` alone for the sync App. It refuses any other
-request.
-
-The script requests the job's OIDC token with audience `sts.amazonaws.com`,
-the audience the role trusts, and assumes the role itself with
-`aws sts assume-role-with-web-identity` through the runner's AWS CLI. It
-has `aws kms sign` sign the RS256 JWT: it hashes the JWT's signing input
-once with SHA-256 and KMS signs that digest (`MessageType DIGEST`,
-`RSASSA_PKCS1_V1_5_SHA_256`), in the region named by the key's ARN. It then
-exchanges the JWT for an installation token and writes the token as a
-masked step output. Role assumption through the runner's AWS CLI, not
-`aws-actions/configure-aws-credentials`, keeps these jobs to first-party
-code (decision: Ransom, 2026-12-15).
+`.github/scripts/mint_app_token.py`, run as `python3 -I -S` with the
+standard library only, replaces `create-github-app-token` in both jobs and
+supports exactly the two grants they use today: Metadata read, Pull requests
+write and Contents write across the Dependabot App's whole installation, and
+Contents write and Workflows write on `meridianlabs-ai/inspect_ai` alone for
+the sync App; it refuses any other request. It fetches the job's OIDC token
+for audience `sts.amazonaws.com`, assumes the role with the runner's AWS CLI
+(`aws sts assume-role-with-web-identity`) rather than
+`aws-actions/configure-aws-credentials` (decision: Ransom, 2026-12-15, to
+keep the first-party rule), has `aws kms sign` sign the SHA-256 digest of
+the JWT's signing input (`MessageType DIGEST`, `RSASSA_PKCS1_V1_5_SHA_256`,
+in the region named by the key's ARN), and exchanges the signed JWT for an
+installation token.
 
 Guarantees:
 
@@ -134,11 +126,12 @@ Guarantees:
   GitHub fixes an installation token's lifetime at one hour and its token
   endpoint takes no expiry, so revocation (`DELETE /installation/token`) is
   the only early end. A final step attempts it whenever it receives a
-  token, whether the job's work succeeded or failed; as with the action, a
+  token, whether the job's work succeeded, failed or was cancelled, as long
+  as the runner still runs it, as the action's post step does today; a
   failed attempt logs a warning and does not change the job's result. A
-  cancelled job can end before that step, and a token whose issue response
-  was lost or whose output was not written never reaches it: such a token
-  stays valid until its hour is up.
+  job forcibly terminated before that step, or a token whose issue
+  response was lost or whose output was not written, leaves the token
+  valid until its hour is up.
 - **Minting failure is loud and has no fallback.** Any failing call while
   minting (OIDC, STS, KMS, GitHub) fails the job with the call and status
   in the log and no token, JWT or credential in it. Nothing falls back to
@@ -158,9 +151,12 @@ names, and keep their own App ID variable, repositories and permissions.
 
 ## Compatibility and migration
 
-The two jobs' steps and permissions change; their triggers, tokens and
-results do not. Neither job is reusable, so no other repository is
-affected. The repository's rules and docs that name the key or the token
+The two jobs' steps and permissions change; their triggers, configuration
+and what a successful run does do not. Neither job is reusable, so no other
+repository is affected. Both jobs now depend on AWS and the runner's AWS
+CLI: when either is unavailable, minting fails, so the Dependabot job merges
+nothing across its installation and the fork's `main` waits for the next
+successful sync. The repository's rules and docs that name the key or the token
 action change with the code, as listed in rollout step 2.
 
 ## Security
@@ -188,28 +184,37 @@ action change with the code, as listed in rollout step 2.
   role, and they are a separate group from GitHub admins.
 - **Environments and the trust.** The subject names the environment, not
   the branch, so the trust is only as narrow as the environment's
-  `main`-only policy. Trust is granted, or restored, only once that policy
-  is verified. Before deleting or recreating either environment, suspend
-  its role's trust and wait until the suspension has taken effect. If a
-  job could have assumed the role in between, revoke the sessions issued
-  then. Restore the trust once the policy is back and every job admitted
-  without it has ended and its OIDC token has expired. A change to the
-  repository's OIDC subject template changes `sub` and fails closed.
-- **Ending access.** Suspending the role's trust stops new sessions once it
-  takes effect; revoking the role's outstanding sessions, or disabling the
-  KMS key, stops signing once that takes effect. Before the role may sign
-  again, even with a replacement key, every session from the incident must
-  have expired or been revoked. None of these ends what was already
-  issued. A KMS signature carries no signing time, and GitHub checks only
-  that a JWT's `exp` is at most ten minutes ahead when it is presented, so
-  JWTs signed while access lasted can be exchanged afterwards with no
-  deadline measured from the cutoff. Only deleting the App's key at GitHub
-  stops those exchanges. A replacement App key needs a new KMS key, since
-  an asymmetric KMS key takes back only its original material, with the
-  role's grant and `APP_SIGNING_KEY_ARN` moved to it. Installation tokens
-  already issued last until revoked or until their hour is up. So a leaked
-  installation token needs no key rotation, while suspected misuse of the
-  signing access does.
+  `main`-only policy, and it is granted only once that policy is verified.
+  AWS rejects a token whose `sub` differs from the configured value, so a
+  change to the repository's OIDC subject template that changes `sub` fails
+  closed. Before deleting or recreating either environment, suspend its
+  role's trust and wait until the suspension has taken effect; if a job
+  could have assumed the role in between, revoke the sessions issued then.
+  The trust comes back only under the restore condition below, with the
+  `main`-only policy verified again.
+- **Ending access.** There are two ways to stop signing. Either suspend the
+  role's trust, so no new session starts, and once that has taken effect
+  revoke the role's outstanding sessions, keeping that revocation in force
+  until those sessions would have expired; or disable the KMS key, which
+  stops every signature once it takes effect.
+- **Restoring signing.** Whether after an incident or an environment
+  replacement, the role may sign again, even with a replacement key, only
+  once: no run that could misuse it can start again, including a re-run of
+  an earlier run, which uses that run's original commit; every affected
+  job has ended and its OIDC token has expired; and every AWS session from
+  the period has expired or been revoked.
+- **What outlives a cutoff.** None of the above ends what was already
+  issued. GitHub accepts a JWT with a valid signature, the App as issuer,
+  and time claims whose `exp` is at most ten minutes ahead when it is
+  verified; each JWT expires at its own `exp`. A KMS signature carries no
+  signing time, so JWTs signed while access lasted have no common deadline
+  measured from the AWS cutoff. Deleting the App's key at GitHub stops all
+  remaining exchanges under it. A replacement App key needs a new KMS key,
+  since an asymmetric KMS key takes back only its original material, with
+  the role's grant and `APP_SIGNING_KEY_ARN` moved to it. Installation
+  tokens already issued last until revoked or until their hour is up. So a
+  leaked installation token needs no key rotation, while suspected misuse
+  of the signing access does.
 - **Audit.** CloudTrail records each successful assumption of the role and
   each `Sign` with the KMS key. The role session name carries the run ID
   and attempt as a correlation hint; it is chosen by the caller, and the
@@ -234,7 +239,9 @@ runs from `main` here and the fork's cutover has deleted its `upstream-sync`
 environment and the old sync key.
 
 1. **AWS.** Verify that the job's environment admits only `main`. An App
-   owner generates a new private key for the App. aws-config imports it
+   owner lists the App's existing keys by fingerprint, with what uses each
+   (the job's environment secret, a backup, and for the sync App the fork's
+   outgoing sync until its cutover), and generates a new private key. aws-config imports it
    into the job's KMS key and builds the role. The base64 SHA-256 of the
    KMS key's DER public key (`GetPublicKey`) must equal the new key's
    fingerprint in the App's settings. Then every recoverable copy of the
@@ -253,10 +260,12 @@ environment and the old sync key.
    merge, and dispatch the workflow once; it must succeed. Until step 3 the
    old key still works, so the change can be reverted.
 3. **Retire the old key.** Delete the key secret from the environment,
-   delete every other key in the App's settings, and delete every copy of
-   their PEMs (the 1Password backup included). KMS holds the App's only key
-   once the App's settings list exactly one key, with the KMS key's
-   fingerprint.
+   delete each other key in the App's settings once nothing listed in step
+   1 still uses it, and delete every copy of their PEMs (the 1Password
+   backup included). KMS holds the App's only key once the App's settings
+   list exactly one key, with the KMS key's fingerprint. A re-run of a run
+   from before the change uses its original workflow, which needs the
+   deleted secret, and fails; start a fresh run on `main` instead.
 
 ## Not this design
 
