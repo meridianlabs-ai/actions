@@ -203,29 +203,44 @@ action change with the code, as listed in rollout step 2.
   repository's OIDC subject template or to the claim's format stops
   minting rather than widening it.
 - **Containment.** These steps close the vulnerability; none waits for
-  KMS provisioning or for the jobs to run again.
+  KMS provisioning or for the jobs to run again. They contain misuse of a
+  job's signing access while the AWS account's administration is trusted;
+  a compromise of that administration is outside what the role's controls
+  can contain.
+  - Cancel every running and queued attempt of the affected workflow and
+    confirm that each has stopped. Cancelling does not confirm that a
+    token the attempt held was revoked; see the last step.
   - Suspend the role's trust, so no new session starts, and once that has
     taken effect revoke the role's outstanding sessions, keeping that
     revocation in force until those sessions would have expired.
     Disabling the KMS key as well stops every signature as soon as it
     takes effect, but never replaces suspending the trust.
-  - Where misuse of the signing access is suspected, an App owner retires
-    the affected App key at GitHub at once: GitHub requires an App to keep
-    at least one key, so the owner generates a replacement, discards its
-    PEM unused, and deletes the affected key as soon as GitHub lists the
-    replacement. GitHub then accepts no JWT signed with the affected key.
-    The unused replacement is itself deleted once a key imported into a
-    new KMS key is added to the App, as in rollout steps 1 and 3.
+  - Retire every App key that may be exposed, at once and ahead of any
+    rollback: the KMS-backed key where misuse of the signing access is
+    suspected, and, while the rollout keeps one, the rollback key whose
+    environment secret the affected job could read, deleting that secret
+    too. GitHub requires an App to keep at least one key, so where none
+    would remain the owner first generates a replacement and discards its
+    PEM unused, then deletes the affected key as soon as GitHub lists the
+    replacement. GitHub then accepts no JWT signed with a retired key. The
+    unused replacement is itself deleted once a key imported into a new
+    KMS key is added to the App, as in rollout steps 1 and 3.
+  - Revoke each installation token known to be exposed. Where one cannot
+    be revoked, suspend the App's installation until the token's hour is
+    up. A token whose revocation is not confirmed counts as valid for its
+    hour.
 - **Restoring signing.** Trust and signing stay suspended until every
   condition below holds. A replacement KMS key may be built in the
-  meantime, as in rollout step 1, but the role gets no `kms:Sign` on it,
-  and the trust is not restored, before then. There is no faster path:
-  the jobs stay stopped until then (decision: Ransom, 2026-12-15).
+  meantime, as in rollout step 1, but no policy, the replacement key's
+  own key policy included, lets the role sign with it, and the trust is
+  not restored, before then. There is no faster path (decision: Ransom,
+  2026-12-15): unless separately paused, the hourly runs fail at minting
+  and the fork sync's failures raise its alerts.
   - No run that could misuse the access can start again. A re-run uses its
     original commit and still passes the trust, so the cause is fixed on
-    `main`, and every run of an affected commit has finished or been
-    cancelled, queued attempts included, and is then deleted (after its
-    logs are kept) or past GitHub's 30-day re-run window.
+    `main`, and every run of an affected commit has stopped, as above, and
+    is then deleted (after its logs are kept) or past GitHub's 30-day
+    re-run window.
   - AWS can no longer accept any affected job's OIDC token: an
     independently verified last possible issuance time for such a token,
     plus a maximum OIDC token lifetime backed by GitHub as issuer, plus
@@ -235,8 +250,7 @@ action change with the code, as listed in rollout step 2.
     lifetime, so this holds only once GitHub states one.
   - Every AWS session issued up to the last possible affected role
     assumption has expired or been revoked.
-  - Where misuse of the signing access was suspected, the affected App key
-    has been retired, as above.
+  - Every App key that may have been exposed has been retired, as above.
 - **What outlives a cutoff.** The AWS cutoff leaves App JWTs already signed
   and installation tokens already issued subject to GitHub's own expiry and
   revocation rules. GitHub accepts a JWT with a valid signature, the App as issuer,
