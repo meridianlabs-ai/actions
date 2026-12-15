@@ -90,7 +90,8 @@ admins:
   job's App. The material must be imported because GitHub generates App
   keys and cannot take a public key made elsewhere. The key policy allows
   `kms:Sign` to that job's role and to no other principal, whatever IAM
-  policies grant; account admins keep key administration.
+  policies grant, and no KMS grant on the key allows signing; account
+  admins keep key administration.
 - **An IAM role** trusted through the account's GitHub OIDC provider with
   exactly `aud = sts.amazonaws.com`,
   `sub = repo:meridianlabs-ai/actions:environment:<env>` and
@@ -202,8 +203,10 @@ action change with the code, as listed in rollout step 2.
   `job_workflow_ref` differs from the configured value, so a change to the
   repository's OIDC subject template or to the claim's format stops
   minting rather than widening it.
-- **Containment.** These steps close the vulnerability; none waits for
-  KMS provisioning or for the jobs to run again. They contain misuse of a
+- **Containment.** These steps close the vulnerability. All start at once,
+  and none waits for another, for affected runs to stop, for KMS
+  provisioning or for the jobs to run again, except that revoking the
+  role's sessions follows its trust suspension. They contain misuse of a
   job's signing access while the AWS account's administration is trusted;
   a compromise of that administration is outside what the role's controls
   can contain.
@@ -225,14 +228,17 @@ action change with the code, as listed in rollout step 2.
     replacement. GitHub then accepts no JWT signed with a retired key. The
     unused replacement is itself deleted once a key imported into a new
     KMS key is added to the App, as in rollout steps 1 and 3.
-  - Revoke each installation token known to be exposed. Where one cannot
-    be revoked, suspend the App's installation until the token's hour is
-    up. A token whose revocation is not confirmed counts as valid for its
-    hour.
+  - Revoke each installation token known to be exposed. Revocation needs
+    the token itself, so unless every potentially exposed token is
+    accounted for and its revocation confirmed, suspend each affected
+    installation of the App at once, and keep it suspended until one hour
+    after the last possible issuance of such a token. Where signing was at
+    risk, that is when the retirement of the last affected App key,
+    rollback key included, took effect.
 - **Restoring signing.** Trust and signing stay suspended until every
   condition below holds. A replacement KMS key may be built in the
-  meantime, as in rollout step 1, but no policy, the replacement key's
-  own key policy included, lets the role sign with it, and the trust is
+  meantime, as in rollout step 1, but no policy or grant, the replacement
+  key's own key policy included, lets the role sign with it, and the trust is
   not restored, before then. There is no faster path (decision: Ransom,
   2026-12-15): unless separately paused, the hourly runs fail at minting
   and the fork sync's failures raise its alerts.
