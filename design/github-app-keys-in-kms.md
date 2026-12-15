@@ -21,82 +21,69 @@ is uploaded to the key vault, it can never be read from there", and warns
 that a key in the environment lets an attacker who reaches it "gain
 persistent authentication as the GitHub App".
 
-Today both jobs keep the raw key in an environment secret:
+Both jobs keep the raw key in an environment secret that only `main` may
+use:
 
-- `dependabot-merge.yml` mints its token from
-  `DEPENDABOT_MERGER_PRIVATE_KEY`, the key of `meridian-dependabot-merger`,
-  a secret of the `dependabot-merger` environment (no required reviewer,
-  deployment branches: `main` only). That App's approval meets each
-  participating repository's one-approval rule
-  ([design](dependabot-merge.md#identity-and-credentials)).
-- `inspect-ai-fork-sync.yml` (moving here in actions#236) mints its token
-  from `SYNC_APP_PRIVATE_KEY`, the key of `meridian-inspect-sync`, a secret
-  of the `inspect-ai-fork-sync` environment with the same shape. That App
-  can bypass the fork's update ruleset on `main` and has Workflows write.
+- `dependabot-merge.yml` reads `DEPENDABOT_MERGER_PRIVATE_KEY`, the key of
+  `meridian-dependabot-merger`, from the `dependabot-merger` environment.
+  That App's approval meets each participating repository's one-approval
+  rule ([design](dependabot-merge.md#identity-and-credentials)).
+- `inspect-ai-fork-sync.yml` reads `SYNC_APP_PRIVATE_KEY`, the key of
+  `meridian-inspect-sync`, from the `inspect-ai-fork-sync` environment.
+  That App can update the fork's `main` past its update ruleset and has
+  Workflows write.
 
 Anyone who lands a workflow change on `main` can print or send either key,
 and a copied key keeps working, from anywhere, until someone notices and
-rotates it. The key also has copies outside GitHub (the download, a
-backup).
+deletes it from the App.
 
 ## Goals and non-goals
 
 Goals:
 
-- No copy of either App's private key exists anywhere but KMS, and nothing,
-  the workflows included, can read it from there.
-- Only a run that passes the job's environment gate, and AWS admins of the
-  account holding the keys, can have a JWT signed.
-- Losing access ends with the access: revoking the job's AWS role stops new
-  tokens, with no key to rotate. Every signing is recorded in CloudTrail.
-- Each job gets the token it gets today: same App, same repositories, same
-  permissions, one hour.
-- One minting script shared by both jobs, standard library only, so the
-  jobs keep running only first-party code.
+- KMS holds the only copy of each App's private key, and nothing, the
+  workflows included, can read it from there.
+- Signing needs a run that passes the job's environment gate, or an AWS
+  admin of the account holding the keys, and every signing is in
+  CloudTrail.
+- Each job gets the token it gets today: same App, repositories,
+  permissions and lifetime.
+- The jobs keep running only first-party code.
 
 Non-goals:
 
-- Changing who can change `main` here. The environments still admit only
-  `main`, so `main`'s ruleset stays the real gate; requiring an approval
-  nobody can bypass there is a separate change.
+- Changing who can change `main` here; `main`'s ruleset stays the real
+  gate.
 - How `meridianlabs-ai/aws-config` builds the keys, roles and OIDC provider.
   This design states what it needs from there.
 - Other App keys held in Actions (see [Not this design](#not-this-design)).
 
 ## Current behaviour
 
-- Both jobs run on `ubuntu-latest` in an environment whose deployment-branch
-  policy admits only `main`, declare a read-only job token
-  (`contents: read`), use no cache, and run only first-party code: the
-  Dependabot job runs `actions/checkout`, `actions/create-github-app-token`
-  and `.github/scripts/dependabot_merge.py` under `python3 -I -S`; the fork
-  sync runs `actions/create-github-app-token` and git in shell, with no
-  checkout (decision: Ransom, 2026-12-11; `tests/test_dependabot_merge.py`,
-  and `tests/test_inspect_ai_fork_sync.py` on actions#236's branch).
-- `create-github-app-token` takes `app-id` (the environment variables
-  `DEPENDABOT_MERGER_APP_ID` and `SYNC_APP_ID`), `private-key`, `owner`
-  (`meridianlabs-ai`), optionally `repositories` (the fork sync names
-  `inspect_ai`; the Dependabot job names none, so its token covers every
-  repository of the installation) and `permission-*` inputs. It signs an
-  RS256 JWT, finds the installation, requests an installation token
-  limited to those repositories and permissions, masks it in the log, and
-  revokes it in its post-job step.
-- Neither job holds `id-token: write`; no job in this repository that runs
-  here (as opposed to in a caller's repository) uses an OIDC trust today.
-  The repository uses GitHub's default OIDC subject template
-  (`GET repos/meridianlabs-ai/actions/actions/oidc/customization/sub`
-  returns `use_default: true`), so a job in environment `<env>` gets the
-  subject `repo:meridianlabs-ai/actions:environment:<env>`.
-- GitHub's App keys are 2048-bit RSA, downloaded once as PKCS#1 PEM; GitHub
-  keeps only the public half and shows a SHA-256 fingerprint of it in the
-  App's settings. GitHub accepts a JWT signed RS256 with `iss` the App ID
-  (or client ID), `iat` and an `exp` at most ten minutes ahead. An App may
-  hold several keys at once, so a new key can be added before the old one
-  is deleted.
-- The runner image `ubuntu-latest` ships the AWS CLI (listed in
-  `actions/runner-images`' Ubuntu image readmes), which can assume a
-  role from a web-identity token file (`AWS_ROLE_ARN`,
-  `AWS_WEB_IDENTITY_TOKEN_FILE`) without any other credential.
+- Both jobs (the fork sync as it moves here from the fork's own
+  repository) run on `ubuntu-latest`, declare only `contents: read` for the
+  job token, use no cache, and run only first-party code: GitHub's own
+  actions, git, and scripts on the runner's Python with the standard
+  library (decision: Ransom, 2026-12-11; `tests/test_dependabot_merge.py`,
+  `tests/test_inspect_ai_fork_sync.py`). The Dependabot job checks out this
+  repository; the fork sync checks out nothing.
+- Each mints its token with `actions/create-github-app-token`, from its App
+  ID variable (`DEPENDABOT_MERGER_APP_ID`, `SYNC_APP_ID`) and key secret.
+  The Dependabot job asks for Metadata read, Pull requests write and
+  Contents write on every repository of its installation; the fork sync for
+  Contents write and Workflows write on `meridianlabs-ai/inspect_ai` alone.
+  The action masks the token and revokes it in its post-job step. It
+  requires `private-key` and takes no pre-signed JWT or external signer, so
+  it cannot be kept.
+- An installation token lasts one hour. GitHub fixes that lifetime, and the
+  token endpoint takes no expiry; the only way to end a token early is to
+  revoke it (`DELETE /installation/token`).
+- Neither job holds `id-token: write`. The repository uses GitHub's default
+  OIDC subject template, so a job in environment `<env>` gets the subject
+  `repo:meridianlabs-ai/actions:environment:<env>`.
+- GitHub generates App keys (2048-bit RSA) and keeps only the public half,
+  showing its fingerprint, the base64 SHA-256 of the DER public key, in the
+  App's settings. An App may hold several keys at once.
 
 ## Design
 
@@ -106,233 +93,156 @@ For each of `dependabot-merger` and `inspect-ai-fork-sync`, in one AWS
 account whose admins are a separate group from GitHub's org and repository
 admins:
 
-- **A KMS key**: key spec `RSA_2048`, usage `SIGN_VERIFY`, origin `EXTERNAL`
-  (imported key material, no expiry), holding a newly generated private key
-  of that job's App. KMS cannot generate it: GitHub generates App keys and
-  cannot take a public key made elsewhere. The key policy allows `kms:Sign`
-  to that job's role and to no other principal, whatever IAM policies grant;
-  account admins keep key administration.
-- **An IAM role** trusted through the account's GitHub OIDC provider
-  (`token.actions.githubusercontent.com`) with exactly
-  `aud = sts.amazonaws.com` and
+- **A KMS key**: key spec `RSA_2048`, usage `SIGN_VERIFY`, imported key
+  material with no expiry, holding a newly generated private key of that
+  job's App. The material must be imported because GitHub generates App
+  keys and cannot take a public key made elsewhere. The key policy allows
+  `kms:Sign` to that job's role and to no other principal, whatever IAM
+  policies grant; account admins keep key administration.
+- **An IAM role** trusted through the account's GitHub OIDC provider with
+  exactly `aud = sts.amazonaws.com` and
   `sub = repo:meridianlabs-ai/actions:environment:<env>` (string equality,
   no wildcards). Its only permission is `kms:Sign` on that job's key.
 
-The trust pins the environment, not `job_workflow_ref` or the workflow file.
-Whoever can change `main` can change the workflow too, so pinning it adds
-little (decision: Ransom, 2026-12-15). This is an exception to the
-`AGENTS.md` rule that a new OIDC trust pins `job_workflow_ref` or its own
-workflow file; the implementation amends that rule to name it. A change to
-the repository's OIDC subject template changes `sub`, and the trust then
-refuses every run until aws-config follows: it fails closed.
-
-The environments gain two variables each, under the same names so the
-minting step is identical in both jobs: `APP_SIGNING_ROLE_ARN` and
-`APP_SIGNING_KEY_ARN`. The App ID variables stay as they are. Neither ARN
-is a secret.
+Each environment gains two variables, under the same names so the minting
+step is identical in both jobs: `APP_SIGNING_ROLE_ARN` and
+`APP_SIGNING_KEY_ARN`. The App ID variables stay.
 
 ### The minting script
 
-`.github/scripts/mint_app_token.py`, run as `python3 -I -S` with the
-standard library only, like `dependabot_merge.py`:
+`.github/scripts/mint_app_token.py` replaces `create-github-app-token` in
+both jobs, run on the runner's Python with the standard library only. It
+takes the owner, repositories and permissions from the workflow step, and
+supports exactly the two grants the jobs use: the Dependabot job's
+permissions across its whole installation, and the fork sync's on
+`inspect_ai` alone. It refuses any other request.
 
-```
-mint_app_token.py --owner meridianlabs-ai [--repository NAME ...]
-                  --permission NAME=LEVEL [--permission NAME=LEVEL ...]
-  env: APP_ID, APP_SIGNING_ROLE_ARN, APP_SIGNING_KEY_ARN
-  writes: output `token` to $GITHUB_OUTPUT (heredoc delimiter), masked first
-
-mint_app_token.py --revoke
-  env: GH_TOKEN
-```
-
-To mint, it:
-
-1. Checks its inputs against their shapes (a numeric App ID, an IAM role
-   ARN, a KMS key ARN, the region taken from the key ARN, at least one
-   permission, each `read` or `write`) and refuses anything else.
-2. Requests the job's OIDC token with audience `sts.amazonaws.com`.
-3. Builds the JWT (`alg RS256`, `iss` the App ID, `iat` 60 s in the past,
-   `exp` under ten minutes ahead), and has KMS sign the SHA-256 digest of
-   its signing input with `RSASSA_PKCS1_V1_5_SHA_256` through the runner's
-   AWS CLI, which assumes the role from the OIDC token. The role session
-   name carries the run ID and attempt, so each signing in CloudTrail names
-   its run.
-4. Finds the App's installation on the owner and requests an installation
-   token for the named repositories (all of the installation's when none
-   are named) and permissions, as `create-github-app-token` does today.
-
-`--revoke` revokes the token, replacing the action's post-job step.
+The script fetches the job's OIDC token, assumes the role itself with
+`aws sts assume-role-with-web-identity` through the runner's AWS CLI, and
+has `aws kms sign` sign the RS256 JWT: it hashes the JWT's signing input
+once with SHA-256 and KMS signs that digest (`MessageType DIGEST`,
+`RSASSA_PKCS1_V1_5_SHA_256`). It then exchanges the JWT for an installation
+token and writes the token as a masked step output. The role assumption
+through the runner's AWS CLI, not `aws-actions/configure-aws-credentials`,
+keeps these jobs to first-party code (decision: Ransom, 2026-12-15). A
+final step in each job revokes the token.
 
 Guarantees:
 
 - **The key is never read.** Nothing in the job holds or asks for the
   private key; KMS returns only signatures.
-- **Credentials stay in the step.** The OIDC token, the AWS credentials and
-  the JWT exist only inside the minting step: none is written to the
-  step's outputs, the job's environment file or the log, or left on disk
-  after the step. The signing uses only the role assumed from the job's
-  OIDC token and never falls back to other AWS credentials.
-- **Same token as today.** The token covers the same App, repositories and
-  permissions as the `create-github-app-token` step it replaces, is masked
-  before it is written as an output, and is revoked by a final step that
-  runs whenever a token was minted. If that step does not run, the token
-  expires an hour after minting, as today.
-- **Failure is loud and has no fallback.** An invalid input, an OIDC, STS or
-  KMS error, or a non-success response from GitHub fails the step with the
-  failing call and status in the log, and no token, JWT or credential in
-  it. Nothing falls back to another identity or key; the job fails, as it
-  does today when minting fails.
+- **Credentials stay in the signing call.** The temporary AWS credentials
+  reach only the environment of the `aws kms sign` subprocess: no profile,
+  no on-disk session cache, no export to later steps, and no other AWS
+  credentials on the runner take precedence over them. The OIDC token, the
+  credentials and the JWT are never written to the step's outputs, the
+  job's environment file or the log.
+- **Same token as today.** Same App, repositories and permissions as the
+  `create-github-app-token` step it replaces, masked before it becomes an
+  output, and revoked by a final step that runs whenever a token was
+  minted. A job cancelled before that step leaves the token valid until
+  GitHub expires it, an hour after minting.
+- **Failure is loud and has no fallback.** Any failing call (OIDC, STS,
+  KMS, GitHub) fails the step with the call and status in the log and no
+  token, JWT or credential in it. Nothing falls back to another identity
+  or key.
 
 ### The jobs
 
-Each job gains `permissions: id-token: write` (on the job; the workflow's
-`contents: read` stays) and replaces its `create-github-app-token` step
-with the script, passing the same owner, repositories and permissions, and
-adds the revoke step. Each job still runs only first-party code: GitHub's
-actions, the runner image's Python, git and AWS CLI, and this repository's
-scripts. Every step of a job with `id-token: write` can request its OIDC
-token, so that rule now also protects the signing.
-
-- **Dependabot merge**: checkout, mint, merge, revoke. The token is still
-  minted just before the one step that uses it.
-- **Fork sync**: gains a sparse checkout of this repository at the run's
-  commit (`.github/scripts` only, `persist-credentials: false`), in a
-  directory apart from the one its push step uses; then mint, push,
-  revoke.
-
-The `DEPENDABOT_MERGER_PRIVATE_KEY` and `SYNC_APP_PRIVATE_KEY` secrets are
-deleted from the environments, and the workflows name no secret in those
-jobs.
-
-## Alternatives considered
-
-- **Keep the key in the environment secret.** What GitHub calls the weaker
-  option: a `main` change can read it, and a copy works until rotated.
-- **`aws-actions/configure-aws-credentials` to assume the role.** The
-  common pattern. It would be the only
-  third-party code in jobs that run only first-party code (decision:
-  Ransom, 2026-12-11), and by default it exports the credentials to every
-  later step. The runner's AWS CLI assumes the role from the OIDC token
-  itself, so the script needs no action. See
-  [Open questions](#open-questions).
-- **A third-party action that signs App JWTs with KMS.** Same objection,
-  and it would run where the token is minted.
-- **A key generated in KMS.** GitHub generates App keys and cannot register
-  a public key made elsewhere, so the key material must be imported.
+Each job's permissions become `contents: read` and `id-token: write`. Each
+replaces its `create-github-app-token` step with the script and adds the
+revoke step. The Dependabot job keeps its order (checkout, mint, merge).
+The fork sync gains a sparse checkout of this repository's
+`.github/scripts` at the run's commit, without persisted credentials and
+apart from the directory its push step uses. The private-key secrets are
+deleted from both environments.
 
 ## Compatibility and migration
 
-- Workflows: two jobs change steps and gain `id-token: write`; their
-  triggers, schedules, tokens and behaviour are unchanged.
-- Environments: lose one secret each, gain `APP_SIGNING_ROLE_ARN` and
-  `APP_SIGNING_KEY_ARN`.
-- Repository rules and docs that name the key or the token action change
-  with the code: the `AGENTS.md` rules on App tokens (minted by the job's
-  first step; OIDC trusts pin the workflow), `THREAT_MODEL.md` (the
-  Dependabot job's key and first-party guarantees, and the list of jobs
-  holding `id-token: write` under the Claude GitHub App boundary), and
-  [the Dependabot merge design](dependabot-merge.md) (Tokens, The key, What
-  runs with the key, Creating the App).
-- No other repository, stored format or caller is affected: neither job is
-  reusable.
+- Workflows: the two jobs' steps and permissions change; their triggers,
+  tokens and behaviour do not. Neither job is reusable, so no other
+  repository is affected.
+- Environments: each loses its key secret and gains the two variables.
+- Rules and docs that name the key or the token action change with the
+  code: the `AGENTS.md` rules on App tokens (minted by the job's first
+  step; an OIDC trust pins its workflow), `THREAT_MODEL.md` (both jobs' key
+  guarantees and the list of jobs holding `id-token: write`),
+  [the Dependabot merge design](dependabot-merge.md) and
+  [the inspect_ai fork doc](inspect-ai-fork.md).
 
 ## Security
 
-- **Nobody can read the key**, the workflows included: KMS holds the only
-  copy, and every other copy is deleted.
+- **Nobody can read the key**, the workflows included. KMS holds the only
+  copy once the rollout below has deleted every other key of the App.
 - **Who can sign.** A run of a job in the environment, which admits only
   `main`; so anyone who can change `main` here, or a repository admin who
   widens an environment's deployment-branch policy, can mint a token, as
   today. `main`'s ruleset remains the real gate, and this design does not
-  replace it. AWS admins of the account can also sign (by changing the key
-  policy or the role), and they are a separate group from GitHub admins.
-- **What a breach yields.** Tokens, only while the access lasts, never a
-  key: disabling the job's role (or its trust) stops all signing at once,
-  with no key to rotate. Every `AssumeRoleWithWebIdentity` and `Sign` call
-  is in CloudTrail, with the run in the session name.
-- **Untrusted input.** None reaches the script: its inputs are the
-  workflow's own literals and environment variables only admins set, and
-  it validates their shape anyway. GitHub's and AWS's responses are parsed
-  as JSON and only the fields used are read; none is logged unmasked.
-- **`id-token: write`.** Both jobs now hold it. They run only first-party
-  code, so they keep `AGENTS.md`'s rule that a job running untrusted code
-  never holds it. Where the Claude GitHub App is installed, any such job
-  could exchange its OIDC token for that App's token
-  ([`THREAT_MODEL.md`](../THREAT_MODEL.md)); these two join the list of
-  jobs that hold it.
-- **Recovery.** With no backup, a deleted KMS key or lost account means
-  generating a new App key and importing it, which an App owner can do at
-  any time; the job fails until then.
+  replace it. For the same reason the trust pins the environment, not
+  `job_workflow_ref` or the workflow file: whoever can change `main` can
+  change the workflow too, so pinning it adds little (decision: Ransom,
+  2026-12-15). This is an exception to the `AGENTS.md` rule that a new OIDC
+  trust pins its workflow, and the implementation amends that rule. AWS
+  admins of the account can also sign, by changing the key policy or the
+  role, and they are a separate group from GitHub admins.
+- **Environments and the trust.** The trust names the environment, so
+  deleting an environment would let it be recreated without its `main`-only
+  policy while AWS still trusts the name. Before deleting or recreating
+  either environment, suspend its role's trust, and restore it once the
+  `main`-only policy is back. A change to the repository's OIDC subject
+  template changes `sub` and fails closed.
+- **Ending access.** Removing the role's trust stops new sessions. Revoking
+  the role's active sessions or disabling the KMS key stops further
+  signing, after AWS propagates it. Neither ends what was already issued:
+  a signed JWT can be exchanged until its `exp`, and an installation token
+  lasts its hour unless revoked. KMS does not check the JWT's times, so
+  whoever could sign may have signed JWTs with any validity; a breach is
+  closed for certain only by deleting the App's key at GitHub, which means
+  importing a new one. Short of that, there is no key to rotate.
+- **Audit.** Every `AssumeRoleWithWebIdentity` and `Sign` call is in
+  CloudTrail. The role session name carries the run ID and attempt as a
+  correlation hint; it is chosen by the caller, and the trust checks only
+  `sub` and `aud`.
+- **Untrusted input.** None reaches the script: its inputs are workflow
+  literals and environment variables only admins set, and it parses only
+  the fields it needs from GitHub's and AWS's responses.
+- **`id-token: write`.** Both jobs run only first-party code, so they keep
+  the `AGENTS.md` rule that a job running untrusted code never holds it.
+  Where the Claude GitHub App is installed, such a job could exchange its
+  OIDC token for that App's token ([`THREAT_MODEL.md`](../THREAT_MODEL.md));
+  these two join the list there.
 
 ## Test environment
 
-None. The script's tests run under pytest with a stand-in `aws` on `PATH`
-and a local HTTP server for GitHub's API, like the other workflow tests;
-no AWS account, network or secret in CI. The real path is checked once per
-job by the dispatched run in the rollout below.
+None.
 
-## Implementation plan
+## Implementation and rollout
 
-1. **Script and Dependabot job.** Add `.github/scripts/mint_app_token.py`
-   and its tests; change `.github/workflows/dependabot-merge.yml` to
-   `id-token: write`, the script and the revoke step; update
-   `tests/test_dependabot_merge.py` and `tests/test_repository.py` (every
-   App token step names its permissions, whichever way it mints); update
-   `AGENTS.md`, `THREAT_MODEL.md` and `design/dependabot-merge.md`. The
-   private-key secret reference goes in this step; the secret itself is
-   deleted in the rollout.
-2. **Fork sync.** After actions#236 merges: change
-   `.github/workflows/inspect-ai-fork-sync.yml` the same way, with its
-   sparse checkout, and `tests/test_inspect_ai_fork_sync.py`.
+Dependabot merge first. The fork sync follows once `inspect-ai-fork-sync.yml`
+runs from `main` here and the fork's cutover has deleted its `upstream-sync`
+environment and the old sync key.
 
-## Rollout order
-
-Per job, Dependabot merge first. The fork sync waits for actions#236 to
-merge and its environment to be in use, then follows the same order.
-
-1. An App owner generates a new private key for the App. aws-config imports
-   it into the job's KMS key and builds the role; the KMS key's public-key
-   fingerprint (SHA-256 of `GetPublicKey`'s DER) must match the new key's
-   fingerprint in the App's settings. Then every copy of the new PEM is
-   deleted.
-2. Set the environment's `APP_SIGNING_ROLE_ARN` and `APP_SIGNING_KEY_ARN`.
-3. Merge the workflow change and dispatch the workflow once; it must
-   succeed. Until then the old key still works, so the job can be reverted.
-4. Delete the private-key secret from the environment, delete the old key
-   in the App's settings, and delete every copy of the old PEM (the
-   1Password backup included). From here, KMS holds the App's only key.
-
-## Open questions
-
-- Should the jobs assume the role with the runner's AWS CLI, as designed,
-  or with `aws-actions/configure-aws-credentials`, the common pattern?
-
-  What I found: the Dependabot job runs only first-party code by decision
-  (Ransom, 2026-12-11), pinned by `tests/test_dependabot_merge.py` and
-  `THREAT_MODEL.md`; the fork sync is built the same way. The AWS CLI on
-  `ubuntu-latest` assumes a role from a web-identity token file, so the
-  script can fetch the OIDC token and call `aws kms sign` with no action.
-  `configure-aws-credentials` would run third-party code in the job that
-  then mints the token, and exports the credentials to later steps unless
-  told otherwise (`output-env-credentials: false`).
-
-  Options:
-  - (a) Runner AWS CLI from the script (this design): keeps the
-    first-party rule; the script owns a few more lines.
-  - (b) `configure-aws-credentials`, pinned, with credentials passed only
-    to the mint step: the common pattern; relaxes the 2026-12-11 rule for
-    one AWS-maintained action.
-
-  Recommendation: (a).
-
-  Confidence: low, because the task named `configure-aws-credentials`;
-  (a) departs from it to keep the first-party rule.
+1. **AWS.** An App owner generates a new private key for the App.
+   aws-config imports it into the job's KMS key and builds the role. The
+   base64 SHA-256 of the KMS key's DER public key (`GetPublicKey`) must
+   equal the new key's fingerprint in the App's settings. Then every copy
+   of the new PEM is deleted.
+2. **Code.** Add `.github/scripts/mint_app_token.py` with its tests (with
+   the first job) and change the job's workflow, its tests,
+   `tests/test_repository.py`'s App-token check, `AGENTS.md`,
+   `THREAT_MODEL.md`, and the job's design doc (`design/dependabot-merge.md`
+   or `design/inspect-ai-fork.md`). Set the environment's two variables,
+   merge, and dispatch the workflow once; it must succeed. Until step 3 the
+   old key still works, so the change can be reverted.
+3. **Retire the old key.** Delete the key secret from the environment,
+   delete every other key in the App's settings, and delete every copy of
+   their PEMs (the 1Password backup included). KMS holds the App's only key
+   once the App's settings list exactly one key, with the KMS key's
+   fingerprint.
 
 ## Not this design
 
 - The Release Please App key (`RELEASE_PLEASE_APP_PRIVATE_KEY`, an org
   secret) used by the reusable release workflows in callers' repositories.
   The same pattern would need a trust per calling repository.
-- Requiring an approval nobody can bypass on `main` here, which remains the
-  real gate on both jobs.
+- Requiring an approval nobody can bypass on `main` here.
