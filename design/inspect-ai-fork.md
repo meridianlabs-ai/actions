@@ -45,5 +45,12 @@ any tag.
 
 The dispatch an owner runs before the cutover checks the environment and
 the App, but it runs under the old rulesets and may find nothing to push.
+The cutover starts by disabling the fork's own "Sync upstream" workflow
+while `meridian` is still the default branch, and waiting until none of
+its runs is in progress (or cancelling them and waiting until they have
+stopped). Its last step pushes `meridian`, so a run still going when the
+branch is deleted could create it again. Only then does the owner change
+the default branch and the rulesets and delete `meridian`.
+
 After the cutover, the owner confirms that the first run after a new
 upstream commit advances the fork's `main`.
