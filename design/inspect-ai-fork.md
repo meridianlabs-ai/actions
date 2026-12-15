@@ -11,11 +11,6 @@ a PR here.
 
 ## Branch layout: `main` only
 
-This section and the rulesets below describe the fork after its cutover,
-which an owner does by hand: until then the fork's default branch is still
-`meridian`, which carries the fork's old sync workflow, and admins can
-bypass both sync rulesets.
-
 The fork has one long-lived branch, `main`, its default branch. It is a
 byte-pristine mirror of upstream `main` and carries no Meridian files.
 
@@ -33,7 +28,7 @@ describes its identity and credentials: the GitHub App
 `meridian-inspect-sync`, installed only on the fork, with its key in this
 repository's `inspect-ai-fork-sync` environment.
 
-After the cutover, two rulesets on the fork guard `main`:
+Two rulesets on the fork guard `main`:
 
 - "Sync branch updates" blocks updates, so a PR into the mirror cannot be
   merged by accident. Its only bypass actor is the sync App.
@@ -42,15 +37,3 @@ After the cutover, two rulesets on the fork guard `main`:
 
 A third ruleset, "Protect tags", blocks creating, updating and deleting
 any tag.
-
-The dispatch an owner runs before the cutover checks the environment and
-the App, but it runs under the old rulesets and may find nothing to push.
-The cutover starts by disabling the fork's own "Sync upstream" workflow
-while `meridian` is still the default branch, and waiting until none of
-its runs is in progress (or cancelling them and waiting until they have
-stopped). Its last step pushes `meridian`, so a run still going when the
-branch is deleted could create it again. Only then does the owner change
-the default branch and the rulesets and delete `meridian`.
-
-After the cutover, the owner confirms that the first run after a new
-upstream commit advances the fork's `main`.
