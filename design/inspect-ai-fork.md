@@ -28,14 +28,19 @@ sees.
 hourly and on dispatch, from `main` here only. It fast-forwards the fork's
 `main` to upstream `main` and never merges or forces; if the fork's `main`
 has a commit upstream lacks, the run fails and posts to Slack. A
-cancelled run, including one that hits its time limit, posts too. Its
+cancelled run, including one that hits its time limit, posts too; a
+force-cancelled run does not, since it stops the Slack job as well. Its
 test is `tests/test_inspect_ai_fork_sync.py`. The workflow's header
 describes its identity and credentials: the GitHub App
 `meridian-inspect-sync`, installed only on the fork, with its key in this
 repository's `inspect-ai-fork-sync` environment.
 
-After the cutover, two rulesets on the fork guard `main`. "Sync branch
-integrity" blocks deletion and force-push; "Sync branch updates" also
-blocks updates, so a PR into the mirror cannot be merged by accident. The sync App is the only
-bypass actor of both. A third ruleset, "Protect tags", blocks creating,
-updating and deleting any tag.
+After the cutover, two rulesets on the fork guard `main`:
+
+- "Sync branch updates" blocks updates, so a PR into the mirror cannot be
+  merged by accident. Its only bypass actor is the sync App.
+- "Sync branch integrity" blocks deletion and force-push. It has no bypass
+  actors, so GitHub refuses a non-fast-forward update even from the App.
+
+A third ruleset, "Protect tags", blocks creating, updating and deleting
+any tag.

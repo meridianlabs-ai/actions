@@ -155,9 +155,12 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 - **The inspect_ai fork sync's key is as safe as `main` here.** The
   sync job (`inspect-ai-fork-sync.yml`) holds the key of the GitHub App
   `meridian-inspect-sync`, which is installed only on the fork
-  meridianlabs-ai/inspect_ai. Once the fork's cutover narrows its
-  rulesets, the App is the one actor they let update the fork's `main`;
-  until then the fork's admins can bypass them too. Its token has
+  meridianlabs-ai/inspect_ai. After the fork's cutover, the App is the
+  only bypass actor of the fork's "Sync branch updates" ruleset, which
+  blocks updates to `main`, and "Sync branch integrity", which blocks
+  deletion and force-push, has no bypass actors, so GitHub refuses a
+  non-fast-forward update even from the App. Until then the fork's admins
+  can bypass both. Its token has
   Contents and Workflows write on the fork. The key is a secret of the `inspect-ai-fork-sync` environment,
   which only `main` here may use, so anyone who can change `main` here can
   run code with it. Moving the job here takes the key out of reach of the
@@ -335,7 +338,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   and git in plain shell, with no checkout, setup action, package install
   or cache. The token is minted for the fork alone with Contents and
   Workflows write, and git reads it only through a step-scoped credential
-  helper keyed to the server URL. The job only fast-forwards the fork's
+  helper keyed to the server URL. The mint action tries to revoke the
+  token when the job ends; if that fails, it stays valid until it expires,
+  one hour after minting. The job only fast-forwards the fork's
   `main` to the commit it fetched from upstream's `main`: the push is never
   forced and nothing is merged, so a fork `main` with a commit upstream
   lacks fails the run. Its Slack report runs in a separate job without the

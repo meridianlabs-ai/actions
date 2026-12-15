@@ -10,14 +10,19 @@
 # nothing merges and nothing is forced.
 #
 # Identity: the GitHub App `meridian-inspect-sync` (Contents write, Workflows
-# write), installed only on the fork. Once the fork's cutover narrows its
-# rulesets, it is the only actor they let update `main`; until then the
-# fork's admins can bypass them too. Its key is a secret of the `inspect-ai-fork-sync`
-# environment, which only `main` here may use; the job's `if` also refuses
-# any other repository or ref before a runner starts. The token is minted
-# per run for the fork alone and revoked when the job ends. Nothing falls
-# back to another identity: if the mint fails, the run fails. The key is
-# only as safe as `main` here, so whoever can change `main` can use it.
+# write), installed only on the fork. After the fork's cutover, its ruleset
+# "Sync branch updates" (blocks updates to `main`) has the App as its only
+# bypass actor, and "Sync branch integrity" (blocks deletion and
+# force-push) has no bypass actors, so GitHub refuses a non-fast-forward
+# update even from the App. Until then the fork's admins can bypass both.
+# Its key is a secret of the `inspect-ai-fork-sync` environment, which only
+# `main` here may use; the job's `if` also refuses any other repository or
+# ref before a runner starts. The token is minted per run for the fork
+# alone. The mint action tries to revoke it in its post-job cleanup; if
+# that cleanup is interrupted or the revocation fails, the token stays
+# valid until it expires, one hour after minting. Nothing falls back to
+# another identity: if the mint fails, the run fails. The key is only as
+# safe as `main` here, so whoever can change `main` can use it.
 #
 # Only first-party code runs in the job that holds the key:
 # actions/create-github-app-token and git in plain shell. No checkout,
@@ -85,7 +90,9 @@ jobs:
 
   # A failed or cancelled sync posts; a successful or skipped one does not.
   # A sync that hits its timeout can end as cancelled, not failed, so
-  # `failure()` alone would miss it. Cancelling a run by hand posts too.
+  # `failure()` alone would miss it. A run cancelled by hand posts too. A
+  # force-cancel stops the whole run, this job included, so it posts
+  # nothing.
   notify:
     needs: sync
     if: always() && contains(fromJSON('["failure","cancelled"]'), needs.sync.result)
@@ -93,7 +100,7 @@ jobs:
     timeout-minutes: 10
     cache-mode: none
     steps:
-      - name: Report the failure to Slack
+      - name: Report the failed or cancelled sync to Slack
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           method: chat.postMessage
@@ -103,13 +110,13 @@ jobs:
           payload: |
             {
               "channel": "${{ secrets.SLACK_CHANNEL_ID }}",
-              "text": "🚨 Inspect AI Fork Sync Failed",
+              "text": "🚨 Inspect AI Fork Sync: ${{ needs.sync.result }}",
               "blocks": [
                 {
                   "type": "header",
                   "text": {
                     "type": "plain_text",
-                    "text": "🚨 Inspect AI Fork Sync Failed"
+                    "text": "🚨 Inspect AI Fork Sync: ${{ needs.sync.result }}"
                   }
                 },
                 {
@@ -121,7 +128,7 @@ jobs:
                     },
                     {
                       "type": "mrkdwn",
-                      "text": "*Workflow:*\n<https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
+                      "text": "*Workflow:*\n<https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}|View Run>"
                     }
                   ]
                 },

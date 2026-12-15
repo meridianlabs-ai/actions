@@ -179,7 +179,14 @@ def test_slack_report_runs_on_a_failed_or_cancelled_sync_without_the_key():
     # A message Slack refuses fails the job, so a lost alert shows.
     assert step["with"]["errors"] is True
     payload = json.loads(step["with"]["payload"].replace("\n", " "))
-    assert "Failed" in payload["text"]
+    # The headline names the result, so a cancellation is not called a failure.
+    assert payload["text"] == "🚨 Inspect AI Fork Sync: ${{ needs.sync.result }}"
+    assert payload["blocks"][0]["text"]["text"] == payload["text"]
+    # The link opens the attempt that alerted, not a later rerun.
+    assert (
+        "/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}|View Run>"
+        in json.dumps(payload, ensure_ascii=False)
+    )
     # A push cut off mid-way can still have moved the fork, so the alert
     # reports the run, not the fork's state.
     assert "not fast-forwarded" not in json.dumps(payload)
