@@ -1,39 +1,39 @@
 # The inspect_ai fork
 
-How Meridian's fork of inspect_ai, `meridianlabs-ai/inspect_ai`, is laid
-out and kept in sync. This file moved here from the archived
-`meridianlabs-ai/agents`.
+Meridian's fork of inspect_ai, `meridianlabs-ai/inspect_ai`, exists so
+Claude Security can scan inspect_ai. The scanner needs the Claude GitHub
+App, which Meridian can install only on repositories in its own
+organization, so it scans the fork instead of `UKGovernmentBEIS/inspect_ai`.
 
-Meridian cannot add workflows or secrets to `UKGovernmentBEIS/inspect_ai`,
-so the upstream sync runs on the fork. A change to inspect_ai itself goes
-on a work branch pushed to the fork, with its PR opened upstream. A change
-to the sync workflow or its test is a PR into the fork's `meridian` branch,
-as meridianlabs-ai/inspect_ai#656 was.
+The fork is a mirror of upstream, so no file may be added to it. Its sync
+runs in this repository, and a change to the sync workflow or its test is
+a PR here.
 
-## Branch layout: `main` pristine, `meridian` default
+## Branch layout: `main` only
 
-Scheduled workflows run only on the default branch. If the default
-branch were a mirror of upstream `main`, adding a workflow to it would
-make it diverge from upstream and put Meridian's files into every
-branch cut from it. So the fork has two branches:
-
-- `main` is a byte-pristine mirror of upstream `main`. Work branches are
-  cut from it, so their diff against it is what upstream sees.
-- `meridian` is the default branch: `main` plus the Meridian-only files,
-  `.github/workflows/sync-upstream.yml` and its test
-  `tests/test_sync_upstream_workflow.py`.
-
-The delta branch is named for who owns it, not for what it holds today.
+The fork has one long-lived branch, `main`, its default branch. It is a
+byte-pristine mirror of upstream `main` and carries no Meridian files.
 
 ## Keeping the fork in sync
 
-`sync-upstream.yml`, on `meridian`, runs hourly and on dispatch: it
-fast-forwards `main` to upstream `main` and merges upstream into
-`meridian`. A conflict fails the run for a person to resolve. The
-workflow's header describes its identity and credentials.
+`.github/workflows/inspect-ai-fork-sync.yml` in this repository runs
+hourly and on dispatch, from `main` here only. It fast-forwards the fork's
+`main` to upstream `main` and never merges or forces; if the fork's `main`
+has a commit upstream lacks, the run fails. When GitHub runs the Slack
+job after a failed or cancelled sync (one that hits its time limit can
+end as cancelled), it posts to Slack. A cancellation can stop that job
+before it starts, and a force-cancel can prevent delivery. Its
+test is `tests/test_inspect_ai_fork_sync.py`. The workflow's header
+describes its identity and credentials: the GitHub App
+`meridian-inspect-sync`, installed only on the fork, with its key in this
+repository's `inspect-ai-fork-sync` environment.
 
-Two rulesets guard both branches. "Sync branch integrity" blocks deletion
-and force-push; "Sync branch updates" also blocks updates, so a PR into the
-mirror cannot be merged by accident. Repository admins may bypass both;
-the sync's App, `meridian-inspect-sync`, may bypass the second. A third
-ruleset, "Protect tags", blocks creating, updating and deleting any tag.
+Two rulesets on the fork guard `main`:
+
+- "Sync branch updates" blocks updates, so a PR into the mirror cannot be
+  merged by accident. Its only bypass actor is the sync App.
+- "Sync branch integrity" blocks deletion and force-push. It has no bypass
+  actors, so GitHub refuses a non-fast-forward update even from the App.
+
+A third ruleset, "Protect tags", blocks creating, updating and deleting
+any tag.

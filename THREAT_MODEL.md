@@ -152,6 +152,29 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   bypass the approval rule too (decision: Ransom, 2026-12-11). Its
   rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
+- **The inspect_ai fork sync's key is as safe as `main` here.** The
+  sync job (`inspect-ai-fork-sync.yml`) holds the key of the GitHub App
+  `meridian-inspect-sync`, which is installed only on the fork
+  meridianlabs-ai/inspect_ai. After the fork's cutover, the App is the
+  only bypass actor of the fork's "Sync branch updates" ruleset, which
+  blocks updates to `main`, and "Sync branch integrity", which blocks
+  deletion and force-push, has no bypass actors, so GitHub refuses a
+  non-fast-forward update even from the App. Until then the fork's admins
+  can bypass both. Its token has
+  Contents and Workflows write on the fork. The key is a secret of the `inspect-ai-fork-sync` environment,
+  which only `main` here may use, so anyone who can change `main` here can
+  run code with it. So can anyone who can change the environment's
+  settings: a repository admin can widen its deployment-branch policy. Moving the job here takes the key out of reach of the
+  upstream workflows the fork merged and of the fork's admins only once the
+  fork's `upstream-sync` environment is deleted and the App key it holds is
+  revoked; until then the fork's old key still works. Deleting the key
+  stops new tokens only: an installation token the old workflow minted
+  before then can still act as the App until it is revoked or expires,
+  one hour after minting. The move is only as
+  strong as the rules on `main` here and the control of who administers
+  this repository. The job trusts
+  upstream's `main` (see "Upstream `main` is trusted"): whatever commit it
+  fetches becomes the fork's `main`, as long as that is a fast-forward.
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
   code never holds `id-token: write`.** The App is installed only on the
   repositories Claude Security scans, because its hosted scanner needs the
@@ -313,6 +336,21 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   it install and run PyYAML and the setup actions after its move from
   `meridianlabs-ai/agents` (decision: Eric, 2026-12-09; superseded:
   Ransom, 2026-12-11).
+- The inspect_ai fork sync's App key is a secret of the
+  `inspect-ai-fork-sync` environment, which only `main` may use, and the
+  sync job refuses to start in any other repository or on any other ref.
+  That job runs only first-party code: `actions/create-github-app-token`
+  and git in plain shell, with no checkout, setup action, package install
+  or cache. The token is minted for the fork alone with Contents and
+  Workflows write, and git reads it only through a step-scoped credential
+  helper keyed to the server URL. The mint action tries to revoke the
+  token when the job ends; if that fails, it stays valid until it expires,
+  one hour after minting. The job only fast-forwards the fork's
+  `main` to the commit it fetched from upstream's `main`: the push is never
+  forced and nothing is merged, so a fork `main` with a commit upstream
+  lacks fails the run. Its Slack report runs in a separate job without the
+  key (`tests/test_inspect_ai_fork_sync.py`; the environment's branch
+  policy is a repository setting).
 
 ## By design, not a finding
 
