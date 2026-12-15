@@ -92,9 +92,26 @@ admins:
   `kms:Sign` to that job's role and to no other principal, whatever IAM
   policies grant; account admins keep key administration.
 - **An IAM role** trusted through the account's GitHub OIDC provider with
-  exactly `aud = sts.amazonaws.com` and
-  `sub = repo:meridianlabs-ai/actions:environment:<env>` (string equality,
-  no wildcards). Its only permission is `kms:Sign` on that job's key.
+  exactly `aud = sts.amazonaws.com`,
+  `sub = repo:meridianlabs-ai/actions:environment:<env>` and
+  `job_workflow_ref = meridianlabs-ai/actions/.github/workflows/<file>.yml@refs/heads/main`
+  (string equality, no wildcards), where `<file>` is
+  `dependabot-merge.yml` or `inspect-ai-fork-sync.yml`. Its only
+  permission is `kms:Sign` on that job's key.
+
+The `job_workflow_ref` pin admits only the job's own workflow file running
+from `main`, whatever the environment's branch policy says, and so follows
+the `AGENTS.md` rule that an OIDC trust pins its workflow (decision: Ransom,
+2026-12-15). AWS accepts the claim as a condition key with string operators
+in a role trust policy, for the initial `AssumeRoleWithWebIdentity` only
+([IAM condition keys, "Available keys for AWS OIDC federation", GitHub
+tab](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)).
+GitHub's [OIDC reference](https://docs.github.com/en/actions/reference/security/oidc)
+defines the claim only for jobs that call a reusable workflow, which
+neither job does; that GitHub sets it to the job's own workflow file and
+ref, as above, is observed, not documented, so the rollout's first mint
+checks it, and a wrong value fails closed. Renaming or moving either
+workflow file needs its trust changed first, or minting fails closed.
 
 ### The minting script
 
@@ -121,9 +138,7 @@ Guarantees:
   no on-disk session cache, no export to later steps, and no other AWS
   credentials on the runner take precedence over them. The OIDC token, the
   credentials and the JWT are never written to the step's outputs, the
-  job's environment file or the log. The script does log the OIDC token's
-  `iat` and `exp` claims, which are not secret, so its lifetime is on
-  record.
+  job's environment file or the log.
 - **Same token as today, revoked as today.** Same App, repositories and
   permissions as the step it replaces, masked before it becomes an output.
   GitHub fixes an installation token's lifetime at one hour and its token
@@ -177,52 +192,47 @@ action change with the code, as listed in rollout step 2.
   mint a token with any of the App's installed permissions on any
   repository of its installation. The script's two grants limit what the
   jobs ask for, not what a signer could.
-- **Who can sign.** A run of a job in the environment, which admits only
-  `main`; so anyone who can change `main` here, or a repository admin who
-  widens an environment's deployment-branch policy, can mint a token, as
-  today. `main`'s ruleset remains the real gate, and this design does not
-  replace it. For the same reason the trust pins the environment, not
-  `job_workflow_ref` or the workflow file: whoever can change `main` can
-  change the workflow too, so pinning it adds little (decision: Ransom,
-  2026-12-15). This is an exception to the `AGENTS.md` rule that a new OIDC
-  trust pins its workflow, and the implementation amends that rule. AWS
-  admins of the account can also sign, by changing the key policy or the
-  role, and they are a separate group from GitHub admins.
-- **Environments and the trust.** The subject names the environment, not
-  the branch, so the trust is only as narrow as the environment's
-  `main`-only policy, and it is granted only once that policy is verified.
-  AWS rejects a token whose `sub` differs from the configured value, so a
-  change to the repository's OIDC subject template that changes `sub` fails
-  closed. Before deleting or recreating either environment, suspend its
-  role's trust and wait until the suspension has taken effect, so the
-  environment never exists without its gate while AWS trusts it. The
-  trust comes back only under the restore condition below.
+- **Who can sign.** A run of the job's own workflow file from `main`, in
+  its environment; so anyone who can change `main` here can mint a token,
+  as today. `main`'s ruleset remains the real gate, and this design does
+  not replace it. A widened environment branch policy, or a deleted and
+  recreated environment, admits no other branch or workflow, since the
+  trust also pins `job_workflow_ref`. AWS admins of the account can also
+  sign, by changing the key policy or the role, and they are a separate
+  group from GitHub admins.
+- **Trust conditions fail closed.** AWS rejects a token whose `sub` or
+  `job_workflow_ref` differs from the configured value, so a change to the
+  repository's OIDC subject template, a renamed workflow file or a claim
+  format GitHub changes stops minting rather than widening it.
 - **Ending access.** There are two ways to stop signing. Either suspend the
   role's trust, so no new session starts, and once that has taken effect
   revoke the role's outstanding sessions, keeping that revocation in force
   until those sessions would have expired; or disable the KMS key, which
-  stops every signature once it takes effect.
-- **Restoring signing.** Whether after an incident or an environment
-  replacement, the role may sign again, even with a replacement key, only
-  once:
-  - each environment is verified again to admit only `main`, since a
-    widened deployment policy can itself be the cause;
+  stops every signature once it takes effect. Where misuse of the signing
+  access is suspected, containment also retires the affected App key at
+  once, without waiting for the conditions below: an App owner adds a
+  replacement key, imported into a new KMS key as in rollout step 1
+  (GitHub requires an App to keep at least one key), then deletes the
+  affected key, so GitHub no longer accepts JWTs signed with it.
+- **Restoring signing.** After an incident, the role may sign again, even
+  with a replacement key, only once:
   - no run that could misuse it can start again. A re-run uses its
-    original commit and still passes the `main`-only gate, so the cause is
-    fixed on `main`, and every run of an affected commit has finished or
-    been cancelled, queued attempts included, and is then deleted (after
-    its logs are kept) or past GitHub's 30-day re-run window;
-  - AWS can no longer accept any affected job's OIDC token: no such token
-    can be issued after the last affected job ended, so the wait runs from
-    then for the longest OIDC token lifetime the jobs' logged `iat` and
-    `exp` show, plus the five minutes AWS allows for clock skew. If that
-    bound cannot be established, the trust stays suspended;
+    original commit and still passes the trust, so the cause is fixed on
+    `main`, and every run of an affected commit has finished or been
+    cancelled, queued attempts included, and is then deleted (after its
+    logs are kept) or past GitHub's 30-day re-run window;
+  - AWS can no longer accept any affected job's OIDC token. That needs two
+    limits: an independently verified last possible issuance time for such
+    a token, and a maximum OIDC token lifetime backed by GitHub as issuer.
+    The wait runs to the first plus the second, plus the five minutes
+    [IAM allows](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_oidc.html)
+    for clock skew. While either limit is unknown, trust and signing stay
+    suspended; GitHub's OIDC reference states no maximum lifetime;
   - every AWS session issued up to the last possible affected role
     assumption, including while the key was disabled, has expired or been
     revoked;
-  - where misuse of the signing access is suspected, the App's key has
-    been replaced (see below), so GitHub no longer accepts JWTs signed
-    with the old one.
+  - where misuse of the signing access was suspected, the affected App key
+    has been retired, as above.
 - **What outlives a cutoff.** The AWS cutoff leaves App JWTs already signed
   and installation tokens already issued subject to GitHub's own expiry and
   revocation rules. GitHub accepts a JWT with a valid signature, the App as issuer,
@@ -239,7 +249,7 @@ action change with the code, as listed in rollout step 2.
 - **Audit.** CloudTrail records each successful assumption of the role and
   each `Sign` with the KMS key. The role session name carries the run ID
   and attempt as a correlation hint; it is chosen by the caller, and the
-  trust checks only `sub` and `aud`.
+  trust checks only `sub`, `aud` and `job_workflow_ref`.
 - **Untrusted input.** None reaches the script: its inputs are workflow
   literals and environment variables only admins set, and it parses only
   the fields it needs from GitHub's and AWS's responses.
@@ -259,7 +269,8 @@ Dependabot merge first. The fork sync follows once `inspect-ai-fork-sync.yml`
 runs from `main` here and the fork's cutover has deleted its `upstream-sync`
 environment and the old sync key.
 
-1. **AWS.** Verify that the job's environment admits only `main`. An App
+1. **AWS.** Check that the job's environment admits only `main`, as a
+   sanity check; the trust's pin on `main` does not depend on it. An App
    owner lists the App's existing keys by fingerprint, with what uses each:
    the key in the job's environment secret, kept as the rollback key
    through step 2, and any backup of it. (For the sync App the fork's own
@@ -275,18 +286,23 @@ environment and the old sync key.
    the first job) and change the job's workflow and its tests. Update what
    names the key or the token action: `tests/test_repository.py`'s
    App-token check, extended so every mint, the script's included, still
-   names its permissions; `AGENTS.md`, its rules that a job's App token is
-   minted by its first step and that an OIDC trust pins its workflow, and
-   its rules on where the Dependabot job's key lives, which tools it runs
-   and that every App token step names its permissions;
-   `THREAT_MODEL.md`, the job's key guarantees, its list of first-party
-   code (now with the runner's AWS CLI) and the list of jobs holding
-   `id-token: write`; `README.md`, whose fork sync entry names its key
-   secret; and the job's design doc (`design/dependabot-merge.md` or
-   `design/inspect-ai-fork.md`). Set the environment's two variables,
-   merge, and dispatch the workflow on `main` once: the minting job must
-   run, not be skipped by a guard, and mint through KMS. Until step 3 the
-   old key still works, so the change can be reverted.
+   names its permissions; `AGENTS.md`, its rule that a job's App token is
+   minted by its first step, and its rules on where the job's key lives,
+   which tools the job runs and that every App token step names its
+   permissions; `THREAT_MODEL.md`, the job's key guarantees, its list of
+   first-party code and the list of jobs holding `id-token: write`;
+   `README.md`, whose fork sync entry names its key secret; and the job's
+   design doc (`design/dependabot-merge.md` or `design/inspect-ai-fork.md`).
+   The tools rule and the first-party list name, for both jobs, the
+   runner's AWS CLI and the isolated Python script, and for the fork sync
+   its new sparse checkout, where they now say it checks out nothing. Set
+   the environment's two variables, merge, and dispatch the workflow on
+   `main` once: the minting job must run, not be skipped by a guard, mint
+   through KMS and finish successfully using that token (a run with
+   nothing to change suffices). That first mint is also the check of the
+   trust's `job_workflow_ref` value: a wrong value fails closed, AWS
+   refusing the assume-role, and is corrected in the trust before step 3.
+   Until step 3 the old key still works, so the change can be reverted.
 3. **Retire the old key.** Delete the key secret from the environment,
    delete each other key in the App's settings once nothing listed in step
    1 still uses it, and delete every copy of their PEMs (the 1Password
