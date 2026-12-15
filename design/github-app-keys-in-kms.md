@@ -121,7 +121,9 @@ Guarantees:
   no on-disk session cache, no export to later steps, and no other AWS
   credentials on the runner take precedence over them. The OIDC token, the
   credentials and the JWT are never written to the step's outputs, the
-  job's environment file or the log.
+  job's environment file or the log. The script does log the OIDC token's
+  `iat` and `exp` claims, which are not secret, so its lifetime is on
+  record.
 - **Same token as today, revoked as today.** Same App, repositories and
   permissions as the step it replaces, masked before it becomes an output.
   GitHub fixes an installation token's lifetime at one hour and its token
@@ -130,10 +132,10 @@ Guarantees:
   token, whether the job's work succeeded, failed or was cancelled, as long
   as the runner still runs it, as the action's post step does today; a
   failed attempt logs a warning and does not change the job's result.
-  Whenever that revocation does not finish (a failed attempt, a job
-  cancelled, timed out or forcibly terminated before it completes, or a
-  token whose issue response was lost or whose output was not written),
-  the token stays valid until its hour is up.
+  Unless revocation is confirmed (it may fail, the job may be cancelled,
+  time out or be terminated before it completes, or a token's issue
+  response may be lost or its output not written), the token is treated
+  as valid until its hour is up.
 - **Minting failure is loud and has no fallback.** Any failing call while
   minting (OIDC, STS, KMS, GitHub) fails the job with the call and status
   in the log and no token, JWT or credential in it. Nothing falls back to
@@ -141,8 +143,10 @@ Guarantees:
 
 ### The jobs
 
-Each job's permissions become `contents: read` and `id-token: write`. Each
-replaces its `create-github-app-token` step with the script and adds the
+Only the minting jobs, `merge` and `sync`, get job-level permissions:
+`contents: read` and `id-token: write`. The workflow-level `contents: read`
+stays, so any other job, such as the fork sync's `notify`, gets no OIDC
+access. Each minting job replaces its `create-github-app-token` step with the script and adds the
 revoke step. The Dependabot job keeps its order (checkout, mint, merge).
 The fork sync gains a sparse checkout of this repository's
 `.github/scripts` at the run's commit, without persisted credentials and
@@ -192,8 +196,7 @@ action change with the code, as listed in rollout step 2.
   closed. Before deleting or recreating either environment, suspend its
   role's trust and wait until the suspension has taken effect, so the
   environment never exists without its gate while AWS trusts it. The
-  trust comes back only under the restore condition below, with the
-  `main`-only policy verified again.
+  trust comes back only under the restore condition below.
 - **Ending access.** There are two ways to stop signing. Either suspend the
   role's trust, so no new session starts, and once that has taken effect
   revoke the role's outstanding sessions, keeping that revocation in force
@@ -202,16 +205,27 @@ action change with the code, as listed in rollout step 2.
 - **Restoring signing.** Whether after an incident or an environment
   replacement, the role may sign again, even with a replacement key, only
   once:
+  - each environment is verified again to admit only `main`, since a
+    widened deployment policy can itself be the cause;
   - no run that could misuse it can start again. A re-run uses its
     original commit and still passes the `main`-only gate, so the cause is
-    fixed on `main` and every run of an affected commit is deleted (a
-    deleted run cannot be re-run) or past GitHub's 30-day re-run window;
-  - AWS no longer accepts any affected job's OIDC token: the job has ended
-    and the token's `exp`, plus the five minutes AWS allows for clock skew,
-    has passed;
-  - every AWS session from the period has expired or been revoked.
-- **What outlives a cutoff.** None of the above ends what was already
-  issued. GitHub accepts a JWT with a valid signature, the App as issuer,
+    fixed on `main`, and every run of an affected commit has finished or
+    been cancelled, queued attempts included, and is then deleted (after
+    its logs are kept) or past GitHub's 30-day re-run window;
+  - AWS can no longer accept any affected job's OIDC token: no such token
+    can be issued after the last affected job ended, so the wait runs from
+    then for the longest OIDC token lifetime the jobs' logged `iat` and
+    `exp` show, plus the five minutes AWS allows for clock skew. If that
+    bound cannot be established, the trust stays suspended;
+  - every AWS session issued up to the last possible affected role
+    assumption, including while the key was disabled, has expired or been
+    revoked;
+  - where misuse of the signing access is suspected, the App's key has
+    been replaced (see below), so GitHub no longer accepts JWTs signed
+    with the old one.
+- **What outlives a cutoff.** The AWS cutoff leaves App JWTs already signed
+  and installation tokens already issued subject to GitHub's own expiry and
+  revocation rules. GitHub accepts a JWT with a valid signature, the App as issuer,
   and time claims whose `exp` is at most ten minutes ahead when it is
   verified; each JWT expires at its own `exp`. A KMS signature carries no
   signing time, so JWTs signed while access lasted have no common deadline
@@ -260,14 +274,18 @@ environment and the old sync key.
 2. **Code.** Add `.github/scripts/mint_app_token.py` with its tests (with
    the first job) and change the job's workflow and its tests. Update what
    names the key or the token action: `tests/test_repository.py`'s
-   App-token check; `AGENTS.md`, its rules that a job's App token is
-   minted by its first step and that an OIDC trust pins its workflow;
+   App-token check, extended so every mint, the script's included, still
+   names its permissions; `AGENTS.md`, its rules that a job's App token is
+   minted by its first step and that an OIDC trust pins its workflow, and
+   its rules on where the Dependabot job's key lives, which tools it runs
+   and that every App token step names its permissions;
    `THREAT_MODEL.md`, the job's key guarantees, its list of first-party
    code (now with the runner's AWS CLI) and the list of jobs holding
    `id-token: write`; `README.md`, whose fork sync entry names its key
    secret; and the job's design doc (`design/dependabot-merge.md` or
    `design/inspect-ai-fork.md`). Set the environment's two variables,
-   merge, and dispatch the workflow once; it must succeed. Until step 3 the
+   merge, and dispatch the workflow on `main` once: the minting job must
+   run, not be skipped by a guard, and mint through KMS. Until step 3 the
    old key still works, so the change can be reverted.
 3. **Retire the old key.** Delete the key secret from the environment,
    delete each other key in the App's settings once nothing listed in step
