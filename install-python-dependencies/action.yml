@@ -59,8 +59,8 @@ inputs:
       When installing the project, uv still uses [tool.uv.sources] with either
       value. For hashed-requirements, name sources in the requirements file.
       ignore is for unlocked, which needs it, and for hashed-requirements with
-      wheels-only whose requirements file holds no option but --hash. Not
-      with locked.
+      wheels-only. There, ignore requires a flat local UTF-8 file of pins with
+      hashes written as --hash=VALUE. Not with locked.
     default: apply
   package-format:
     description: >-
