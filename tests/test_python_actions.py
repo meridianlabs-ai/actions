@@ -445,14 +445,29 @@ LOCKED_OR_HASHED = [
 
 
 @pytest.mark.parametrize("versions, extra", LOCKED_OR_HASHED)
-def test_project_uv_settings_ignore_is_only_for_unlocked(versions, extra):
-    # locked and hashed-requirements still resolve build requirements at install
-    # time; the project uv settings (the cooldown) must hold those back.
+def test_project_uv_settings_ignore_is_refused_where_uv_may_build(versions, extra):
+    # locked, and hashed-requirements without wheels-only, still resolve build
+    # requirements at install time; the project uv settings (the cooldown) must
+    # hold those back.
     r = check_install(VERSIONS=versions, PYTHON_VERSION="3.11", PROJECT_UV_SETTINGS="ignore", **extra)
     assert r.returncode == 1
     assert r.stdout.splitlines() == [
-        f"::error::project-uv-settings: ignore applies only to versions: unlocked, not {versions}."
+        "::error::project-uv-settings: ignore applies only to versions: unlocked, "
+        "and to versions: hashed-requirements with package-format: wheels-only."
     ]
+
+
+def test_project_uv_settings_ignore_is_accepted_with_hashed_wheels_only():
+    # --no-deps and --only-binary :all: resolve and build nothing, and the hashes
+    # pin every file. inspect_ai's build.yml installs its build toolchain so.
+    r = check_install(
+        VERSIONS="hashed-requirements",
+        PYTHON_VERSION="3.11",
+        REQUIREMENTS_FILE="r.txt",
+        PACKAGE_FORMAT="wheels-only",
+        PROJECT_UV_SETTINGS="ignore",
+    )
+    assert r.returncode == 0, r.stdout
 
 
 @pytest.mark.parametrize("versions, extra", LOCKED_OR_HASHED)
@@ -540,6 +555,22 @@ def test_hashed_runs_venv_then_require_hashes_no_deps(tmp_path):
 def test_hashed_wheels_only_adds_only_binary(tmp_path):
     calls = run_install(tmp_path, VERSIONS="hashed-requirements", ENVIRONMENT_DIR="/tmp/env", REQUIREMENTS_FILE="r.txt", PACKAGE_FORMAT="wheels-only")
     assert calls[1] == "pip install --python /tmp/env --require-hashes --reinstall --only-binary :all: --no-deps -r r.txt"
+
+
+def test_hashed_wheels_only_with_ignore_installs_only_hashed_wheels(tmp_path):
+    # check_inputs allows ignore here because this call resolves and builds nothing.
+    calls = run_install(
+        tmp_path,
+        VERSIONS="hashed-requirements",
+        ENVIRONMENT_DIR="/tmp/env",
+        REQUIREMENTS_FILE="r.txt",
+        PACKAGE_FORMAT="wheels-only",
+        PROJECT_UV_SETTINGS="ignore",
+    )
+    assert calls == [
+        "venv --no-config /tmp/env",
+        "pip install --no-config --python /tmp/env --require-hashes --reinstall --only-binary :all: --no-deps -r r.txt",
+    ]
 
 
 def test_unlocked_runs_venv_then_pip_install_with_exclude_newer_false(tmp_path):
@@ -1246,11 +1277,12 @@ def test_the_check_inputs_step_passes_project_uv_settings_unchanged():
 
 
 def test_self_test_locked_and_hashed_installs_apply_the_project_uv_settings():
-    # Outside the refusal cases, a locked or hashed call that set ignore would stop
-    # in check_inputs. A step that expects to fail (the missing hash) would then
-    # pass for the wrong reason.
+    # Outside the ignore cases named here, a locked or hashed call that set ignore
+    # could stop in check_inputs. A step that expects to fail (the missing hash)
+    # would then pass for the wrong reason.
     jobs = yaml.safe_load(SELF_TEST.read_text())["jobs"]
     seen = []
+    ignore_ids = []
     for name, job in jobs.items():
         for step in job["steps"]:
             inputs = step.get("with") or {}
@@ -1258,12 +1290,18 @@ def test_self_test_locked_and_hashed_installs_apply_the_project_uv_settings():
                 continue
             if inputs.get("versions") not in ("locked", "hashed-requirements"):
                 continue
-            if step.get("id") in ("ignore_locked", "ignore_script", "ignore_hashed"):
+            if step.get("id") in ("ignore_locked", "ignore_script", "ignore_hashed", "ignore_hashed_wheels"):
                 assert inputs["project-uv-settings"] == "ignore", step
+                # Only the wheels-only call passes; a refusal case that were
+                # wheels-only would install instead of stopping.
+                wheels_only = inputs.get("package-format", "any") == "wheels-only"
+                assert wheels_only == (step["id"] == "ignore_hashed_wheels"), step
+                ignore_ids.append(step["id"])
                 continue
             assert inputs.get("project-uv-settings", "apply") == "apply", (name, step.get("name"))
             seen.append(step.get("id"))
     assert "missing_hash" in seen
+    assert sorted(ignore_ids) == ["ignore_hashed", "ignore_hashed_wheels", "ignore_locked", "ignore_script"]
 
 
 def test_the_script_fixture_sets_the_cooldown_its_lock_records():

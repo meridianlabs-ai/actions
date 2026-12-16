@@ -350,7 +350,8 @@ jobs:
 
   # A hashed-requirements install, then uv pip check on the Python environment.
   # A second call into the same environment-dir succeeds. The full closure
-  # passes; a missing hash and a short closure both fail.
+  # passes; a missing hash and a short closure both fail. A wheels-only call
+  # that ignores the project uv settings installs.
   hashed-and-pip-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -378,6 +379,19 @@ jobs:
       - name: uv pip check passes on the full closure
         shell: bash
         run: uv pip check --python "${{ runner.temp }}/hashed-env"
+      # check_inputs allows ignore here: a hashed wheels-only install resolves
+      # and builds nothing.
+      - name: A wheels-only call with project-uv-settings ignore installs
+        id: ignore_hashed_wheels
+        uses: ./install-python-dependencies
+        with:
+          versions: hashed-requirements
+          python-version: "3.11"
+          requirements-file: ${{ env.HASHED_DIR }}/requirements.txt
+          environment-dir: ${{ runner.temp }}/ignore-hashed-wheels-env
+          package-format: wheels-only
+          project-uv-settings: ignore
+          actions-cache: none
       - name: A missing hash fails before install
         id: missing_hash
         continue-on-error: true
@@ -589,7 +603,7 @@ jobs:
           project-dir: ${{ env.SCRIPT_DIR }}
           script: do_thing.py
           project-uv-settings: ignore
-      - name: project-uv-settings ignore with hashed-requirements stops
+      - name: project-uv-settings ignore with hashed-requirements without wheels-only stops
         id: ignore_hashed
         continue-on-error: true
         uses: ./install-python-dependencies
