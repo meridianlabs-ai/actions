@@ -111,8 +111,10 @@ tab](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-con
 GitHub's [OIDC reference](https://docs.github.com/en/actions/reference/security/oidc)
 defines the claim only for jobs that call a reusable workflow, which
 neither job does; that GitHub sets it to the job's own workflow file and
-ref, as above, is observed, not documented. Renaming or moving either
-workflow file needs its trust changed first, or minting fails closed.
+ref, as above, is observed, not documented. Minting fails closed whenever
+the running workflow file differs from the trusted path, so renaming or
+moving either file changes its trust first, and a run of the old path
+fails until the rename lands.
 
 ### The minting script
 
@@ -273,11 +275,13 @@ None.
 ## Implementation and rollout
 
 Dependabot merge first. The fork sync follows once an owner has confirmed
-that the fork's own `upstream-sync` environment and the sync key it held
-are deleted.
+that `inspect-ai-fork-sync.yml` runs from `main` here and that the fork's
+own `upstream-sync` environment and the sync key it held are deleted.
 
-1. **AWS.** Check that the job's environment admits only `main`, as a
-   sanity check; the trust's pin on `main` does not depend on it. An App
+1. **AWS.** Check that the job's environment admits only `main`, and
+   keep it so while it holds the rollback key, whose secret the
+   environment's branch policy protects; the trust's pin on `main` does
+   not depend on it. An App
    owner lists the App's existing keys by fingerprint, with what uses each:
    the key in the job's environment secret, kept as the rollback key
    through step 2, and any backup of it. (For the sync App the fork's own
@@ -288,9 +292,12 @@ are deleted.
    fingerprint in the App's settings. Then every recoverable copy of the
    new key outside KMS is deleted: the downloaded PEM and every file made
    from it for the import, such as the PKCS#8 conversion and the wrapped
-   key material. If the import is abandoned, the new key is deleted from
-   the App and every copy of it destroyed, and the job keeps its rollback
-   key.
+   key material. That includes copies in aws-config's stack configuration,
+   its state and their earlier versions, and Git history, encrypted or
+   not: key material never enters them. If the cutover is abandoned at
+   any point up to step 3, the role's trust is suspended and its sessions
+   revoked, the new key is deleted from the App and every copy of it
+   destroyed, and the job keeps its rollback key.
 2. **Code.** Add `.github/scripts/mint_app_token.py` with its tests (with
    the first job) and change the job's workflow and its tests. Update what
    names the key or the token action: `tests/test_repository.py`'s
@@ -311,7 +318,8 @@ are deleted.
    nothing to change suffices). That first mint is also the check of the
    trust's `job_workflow_ref` value: a wrong value fails closed, AWS
    refusing the assume-role, and is corrected in the trust before step 3.
-   Until step 3 the old key still works, so the change can be reverted.
+   Until step 3 the old key still works, so the change can be reverted,
+   with the cleanup of step 1 for an abandoned cutover.
 3. **Retire the old key.** Delete the key secret from the environment,
    delete each other key in the App's settings once nothing listed in step
    1 still uses it, and delete every copy of their PEMs (the 1Password
