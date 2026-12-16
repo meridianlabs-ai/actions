@@ -28,8 +28,8 @@ only `main` and requires no reviewer:
   `meridian-dependabot-merger`, from the `dependabot-merger` environment.
   That App's approval meets each participating repository's one-approval
   rule ([design](dependabot-merge.md#identity-and-credentials)).
-- `inspect-ai-fork-sync.yml`, which takes over the fork's upstream sync
-  once it moves here from the fork's own repository, reads
+- `inspect-ai-fork-sync.yml`, the fork's upstream sync
+  ([design](inspect-ai-fork.md#keeping-the-fork-in-sync)), reads
   `SYNC_APP_PRIVATE_KEY`, the key of `meridian-inspect-sync`, from the
   `inspect-ai-fork-sync` environment. That App can update the fork's `main`
   past its update ruleset and has Workflows write.
@@ -59,7 +59,7 @@ Non-goals:
 - Both jobs run on `ubuntu-latest`, declare only `contents: read` for the
   job token, use no cache, and run only first-party code (decision: Ransom,
   2026-12-11; `tests/test_dependabot_merge.py`, and
-  `tests/test_inspect_ai_fork_sync.py` with the fork move). The Dependabot
+  `tests/test_inspect_ai_fork_sync.py`). The Dependabot
   job checks out this repository and runs its script under `python3 -I -S`
   with the standard library; the fork sync checks out nothing and runs
   only the token action and git in shell.
@@ -198,7 +198,9 @@ action change with the code, as listed in rollout step 2.
   as today. `main`'s ruleset remains the real gate, and this design does
   not replace it. A widened environment branch policy, or a deleted and
   recreated environment, admits no other branch or workflow, since the
-  trust also pins `job_workflow_ref`. AWS admins of the account can also
+  trust also pins `job_workflow_ref`. That pin admits any run of the file
+  on `main`, a re-run of an earlier KMS-enabled run included, since a
+  re-run keeps its original commit and ref. AWS admins of the account can also
   sign, by changing the key policy or the role, and they are a separate
   group from GitHub admins.
 - **Trust conditions fail closed.** AWS rejects a token whose `sub` or
@@ -230,10 +232,11 @@ action change with the code, as listed in rollout step 2.
     replacement. GitHub then accepts no JWT signed with a retired key. The
     unused replacement is itself deleted once a key imported into a new
     KMS key is added to the App, as in rollout steps 1 and 3.
-  - Revoke each installation token known to be exposed, and have an
-    owner of `meridianlabs-ai`, the organization both Apps are installed
-    on, suspend each affected installation in the organization's GitHub
-    settings. Only the party that suspended an installation can lift the
+  - Have an owner of `meridianlabs-ai`, the organization both Apps are
+    installed on, suspend each affected installation at once in the
+    organization's GitHub settings, while responders revoke each exposed
+    installation token whose value they hold (GitHub revokes only the
+    token presented). Only the party that suspended an installation can lift the
     suspension, so the hold does not depend on the affected App's
     identity. It stays until the owners decide to lift it.
 - **Restoring signing.** Trust, signing and the installation stay
@@ -244,13 +247,12 @@ action change with the code, as listed in rollout step 2.
 - **What outlives a cutoff.** Suspending the trust and revoking the
   role's sessions stop new signatures, but not what was already issued.
   An App JWT already signed stays valid until its own `exp`, which GitHub
-  accepts at most ten minutes ahead when it verifies it; retiring the
-  App's key stops every exchange under it. An installation token already
+  accepts at most ten minutes ahead when it verifies it; once the App's
+  key is retired GitHub accepts no new JWT authentication under it. An
+  installation token already
   issued lasts until it is revoked or its hour is up; while its
   installation is suspended the App cannot access the organization's
-  resources, which covers the tokens nobody can revoke. A replacement App key
-  needs a new KMS key, since an asymmetric KMS key takes back only its
-  original material.
+  resources, which covers the tokens nobody can revoke.
 - **Audit.** CloudTrail records each successful assumption of the role and
   each `Sign` with the KMS key. The role session name carries the run ID
   and attempt as a correlation hint; it is chosen by the caller, and the
@@ -270,9 +272,9 @@ None.
 
 ## Implementation and rollout
 
-Dependabot merge first. The fork sync follows once `inspect-ai-fork-sync.yml`
-runs from `main` here and the fork's cutover has deleted its `upstream-sync`
-environment and the old sync key.
+Dependabot merge first. The fork sync follows once an owner has confirmed
+that the fork's own `upstream-sync` environment and the sync key it held
+are deleted.
 
 1. **AWS.** Check that the job's environment admits only `main`, as a
    sanity check; the trust's pin on `main` does not depend on it. An App
@@ -286,7 +288,9 @@ environment and the old sync key.
    fingerprint in the App's settings. Then every recoverable copy of the
    new key outside KMS is deleted: the downloaded PEM and every file made
    from it for the import, such as the PKCS#8 conversion and the wrapped
-   key material.
+   key material. If the import is abandoned, the new key is deleted from
+   the App and every copy of it destroyed, and the job keeps its rollback
+   key.
 2. **Code.** Add `.github/scripts/mint_app_token.py` with its tests (with
    the first job) and change the job's workflow and its tests. Update what
    names the key or the token action: `tests/test_repository.py`'s
