@@ -10,7 +10,8 @@ it.
 repos: reusable release workflows and composite actions (`README.md`,
 `RELEASING.md`), the scheduled test runs of `inspect_ai` and `inspect_swe`
 (`INSPECT_AI_TESTS.md`), a weekly link check of the published docs
-sites, and the hourly Dependabot merge job (`design/dependabot-merge.md`). It also holds
+sites, the hourly Dependabot merge job (`design/dependabot-merge.md`), and the
+hourly fast-forward of the inspect_ai fork's `main` to upstream. It also holds
 `DEPENDENCIES.md`, the one description of how the Inspect repositories
 install and change dependencies. The
 workflows are the product; there is no application code.
@@ -27,6 +28,7 @@ where the script calls them (`tests/test_scheduled_workflows.py`,
 `tests/test_release_notes_heading.py` the release workflows' heading rename,
 `tests/test_build_python_dist_workflow.py` the shared build job's permissions and steps,
 `tests/test_dependabot_merge.py` the Dependabot merge job's script and workflow,
+`tests/test_inspect_ai_fork_sync.py` the fork sync's workflow and its push,
 `tests/test_app_token_minting.py` that no workflow hardcodes the machine account's identity, and
 `tests/test_repository.py` checks that every App token step names its
 permissions and that `tests.yml` runs on every pull request).
@@ -86,8 +88,9 @@ the running commit; those findings don't count against a change. Neither does
   nothing else, and its writes land in a separate job from what it
   produced. Mint the narrowest token for a write, in the job that writes;
   every App token step names its permissions (`permission-*`). The
-  Dependabot merge job holds its App key and runs only first-party actions
-  and the standard library (see `THREAT_MODEL.md`).
+  Dependabot merge job and the inspect_ai fork sync hold their App keys and
+  run only first-party actions, the standard library and plain shell (see
+  `THREAT_MODEL.md`).
 
 These rules hold as well. Review checks them; no test checks them in every
 workflow.

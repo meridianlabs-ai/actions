@@ -1,5 +1,5 @@
 # actions
-This repository holds shared GitHub Actions and workflows: release automation, Slack actions and Python CI actions. The Meridian repos use them. UKGovernmentBEIS/inspect_ai uses the Python CI actions and `pr-title-lint.yml`. This repository also runs the scheduled tests of inspect_ai and inspect_swe, and a weekly docs link check. To report a vulnerability, read [SECURITY.md](SECURITY.md). For what these workflows trust and guarantee, read [THREAT_MODEL.md](THREAT_MODEL.md).
+This repository holds shared GitHub Actions and workflows: release automation, Slack actions and Python CI actions. The Meridian repos use them. UKGovernmentBEIS/inspect_ai uses the Python CI actions and `pr-title-lint.yml`. This repository also runs the scheduled tests of inspect_ai and inspect_swe, a weekly docs link check, and the hourly sync of the inspect_ai fork's `main`. To report a vulnerability, read [SECURITY.md](SECURITY.md). For what these workflows trust and guarantee, read [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## Reusable release workflows
 
@@ -90,6 +90,16 @@ Checks the published docs sites of inspect_ai, inspect_scout, inspect_viz, inspe
 - Checks the live sites, so a broken link shows up once it is deployed.
 - The run summary lists each broken link and the page it is on. The Slack message links to it and does not ping the channel.
 - A push that changes the workflow or `lychee.toml` runs the check without posting to Slack.
+
+### Inspect AI Fork Sync
+
+Every hour at :17, fast-forwards `main` of the fork meridianlabs-ai/inspect_ai to `main` of UKGovernmentBEIS/inspect_ai, so the fork stays a mirror of upstream.
+
+- **File**: `.github/workflows/inspect-ai-fork-sync.yml`
+- **Design**: [design/inspect-ai-fork.md](design/inspect-ai-fork.md)
+- Pushes as the GitHub App `meridian-inspect-sync`, installed only on the fork. The job runs only on `main` of this repository, in the `inspect-ai-fork-sync` environment, which holds the App key (secret `SYNC_APP_PRIVATE_KEY`) and its ID (variable `SYNC_APP_ID`).
+- Never merges or forces. If the fork's `main` has a commit upstream lacks, the push is rejected and the run fails.
+- When GitHub runs the Slack job after a failed or cancelled sync, it posts to Slack with a link to that run attempt. A successful run posts nothing. A cancellation can stop the Slack job before it starts, and a force-cancel can prevent delivery, so a cancelled run may post nothing.
 
 ### Inspect AI Scheduled Tests
 
