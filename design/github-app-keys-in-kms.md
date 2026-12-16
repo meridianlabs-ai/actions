@@ -81,9 +81,11 @@ Non-goals:
 
 ### What aws-config provides, per job
 
-For each of `dependabot-merger` and `inspect-ai-fork-sync`, in one AWS
-account whose admins are a separate group from GitHub's org and repository
-admins:
+In one AWS account whose admins are a separate group from GitHub's org and
+repository admins, aws-config provides once the account's GitHub OIDC
+provider, for issuer `https://token.actions.githubusercontent.com` with
+audience `sts.amazonaws.com`, which both roles trust. Then for each of
+`dependabot-merger` and `inspect-ai-fork-sync`:
 
 - **A KMS key**: key spec `RSA_2048`, usage `SIGN_VERIFY`, imported key
   material with no expiry, holding a newly generated private key of that
@@ -228,49 +230,27 @@ action change with the code, as listed in rollout step 2.
     replacement. GitHub then accepts no JWT signed with a retired key. The
     unused replacement is itself deleted once a key imported into a new
     KMS key is added to the App, as in rollout steps 1 and 3.
-  - Revoke each installation token known to be exposed. Revocation needs
-    the token itself, so unless every potentially exposed token is
-    accounted for and its revocation confirmed, suspend each affected
-    installation of the App at once, and keep it suspended until one hour
-    after the last possible issuance of such a token. Where signing was at
-    risk, that is when the retirement of the last affected App key,
-    rollback key included, took effect.
-- **Restoring signing.** Trust and signing stay suspended until every
-  condition below holds. A replacement KMS key may be built in the
-  meantime, as in rollout step 1, but no policy or grant, the replacement
-  key's own key policy included, lets the role sign with it, and the trust is
-  not restored, before then. There is no faster path (decision: Ransom,
-  2026-12-15): unless separately paused, the hourly runs fail at minting
-  and the fork sync's failures raise its alerts.
-  - No run that could misuse the access can start again. A re-run uses its
-    original commit and still passes the trust, so the cause is fixed on
-    `main`, and every run of an affected commit has stopped, as above, and
-    is then deleted (after its logs are kept) or past GitHub's 30-day
-    re-run window.
-  - AWS can no longer accept any affected job's OIDC token: an
-    independently verified last possible issuance time for such a token,
-    plus a maximum OIDC token lifetime backed by GitHub as issuer, plus
-    the five minutes
-    [IAM allows](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_oidc.html)
-    for clock skew, has passed. GitHub's OIDC reference states no maximum
-    lifetime, so this holds only once GitHub states one.
-  - Every AWS session issued up to the last possible affected role
-    assumption has expired or been revoked.
-  - Every App key that may have been exposed has been retired, as above.
-- **What outlives a cutoff.** The AWS cutoff leaves App JWTs already signed
-  and installation tokens already issued subject to GitHub's own expiry and
-  revocation rules. GitHub accepts a JWT with a valid signature, the App as issuer,
-  and time claims whose `exp` is at most ten minutes ahead when it is
-  verified; each JWT expires at its own `exp`. A KMS signature carries no
-  signing time, so JWTs signed while access lasted have no common deadline
-  measured from the AWS cutoff. Deleting the App's key at GitHub stops all
-  remaining exchanges under it. A replacement App key needs a new KMS key,
-  since an asymmetric KMS key takes back only its original material; the
-  role's grant and `APP_SIGNING_KEY_ARN` move to it only under the restore
-  conditions above. Installation
-  tokens already issued last until revoked or until their hour is up. So a
-  leaked installation token needs no key rotation, while suspected misuse
-  of the signing access does.
+  - Revoke each installation token known to be exposed, and have an
+    owner of `meridianlabs-ai`, the organization both Apps are installed
+    on, suspend each affected installation in the organization's GitHub
+    settings. Only the party that suspended an installation can lift the
+    suspension, so the hold does not depend on the affected App's
+    identity. It stays until the owners decide to lift it.
+- **Restoring signing.** Trust, signing and the installation stay
+  suspended until the owners decide to restore them, with a replacement
+  KMS key set up as in rollout step 1; no policy lets the role sign with
+  it before then (decision: Ransom, 2026-12-16). Until then the hourly
+  runs fail at minting, and the fork sync's failures raise its alerts.
+- **What outlives a cutoff.** Suspending the trust and revoking the
+  role's sessions stop new signatures, but not what was already issued.
+  An App JWT already signed stays valid until its own `exp`, which GitHub
+  accepts at most ten minutes ahead when it verifies it; retiring the
+  App's key stops every exchange under it. An installation token already
+  issued lasts until it is revoked or its hour is up; while its
+  installation is suspended the App cannot access the organization's
+  resources, which covers the tokens nobody can revoke. A replacement App key
+  needs a new KMS key, since an asymmetric KMS key takes back only its
+  original material.
 - **Audit.** CloudTrail records each successful assumption of the role and
   each `Sign` with the KMS key. The role session name carries the run ID
   and attempt as a correlation hint; it is chosen by the caller, and the
