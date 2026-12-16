@@ -22,7 +22,9 @@ The rules:
     hashed-requirements with package-format wheels-only. locked, and
     hashed-requirements that may build, keep the project uv settings, so the
     cooldown still holds back the build requirements uv resolves at install
-    time. A hashed wheels-only install resolves and builds nothing.
+    time. A hashed wheels-only install resolves and builds nothing, so long as
+    its requirements file holds no option but --hash (--no-binary <package>
+    would build that package).
   - unlocked with project-install skip installs at least one package and has
     no extras.
   - wheels-only is not for locked.
@@ -38,6 +40,7 @@ The rules:
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 VERSIONS_VALUES = ("locked", "hashed-requirements", "unlocked")
@@ -94,6 +97,26 @@ def items(value: str) -> list[str]:
 
 def is_local_path(item: str) -> bool:
     return item.startswith(("/", "./", "../")) or item in (".", "..")
+
+
+def option_line(path: str) -> int:
+    """Return the number of the first line of a requirements file that holds an
+    option other than --hash=, or 0 if none does. Stop if the file is missing.
+
+    Each physical line is checked on its own, so an option is found wherever a
+    continuation puts it.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        fail("requirements-file", f"'{path}' is not a readable file.")
+    for number, text in enumerate(lines, 1):
+        # A comment starts at '#' at the line start or after whitespace.
+        text = re.sub(r"(^|\s)#.*", "", text)
+        if any(t.startswith("-") and not t.startswith("--hash=") for t in text.split()):
+            return number
+    return 0
 
 
 def main() -> None:
@@ -190,6 +213,18 @@ def main() -> None:
             "ignore applies only to versions: unlocked, and to versions: hashed-requirements "
             "with package-format: wheels-only.",
         )
+    if v["project-uv-settings"] == "ignore" and hashed_wheels:
+        # An option in the file can undo wheels-only (--no-binary <package>
+        # builds that package) or bring in lines not checked here (-r, -c).
+        # The install step runs in project-dir, so the path is relative to it.
+        path = os.path.join(v["project-dir"], v["requirements-file"])
+        line = option_line(path)
+        if line:
+            fail(
+                "requirements-file",
+                f"line {line} holds an option other than --hash. With project-uv-settings: ignore, "
+                "the file holds only pinned requirements and their hashes.",
+            )
 
     # script runs its own Python environment in the uv cache.
     if v["script"]:

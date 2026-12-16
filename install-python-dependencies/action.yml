@@ -56,9 +56,11 @@ inputs:
   project-uv-settings:
     description: >-
       Whether uv.toml and the [tool.uv] settings apply: apply or ignore.
-      [tool.uv.sources] applies with both values. ignore is for unlocked,
-      which needs it, and for hashed-requirements with wheels-only. Not with
-      locked.
+      When installing the project, uv still uses [tool.uv.sources] with either
+      value. For hashed-requirements, name sources in the requirements file.
+      ignore is for unlocked, which needs it, and for hashed-requirements with
+      wheels-only whose requirements file holds no option but --hash. Not
+      with locked.
     default: apply
   package-format:
     description: >-

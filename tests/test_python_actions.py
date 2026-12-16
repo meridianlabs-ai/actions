@@ -457,17 +457,62 @@ def test_project_uv_settings_ignore_is_refused_where_uv_may_build(versions, extr
     ]
 
 
+def check_hashed_wheels_ignore(project_dir: Path, requirements_file: str, **inputs: str) -> subprocess.CompletedProcess:
+    return check_install(
+        VERSIONS="hashed-requirements",
+        PYTHON_VERSION="3.11",
+        PROJECT_DIR=str(project_dir),
+        REQUIREMENTS_FILE=requirements_file,
+        PACKAGE_FORMAT="wheels-only",
+        PROJECT_UV_SETTINGS="ignore",
+        **inputs,
+    )
+
+
 def test_project_uv_settings_ignore_is_accepted_with_hashed_wheels_only():
     # --no-deps and --only-binary :all: resolve and build nothing, and the hashes
     # pin every file. inspect_ai's build.yml installs its build toolchain so.
-    r = check_install(
-        VERSIONS="hashed-requirements",
-        PYTHON_VERSION="3.11",
-        REQUIREMENTS_FILE="r.txt",
-        PACKAGE_FORMAT="wheels-only",
-        PROJECT_UV_SETTINGS="ignore",
-    )
+    # The fixture is uv pip compile output, with '# via -r' comments; the path is
+    # relative to project-dir.
+    r = check_hashed_wheels_ignore(FIXTURES / "hashed", "requirements.txt")
     assert r.returncode == 0, r.stdout
+
+
+PIN = "six==1.17.0 \\\n    --hash=sha256:" + "0" * 64 + "\n"
+
+
+@pytest.mark.parametrize(
+    "text, line",
+    [
+        # uv builds a package named in --no-binary, despite --only-binary :all:.
+        (f"--no-binary six\n{PIN}", 1),
+        # An include brings in lines this check does not read.
+        (f"{PIN}-r other.txt\n", 3),
+        # An option on a continuation line counts the same.
+        ("six==1.17.0 \\\n    --no-binary six\n", 2),
+    ],
+)
+def test_project_uv_settings_ignore_refuses_an_option_in_the_requirements_file(tmp_path, text, line):
+    (tmp_path / "r.txt").write_text(text)
+    r = check_hashed_wheels_ignore(tmp_path, "r.txt")
+    assert r.returncode == 1
+    assert r.stdout.splitlines() == [
+        f"::error::requirements-file: line {line} holds an option other than --hash. With "
+        "project-uv-settings: ignore, the file holds only pinned requirements and their hashes."
+    ]
+
+
+def test_project_uv_settings_ignore_refuses_a_missing_requirements_file(tmp_path):
+    r = check_hashed_wheels_ignore(tmp_path, "r.txt")
+    assert r.returncode == 1
+    assert r.stdout.splitlines() == [f"::error::requirements-file: '{tmp_path / 'r.txt'}' is not a readable file."]
+
+
+def test_project_uv_settings_ignore_keeps_also_install_without_deps_out():
+    # An also-install-without-deps item installs without hashes or wheels-only.
+    r = check_hashed_wheels_ignore(FIXTURES / "hashed", "requirements.txt", WITHOUT_DEPS="./pkg")
+    assert r.returncode == 1
+    assert r.stdout.splitlines() == ["::error::also-install-without-deps: does not apply to versions: hashed-requirements."]
 
 
 @pytest.mark.parametrize("versions, extra", LOCKED_OR_HASHED)
@@ -1274,6 +1319,10 @@ def test_the_check_inputs_step_passes_project_uv_settings_unchanged():
     steps = yaml.safe_load((INSTALL / "action.yml").read_text())["runs"]["steps"]
     check = next(s for s in steps if s.get("name") == "Check inputs")
     assert check["env"]["PROJECT_UV_SETTINGS"] == "${{ inputs.project-uv-settings }}"
+    # And Install acts on the same values check_inputs allowed: ignore only with wheels-only.
+    install = next(s for s in steps if s.get("name") == "Install")
+    for env, name in (("PROJECT_UV_SETTINGS", "project-uv-settings"), ("PACKAGE_FORMAT", "package-format")):
+        assert check["env"][env] == install["env"][env] == f"${{{{ inputs.{name} }}}}"
 
 
 def test_self_test_locked_and_hashed_installs_apply_the_project_uv_settings():
@@ -1281,6 +1330,15 @@ def test_self_test_locked_and_hashed_installs_apply_the_project_uv_settings():
     # could stop in check_inputs. A step that expects to fail (the missing hash)
     # would then pass for the wrong reason.
     jobs = yaml.safe_load(SELF_TEST.read_text())["jobs"]
+    # Each ignore step: its versions, whether it has a script, whether it is
+    # wheels-only, and whether it must pass. A refusal case that changed shape
+    # could stop for another reason (a requirements-file with locked) or install.
+    ignore_steps = {
+        "ignore_locked": ("locked", False, False, False),
+        "ignore_script": ("locked", True, False, False),
+        "ignore_hashed": ("hashed-requirements", False, False, False),
+        "ignore_hashed_wheels": ("hashed-requirements", False, True, True),
+    }
     seen = []
     ignore_ids = []
     for name, job in jobs.items():
@@ -1288,20 +1346,24 @@ def test_self_test_locked_and_hashed_installs_apply_the_project_uv_settings():
             inputs = step.get("with") or {}
             if "install-python-dependencies" not in str(step.get("uses", "")):
                 continue
-            if inputs.get("versions") not in ("locked", "hashed-requirements"):
-                continue
-            if step.get("id") in ("ignore_locked", "ignore_script", "ignore_hashed", "ignore_hashed_wheels"):
+            if step.get("id") in ignore_steps:
+                versions, script, wheels_only, passes = ignore_steps[step["id"]]
                 assert inputs["project-uv-settings"] == "ignore", step
-                # Only the wheels-only call passes; a refusal case that were
-                # wheels-only would install instead of stopping.
-                wheels_only = inputs.get("package-format", "any") == "wheels-only"
-                assert wheels_only == (step["id"] == "ignore_hashed_wheels"), step
+                assert inputs["versions"] == versions, step
+                assert bool(inputs.get("script")) == script, step
+                assert (inputs.get("package-format", "any") == "wheels-only") == wheels_only, step
+                if passes:
+                    assert "continue-on-error" not in step and "if" not in step, step
+                else:
+                    assert step["continue-on-error"] is True, step
                 ignore_ids.append(step["id"])
+                continue
+            if inputs.get("versions") not in ("locked", "hashed-requirements"):
                 continue
             assert inputs.get("project-uv-settings", "apply") == "apply", (name, step.get("name"))
             seen.append(step.get("id"))
     assert "missing_hash" in seen
-    assert sorted(ignore_ids) == ["ignore_hashed", "ignore_hashed_wheels", "ignore_locked", "ignore_script"]
+    assert sorted(ignore_ids) == sorted(ignore_steps)
 
 
 def test_the_script_fixture_sets_the_cooldown_its_lock_records():
