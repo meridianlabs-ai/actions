@@ -43,9 +43,9 @@ def settings(monkeypatch, tmp_path):
     return shared
 
 
-def issue(labels=None, author="issue-author", repo=LOCAL_REPO):
-    """A linked closing issue as fetch_ctx shapes it (not the PR author unless a test says so)."""
-    return {"author": author, "repo": repo, "labels": labels or []}
+def issue(labels=None, repo=LOCAL_REPO):
+    """An open linked closing issue as fetch_ctx shapes it."""
+    return {"repo": repo, "labels": labels or []}
 
 
 def make_ctx(**overrides):
@@ -56,7 +56,7 @@ def make_ctx(**overrides):
         "author_is_team": False,  # the permission lookup's answer
         "pr_labels": [],
         "files": [{"filename": "src/pkg/x.py", "additions": 40, "deletions": 3}],
-        # closing issues: [{"author": login, "repo": nameWithOwner, "labels": [...]}]
+        # open closing issues: [{"repo": nameWithOwner, "labels": [...]}]
         "linked_issues": [],
         "qualified_users": {111222},  # account ids from .github/qualified.yml
     }
@@ -76,6 +76,31 @@ def test_parse_qualified():
 def test_parse_qualified_non_numeric_entry_raises():
     with pytest.raises(ValueError, match="numeric"):
         pr_gate.parse_qualified("users:\n  - somelogin\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "users:\n  -123\n",  # no space: YAML reads a negative number
+        "users:\n  -\n",
+        "users: [1, 2]\n",
+        "Users:\n  - 1\n",
+        "user:\n  - 1\n",
+        "  - 1\nusers:\n",  # an entry above the key
+        "users:\n  - 1\nother:\n  - 2\n",
+        "users:\n  - 1 # who\n",
+        "",
+        "# only a comment\n",
+    ],
+)
+def test_a_list_the_gate_cannot_read_whole_is_refused(text):
+    # A line silently skipped is a person silently closed.
+    with pytest.raises(ValueError, match="qualified.yml"):
+        pr_gate.parse_qualified(text)
+
+
+def test_an_empty_list_is_the_key_alone():
+    assert pr_gate.parse_qualified("# nobody yet\nusers:\n") == set()
 
 
 # --- trivial carve-out ---
@@ -309,17 +334,6 @@ def test_linked_issue_without_accepted_fails():
     assert v.verdict == "close" and v.tier == "needs-issue"
 
 
-def test_self_filed_accepted_issue_passes():
-    # Who filed the issue is irrelevant — only the `accepted` label matters.
-    v = pr_gate.decide(make_ctx(linked_issues=[issue(["accepted"], author="somebody")]))
-    assert v.verdict == "pass" and v.tier == "issue-approved"
-
-
-def test_self_filed_unaccepted_issue_fails():
-    v = pr_gate.decide(make_ctx(linked_issues=[issue(author="somebody")]))
-    assert v.verdict == "close" and v.tier == "needs-issue"
-
-
 # --- deferred veto: a deferred linked issue closes the PR for every
 # automatic pass; only the human-vouched qualified tier goes through ---
 
@@ -375,8 +389,8 @@ def test_unaccepted_plus_other_accepted_issue_passes():
     v = pr_gate.decide(
         make_ctx(
             linked_issues=[
-                issue(author="somebody"),
-                issue(["accepted"], author="someone-else"),
+                issue(),
+                issue(["accepted"]),
             ]
         )
     )
@@ -387,7 +401,7 @@ def test_trivial_passes_despite_unaccepted_issue():
     v = pr_gate.decide(
         make_ctx(
             files=[{"filename": "README.md", "additions": 2, "deletions": 0}],
-            linked_issues=[issue(author="somebody")],
+            linked_issues=[issue()],
         )
     )
     assert v.verdict == "pass" and v.tier == "trivial"
@@ -680,7 +694,9 @@ def test_a_failed_permission_lookup_stops_the_run_without_a_write(monkeypatch):
     def failing(*args):
         if args[0].endswith("/permission"):
             raise subprocess.CalledProcessError(1, "gh")
-        return fake.gh_json(*args) if "/pulls/42" in args[0] else no_issues(*args)
+        return (
+            fake.gh_json(*args) if args[0].endswith("/pulls/42") else no_issues(*args)
+        )
 
     monkeypatch.setattr(pr_gate, "gh_json", failing)
     monkeypatch.setattr(pr_gate, "gh", fake.gh)
@@ -712,20 +728,87 @@ def test_linked_issues_or_labels_beyond_one_page_stop_the_run(
     # An `accepted` or a `deferred` the gate did not read could change the
     # verdict either way, so it decides nothing.
     monkeypatch.chdir(tmp_path)
-    node = {
-        "author": None,
-        "repository": {"nameWithOwner": LOCAL_REPO},
-        "labels": {"nodes": [{"name": "bug"}]},
-    }
+    one = node(["bug"])
 
     def fake_gh_json(*args):
         if args[0] == "graphql":
-            return graphql_response([node], **more)
+            return graphql_response([one], **more)
         return no_issues(*args)
 
     monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
     with pytest.raises(SystemExit, match="more"):
         pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
+
+
+def node(labels, state="OPEN", repo=LOCAL_REPO):
+    return {
+        "state": state,
+        "repository": {"nameWithOwner": repo},
+        "labels": {"nodes": [{"name": name} for name in labels]},
+    }
+
+
+def linked(monkeypatch, tmp_path, nodes):
+    monkeypatch.chdir(tmp_path)
+
+    def fake_gh_json(*args):
+        if args[0] == "graphql":
+            return graphql_response(nodes)
+        return no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
+    return pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
+
+
+def test_a_closed_accepted_issue_grants_nothing(monkeypatch, tmp_path):
+    # Otherwise any old accepted issue is a pass for whoever links it.
+    ctx = linked(monkeypatch, tmp_path, [node(["accepted"], state="CLOSED")])
+    assert ctx["linked_issues"] == []
+    assert pr_gate.decide(ctx).tier == "needs-issue"
+
+
+def test_a_closed_deferred_issue_does_not_veto(monkeypatch, tmp_path):
+    nodes = [node(["deferred"], state="CLOSED"), node(["accepted"])]
+    ctx = linked(monkeypatch, tmp_path, nodes)
+    assert pr_gate.decide(ctx).tier == "issue-approved"
+
+
+def test_graphql_variables_are_sent_as_text(monkeypatch, tmp_path):
+    # -F would turn a repository named `123` or `true` into a non-string.
+    monkeypatch.chdir(tmp_path)
+    sent = []
+
+    def fake_gh_json(*args):
+        if args[0] == "graphql":
+            sent.append(args)
+        return no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
+    pr_gate.fetch_ctx("owner/123", 42, "somebody", 999999)
+    (args,) = sent
+    assert args[args.index("owner=owner") - 1] == "-f"
+    assert args[args.index("name=123") - 1] == "-f"
+    assert args[args.index("number=42") - 1] == "-F"
+
+
+def test_pr_labels_are_read_a_full_page(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    asked = []
+
+    def fake_gh_json(*args):
+        asked.append(args[0])
+        return no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
+    pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
+    assert f"repos/{LOCAL_REPO}/issues/42/labels?per_page=100" in asked
+
+
+def test_the_action_always_uses_the_job_token():
+    # The gate knows its own comment by `github-actions[bot]`.
+    assert "github-token" not in ACTION["inputs"]
+    (step,) = ACTION["runs"]["steps"]
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
 
 
 def test_linked_issue_labels_are_read_a_full_page_at_a_time(monkeypatch, tmp_path):
@@ -754,7 +837,7 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
     def fake_gh_json(*args):
         if "/files" in args[0]:
             return [{"filename": "src/pkg/x.py", "additions": 1, "deletions": 0}]
-        if args[0].endswith("/labels"):
+        if "/labels" in args[0]:
             return [{"name": "Bug"}]
         if args[0].endswith("/permission"):
             return permission("read")
@@ -762,12 +845,12 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
         return graphql_response(
             [
                 {
-                    "author": {"login": "issue-author"},
+                    "state": "OPEN",
                     "repository": {"nameWithOwner": LOCAL_REPO},
                     "labels": {"nodes": [{"name": "accepted"}]},
                 },
                 {
-                    "author": None,
+                    "state": "OPEN",
                     "repository": {"nameWithOwner": FOREIGN_REPO},
                     "labels": {"nodes": [{"name": "deferred"}]},
                 },
@@ -781,8 +864,8 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
     assert ctx["pr_labels"] == ["bug"]
     assert ctx["qualified_users"] == {111222}
     assert ctx["linked_issues"] == [
-        {"author": "issue-author", "repo": LOCAL_REPO, "labels": ["accepted"]},
-        {"author": None, "repo": FOREIGN_REPO, "labels": ["deferred"]},
+        {"repo": LOCAL_REPO, "labels": ["accepted"]},
+        {"repo": FOREIGN_REPO, "labels": ["deferred"]},
     ]
     assert pr_gate.decide(ctx).tier == "issue-approved"
 
@@ -799,7 +882,7 @@ def test_fetch_ctx_lists_one_page_of_files(
         calls.append(args)
         if "/files" in args[0]:
             return [{"filename": "docs/index.qmd", "additions": 1, "deletions": 0}]
-        if args[0].endswith("/labels"):
+        if "/labels" in args[0]:
             return []
         return no_issues(*args)
 
@@ -855,6 +938,7 @@ def live(
     login=None,
     user_id=None,
     default_branch="main",
+    user_type="User",
 ):
     """The PR as GET /pulls/N returns it, with some of the fork metadata."""
     return {
@@ -865,7 +949,7 @@ def live(
         "body": body,
         "labels": [{"name": name} for name in labels],
         # None: FakeGitHub fills in the author the run was started for
-        "user": {"login": login, "id": user_id},
+        "user": {"login": login, "id": user_id, "type": user_type},
     }
 
 
@@ -1276,6 +1360,43 @@ def test_pr_retargeted_to_the_default_branch_is_gated(monkeypatch):
     assert "edited" in usage_workflow()[True]["pull_request_target"]["types"]
     fake = run_gate(monkeypatch, make_ctx(), action="edited")
     assert fake.closed
+
+
+@pytest.mark.parametrize("value", ["False", "FALSE", " false", "no", "0", ""])
+def test_only_the_literal_false_closes(monkeypatch, value):
+    fake = run_gate(monkeypatch, make_ctx(), dry_run=value)
+    assert fake.labels_added == ["labels[]=gate-dry-run"]
+    assert fake.posted_comments == [] and not fake.closed
+
+
+def test_an_unlisted_github_app_is_gated_like_anyone(monkeypatch):
+    # No blanket pass for bots: automation qualifies by account id.
+    bot = live(HEAD_SHA, login="some-app[bot]", user_type="Bot")
+    fake = run_gate(monkeypatch, make_ctx(), prs=(bot,))
+    assert fake.closed
+
+
+def test_a_listed_account_passes_without_a_permission_lookup(
+    monkeypatch, tmp_path, settings
+):
+    settings.write_text("users:\n  - 49699333\n")
+    monkeypatch.chdir(tmp_path)
+    asked = []
+
+    def fake_gh_json(*args):
+        asked.append(args[0])
+        return no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
+    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "dependabot[bot]", 49699333)
+    assert pr_gate.decide(ctx).tier == "qualified"
+    assert not any(url.endswith("/permission") for url in asked)
+
+
+def test_the_shared_list_holds_the_automation_that_opens_prs():
+    ids = pr_gate.parse_qualified((REPO / "qualified.yml").read_text())
+    # dependabot[bot] and meridian-release-bot[bot]
+    assert {49699333, 301467749} <= ids
 
 
 def test_dry_run_labels_instead_of_closing(monkeypatch):

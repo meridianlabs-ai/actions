@@ -73,9 +73,6 @@ inputs:
   project-name:
     description: The project's name in the close comment. Empty means the repo's name.
     default: ""
-  github-token:
-    description: "Token with pull-requests: write and issues: write on the calling repo."
-    default: ${{ github.token }}
 
 runs:
   using: composite
@@ -83,7 +80,9 @@ runs:
     - name: Run gate
       shell: bash
       env:
-        GH_TOKEN: ${{ inputs.github-token }}
+        # Always the job token: the gate knows its own earlier comment by
+        # `github-actions[bot]`.
+        GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         PR_AUTHOR: ${{ github.event.pull_request.user.login }}

@@ -115,6 +115,7 @@ PROJECT_NAME = (
 # actions repository, at the commit the caller pinned.
 SHARED_QUALIFIED_FILE = pathlib.Path(__file__).resolve().parent.parent / "qualified.yml"
 LOCAL_QUALIFIED_FILE = pathlib.Path(".github/qualified.yml")
+QUALIFIED_ENTRY = re.compile(r"\s+- (\d+)")
 COMMENT_MARKER = "<!-- meridian-pr-gate -->"
 # The identity the gate posts as: the workflow's GITHUB_TOKEN. A comment only
 # counts as the gate's own if this account posted it, so a marker pasted into
@@ -137,26 +138,27 @@ def parse_qualified(text: str) -> set[int]:
 
     Returns the set of user account ids. Entries are immutable numeric
     account ids — logins are recyclable after rename or deletion, ids are
-    not, and ids keep the roster out of casual browsing. Raises ValueError
-    on a non-numeric entry so a malformed list fails the workflow loudly
-    (fail-open for the PR, visible red X for maintainers) instead of
-    silently granting or denying trust.
+    not, and ids keep the roster out of casual browsing. Apart from blank
+    lines and whole-line comments, the file is the line `users:` followed
+    by `  - <digits>` lines and nothing else. Any other line raises
+    ValueError: a line skipped in silence would be a person closed in
+    silence, so the run stops with nothing written instead.
     """
+    lines = [
+        line.rstrip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if not lines or lines[0] != "users:":
+        raise ValueError("qualified.yml must start with the line `users:`")
     users: set[int] = set()
-    in_users = False
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("users:"):
-            in_users = True
-        elif stripped.startswith("- ") and in_users:
-            entry = stripped[2:].strip()
-            if not entry.isdigit():
-                raise ValueError(
-                    f"qualified.yml entry must be a numeric account id: {entry!r}"
-                )
-            users.add(int(entry))
+    for line in lines[1:]:
+        entry = QUALIFIED_ENTRY.fullmatch(line)
+        if entry is None:
+            raise ValueError(
+                f"qualified.yml entry must be `  - <numeric account id>`: {line!r}"
+            )
+        users.add(int(entry.group(1)))
     return users
 
 
@@ -360,20 +362,11 @@ def gh(*args: str) -> None:
 def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     owner, name = repo.split("/")
 
-    # Fails closed: an error here raises and the run ends with nothing written.
-    permission = gh_json(f"repos/{repo}/collaborators/{author}/permission")
-    if (permission.get("user") or {}).get("id") != author_id:
-        # A login can pass to another account after a rename.
-        raise SystemExit(
-            f"permission lookup for {author!r} answered for another account"
-        )
-    author_is_team = is_team(permission)
-
     files = gh_json(f"repos/{repo}/pulls/{pr_number}/files?per_page={FILES_PAGE_SIZE}")
 
     pr_labels = [
         label["name"].lower()
-        for label in gh_json(f"repos/{repo}/issues/{pr_number}/labels")
+        for label in gh_json(f"repos/{repo}/issues/{pr_number}/labels?per_page=100")
     ]
 
     qualified_users = parse_qualified(SHARED_QUALIFIED_FILE.read_text(encoding="utf-8"))
@@ -382,7 +375,20 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
             LOCAL_QUALIFIED_FILE.read_text(encoding="utf-8")
         )
 
-    # linked closing issues + author and labels (GraphQL closingIssuesReferences)
+    # A listed account needs no lookup. Automation (Dependabot, the release
+    # bot) qualifies this way, by account id, and no other bot is exempt.
+    author_is_team = False
+    if author_id not in qualified_users:
+        # Fails closed: an error here raises and the run ends with nothing written.
+        permission = gh_json(f"repos/{repo}/collaborators/{author}/permission")
+        if (permission.get("user") or {}).get("id") != author_id:
+            # A login can pass to another account after a rename.
+            raise SystemExit(
+                f"permission lookup for {author!r} answered for another account"
+            )
+        author_is_team = is_team(permission)
+
+    # linked closing issues and their labels (GraphQL closingIssuesReferences)
     query = """
     query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) {
@@ -390,7 +396,7 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
           closingIssuesReferences(first: 100) {
             pageInfo { hasNextPage }
             nodes {
-              author { login }
+              state
               repository { nameWithOwner }
               labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
             }
@@ -402,9 +408,9 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
         "graphql",
         "-f",
         f"query={query}",
-        "-F",
+        "-f",
         f"owner={owner}",
-        "-F",
+        "-f",
         f"name={name}",
         "-F",
         f"number={pr_number}",
@@ -416,14 +422,15 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
         issue["labels"]["pageInfo"]["hasNextPage"] for issue in references["nodes"]
     ):
         raise SystemExit("more linked issues or labels than one page — not deciding")
+    # Only open issues count: a closed one is settled, and an old accepted
+    # issue would otherwise pass whoever links it.
     linked_issues = [
         {
-            # a deleted account's author is null — treat as not the PR author
-            "author": (issue["author"] or {}).get("login"),
             "repo": issue["repository"]["nameWithOwner"],
             "labels": [label["name"] for label in issue["labels"]["nodes"]],
         }
         for issue in references["nodes"]
+        if issue["state"] == "OPEN"
     ]
 
     return {
@@ -538,11 +545,7 @@ def main() -> int:
     author = os.environ["PR_AUTHOR"]
     author_id = int(os.environ["PR_AUTHOR_ID"])
     action = os.environ["PR_EVENT_ACTION"]
-    dry_run = os.environ.get("DRY_RUN", "true").lower() != "false"
-
-    if author.endswith("[bot]"):
-        print("bot author — gate does not apply")
-        return 0
+    dry_run = os.environ.get("DRY_RUN", "true") != "false"
 
     created_at = os.environ["PR_CREATED_AT"]
     if is_grandfathered(created_at):

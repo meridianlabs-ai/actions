@@ -54,3 +54,9 @@ users:
   - 275718223
   - 283953929
   - 294938113
+  # Automation that opens pull requests in these repositories. There is no
+  # blanket pass for bots: an App qualifies only by its account id here.
+  # dependabot[bot]
+  - 49699333
+  # meridian-release-bot[bot]
+  - 301467749
