@@ -195,8 +195,11 @@ action change with the code, as listed in rollout step 2.
   mint a token with any of the App's installed permissions on any
   repository of its installation. The script's two grants limit what the
   jobs ask for, not what a signer could.
-- **Who can sign.** A run of the job's own workflow file from `main`, in
-  its environment; so anyone who can change `main` here can mint a token,
+- **Who can sign.** Every step of `merge` or `sync`, checkout and
+  cleanup included, is trusted to sign for its App when the job runs its
+  own workflow file from `main` in its environment, since GitHub grants
+  OIDC access to the whole job; the fork sync's `notify` job is not. So
+  anyone who can change `main` here can mint a token,
   as today. `main`'s ruleset remains the real gate, and this design does
   not replace it. A widened environment branch policy, or a deleted and
   recreated environment, admits no other branch or workflow, since the
