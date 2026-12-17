@@ -224,8 +224,8 @@ action change with the code, as listed in rollout step 2.
     revocation in force until those sessions would have expired.
     Disabling the KMS key as well stops every signature as soon as it
     takes effect, but never replaces suspending the trust.
-  - Retire every key the affected App holds, at once and ahead of any
-    rollback: the KMS-backed key and, while the rollout keeps one, the
+  - Retire every key the affected App holds, at once: the KMS-backed key
+    and, while the rollout keeps one, the
     rollback key, deleting its environment secret too. GitHub requires an
     App to keep at least one key, so the owner first generates a
     temporary key and discards its PEM unused, then deletes the App's
@@ -243,9 +243,8 @@ action change with the code, as listed in rollout step 2.
 - **Restoring signing.** Trust, signing and the installation stay
   suspended until the owners decide to restore them (decision: Ransom,
   2026-12-16), and never before all of these hold:
-  - One hour has passed since the last of those keys was deleted. With
-    no key left that anyone can sign with, no new token can be issued,
-    and an installation token lasts one hour from its creation.
+  - At least one hour has passed since containment deleted the last key
+    the App held before the temporary key was generated.
   - No run can sign with affected code. The cause is fixed on `main`, in
     the workflow and the scripts it checks out; no attempt of an affected
     revision is queued or running; and each earlier run of an affected
@@ -316,7 +315,10 @@ own `upstream-sync` environment and the sync key it held are deleted.
    not: key material never enters them. If the cutover is abandoned at
    any point up to step 3, the role's trust is suspended and its sessions
    revoked, the new key is deleted from the App and every copy of it
-   destroyed, and the job keeps its rollback key.
+   destroyed, and the job keeps its rollback key. This holds for a
+   cutover abandoned without an incident; an incident during rollout
+   retires the rollback key too, and the job comes back only through a
+   replacement key and "Restoring signing".
 2. **Code.** Add `.github/scripts/mint_app_token.py` with its tests (with
    the first job) and change the job's workflow and its tests. Update what
    names the key or the token action: `tests/test_repository.py`'s
@@ -338,7 +340,8 @@ own `upstream-sync` environment and the sync key it held are deleted.
    trust's `job_workflow_ref` value: a wrong value fails closed, AWS
    refusing the assume-role, and is corrected in the trust before step 3.
    Until step 3 the old key still works, so the change can be reverted,
-   with the cleanup of step 1 for an abandoned cutover.
+   with the cleanup of step 1 for an abandoned cutover, unless an
+   incident has retired it.
 3. **Retire the old key.** Delete the key secret from the environment,
    delete each other key in the App's settings once nothing listed in step
    1 still uses it, and delete every copy of their PEMs (the 1Password
