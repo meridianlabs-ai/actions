@@ -35,7 +35,7 @@ Then retire the other copies of the key, in this order:
 3. Once every repository passes, delete the organization secret `RELEASE_PLEASE_APP_PRIVATE_KEY`.
 4. Rotate the key: generate a new private key in the App's settings and put it in every environment that holds the key. Start a fresh run in each repository and check that its token step succeeds with the new key, then delete the old key from the App and check the next fresh run's token step in every repository again. Tokens already issued can remain valid until revoked or until they expire one hour after issuance.
 
-The webhook is retired separately, and only where nothing else needs it. In inspect_flow, inspect_harbor, inspect_sandboxes and inspect_vscode, which use this workflow's approval ping, check that the ping arrives with the environment's webhook. Then remove that repository's copy of `SLACK_APPROVALS_WEBHOOK_URL`, or its access to the organization secret, only if no other job in it reads that secret. Publish workflows that post their own ping keep theirs.
+The webhook is retired separately, and only where nothing else needs it. In inspect_flow, inspect_harbor, inspect_sandboxes and inspect_vscode, which use this workflow's approval ping, and only if no other job in the repository reads `SLACK_APPROVALS_WEBHOOK_URL`: delete the repository's copy and remove its access to the organization secret of that name. Then check that the ping arrives on the first newly queued run that posts one; the ping skips silently when the webhook is empty, so a missing environment value shows only as a missing message. Publish workflows that post their own ping keep theirs.
 
 Minimal caller examples are in each workflow's header comment.
 

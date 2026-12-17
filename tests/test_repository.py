@@ -76,21 +76,61 @@ def header_example_secrets(text):
     return yaml.safe_load("\n".join(line[1:] for line in block))["secrets"]
 
 
+def context_names(text):
+    """The names in the `${{ }}` expressions of `text` that are not properties or inside string literals, lowercased."""
+    names, i = [], 0
+    while (start := text.find("${{", i)) != -1:
+        i, word, before = start + 3, "", ""
+        while i < len(text) and not text.startswith("}}", i):
+            c = text[i]
+            if c.isalnum() or c in "_-":
+                word += c
+                i += 1
+                continue
+            if word:
+                if before != ".":
+                    names.append(word.lower())
+                before, word = word[-1], ""
+            if c == "'":  # a string literal, in which '' is a quote
+                i += 1
+                while i < len(text) and (text[i] != "'" or text.startswith("''", i)):
+                    i += 2 if text.startswith("''", i) else 1
+                before = "'"
+            elif not c.isspace():
+                before = c
+            i += 1
+        if word and before != ".":
+            names.append(word.lower())
+        i += 2
+    return names
+
+
 def reads_secrets(node):
     """Whether an expression anywhere in `node` names the secrets context, in any case."""
     if isinstance(node, dict):
         return any(reads_secrets(k) or reads_secrets(v) for k, v in node.items())
     if isinstance(node, list):
         return any(reads_secrets(v) for v in node)
-    if isinstance(node, str):
-        return any("secrets" in part.split("}}", 1)[0].lower() for part in node.split("${{")[1:])
-    return False
+    return isinstance(node, str) and "secrets" in context_names(node)
 
 
 def test_reads_secrets_matches_any_spelling_but_not_plain_text():
-    for expr in ("${{ secrets.KEY }}", "${{ Secrets.KEY }}", "${{ SECRETS['KEY'] }}", "${{ toJSON(secrets) }}", "${{ secrets ['KEY'] }}"):
+    for expr in (
+        "${{ secrets.KEY }}",
+        "${{ Secrets.KEY }}",
+        "${{ SECRETS['KEY'] }}",
+        "${{ toJSON(secrets) }}",
+        "${{ secrets ['KEY'] }}",
+        "${{ format('{{0}} it''s }}', secrets.KEY) }}",
+    ):
         assert reads_secrets({"steps": [{"env": {"X": expr}}]}), expr
-    assert not reads_secrets({"steps": [{"name": "Read no secrets", "run": "echo secrets ${{ github.sha }}"}]})
+    for text in (
+        "echo secrets ${{ github.sha }}",
+        "${{ 'secrets' }}",
+        "${{ vars.RELEASE_SECRETS_CONFIG }}",
+        "${{ github.secrets }}",
+    ):
+        assert not reads_secrets({"steps": [{"name": "Read no secrets", "run": text}]}), text
 
 
 def test_release_key_is_read_only_in_the_release_please_environment():
