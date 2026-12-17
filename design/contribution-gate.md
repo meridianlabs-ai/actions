@@ -49,9 +49,12 @@ found by scanning.
 `policy/CONTRIBUTING.md` gains, from inspect_ai's CONTRIBUTING.md:
 
 - The gate's behavior: a PR with no accepted issue is closed automatically
-  with a comment. Reopen once a linked issue is accepted and no linked issue
-  is deferred or maintainer-only. The gate will check the PR again. The
-  words "may be closed" go.
+  with a comment. Once a linked issue is accepted and none is deferred or
+  maintainer-only, comment on the PR asking a maintainer to reopen it. The
+  gate will check it again. An outside author often cannot reopen a PR that
+  someone else closed (the author of inspect_ai#5280 could not, by CLI or
+  API), and accepting an issue starts no run, so the text and the close
+  comment send them to a maintainer. The words "may be closed" go.
 - The draft rule (don't open a draft before the issue is accepted) and the
   stale rule (60 days, then 7).
 - "What we accept" and "Writing a report we can act on", with the
@@ -68,9 +71,13 @@ outside the shared text markers, as now.
 ### The gate (`pr-gate/`)
 
 A composite action holding `pr_gate.py`, ported from inspect_ai with its
-tests (`tests/test_pr_gate.py`). A PR passes if its author is team (below),
-is on the qualified list, the PR carries the `qualified` label, it is a
-trivial docs fix, or a linked issue is `accepted`. `good first issue` counts
+tests (`tests/test_pr_gate.py`). The full statement of the rule is the
+header of `pr_gate.py`, and `policy/CONTRIBUTING.md` states it for
+contributors; this section gives the shape and the reasons. A PR passes if
+its author is on the qualified list, is team (below), the PR carries the
+`qualified` label, it is a trivial docs fix, or an open linked issue is
+`accepted`. A closed issue grants nothing and vetoes nothing: an old
+accepted issue would otherwise pass whoever links it. `good first issue` counts
 as `accepted`, as in inspect_ai, both for the repository's own issues and
 for those of a repository named in `accepted-issue-repos`: it is a label a
 maintainer applies to invite a fix, and the shared text says so. Qualified
@@ -123,12 +130,24 @@ What differs from inspect_ai's copy:
   if the recheck is incomplete, or if the PR was closed, made a draft,
   pushed to, edited, retargeted or endorsed, or no longer targets the
   default branch.
+- **Automation qualifies by account id.** inspect_ai's copy skips every
+  author whose login ends in `[bot]`. That is a pass decided by a name,
+  and `AGENTS.md` asks that every author check be a lookup that fails
+  closed. Here there is no pass for bots as such. The two bots that open
+  PRs in these repositories, `dependabot[bot]` (49699333) and
+  `meridian-release-bot[bot]` (301467749), are on the shared list by
+  account id, and a listed account passes without a permission lookup. Any
+  other App's PR is judged like anyone's, which the trial will show.
+- **The list must be read whole.** A line of `qualified.yml` the gate does
+  not understand stops the run, where inspect_ai's parser skips it: a
+  skipped line is a person closed in silence.
 - **Settings are inputs.** `dry-run`, `policy-start` (the date the rule
   starts in that repository, checked to be a real UTC date and time),
   `docs-globs` (which files count as docs for
   the trivial carve-out) and `project-name` (for the comment).
-- **`accepted-issue-repos`.** Other repositories whose `accepted` and
-  `deferred` labels count, as `owner/name`. Empty by default, so only the
+- **`accepted-issue-repos`.** Other repositories whose issue labels count
+  (`accepted`, `good first issue`, `deferred`, `maintainer-only`), as
+  `owner/name`. Empty by default, so only the
   PR's own repository counts, as in inspect_ai. ts-mono sets it to
   `UKGovernmentBEIS/inspect_ai meridianlabs-ai/inspect_scout`, because a
   ts-mono fix often belongs to an issue in one of those. The repositories
@@ -144,6 +163,9 @@ on:
   pull_request_target:
     types: [opened, reopened, ready_for_review, synchronize, edited]
 permissions: {}
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 jobs:
   gate:
     if: github.event.pull_request.draft == false && github.event.pull_request.state == 'open'
@@ -180,8 +202,11 @@ contributor's PR.
 
 A change to the shared list is a PR here, and reaches a repository when its
 pin moves (Dependabot, weekly). In the meantime a maintainer can apply the
-`qualified` label to a PR, which passes it at once, or add the id to that
-repository's own list.
+`qualified` label to a PR, which passes it on every later run, or add the
+id to that repository's own list. Labelling starts no run: for a PR the gate
+already closed, the maintainer applies the label first and then reopens it.
+A removal from the shared list reaches a repository the same way, when its
+pin moves.
 
 The list is not synced with inspect_ai's. A person added there is added
 here by hand.
@@ -217,7 +242,14 @@ have closed. After a week, the labeled PRs are read: a real contributor
 among them is added to a qualified list. A second PR then sets
 `dry-run: "false"`.
 
-Two conditions on those PRs:
+Four conditions on those PRs:
+
+- **The gate must be allowed to run.** GitHub's default policy can block
+  `pull_request_target` workflows in public repositories, and an exception
+  a repository already has may cover only other workflow files. Before the
+  trial is counted, the policy is checked for the new workflow file, an
+  exception for that file is added where needed, and a PR from a fork is
+  seen to run the gate in dry run.
 
 - **The trial is seven days in which the gate can judge PRs.**
   `policy-start` is the day the first PR merges, never a later date: PRs
@@ -225,7 +257,7 @@ Two conditions on those PRs:
   have judged nothing. `sync-labels` reads `labels.json` from its own pinned
   commit, so the first PR moves the `sync-labels` pin as well as the policy
   check's. The seven days are counted from the latest of three moments: the
-  workflow running in dry run on the default branch, the labels
+  workflow seen running in dry run on a PR from a fork, the labels
   (`gate-dry-run`, `qualified`, `maintainer-only`, `stale`) confirmed to
   exist in the repository, and `policy-start`.
 - **The enabling PR carries the additions.** A person added to the shared
@@ -251,10 +283,49 @@ text check fails when its pin moves past the text change, until the new text
 is copied in; that is the check working. Their rollout PR moves both pins
 and copies the text at once.
 
+## What the gate does not defend against
+
+The gate's mistakes are cheap to undo: a maintainer reopens a PR, or applies
+`qualified`. These limits are accepted, and are not reasons to add more
+checks:
+
+- **The last second.** The gate decides again before each write, but
+  between its last read and the write a maintainer can still accept the
+  issue or endorse the PR. More reads only narrow that.
+- **A comment without a close.** If the recheck after the comment stops
+  the run, the PR stays open with the comment on it.
+- **Changes that start no run.** A label added to or taken off an issue or
+  a PR, an author's access ending, or an issue linked from the sidebar,
+  takes effect at the PR's next push, edit or reopen. The dry-run label is
+  not taken off when a PR later passes, so the labelled PRs are read
+  against their current state at the end of the trial.
+- **A run that keeps failing.** Every "stop with nothing written" leaves the
+  PR open with a red job. A maintainer sees it; the gate does not retry.
+- **Re-running an old run.** It uses the workflow file, pin and settings of
+  the day it first ran.
+- **A scheduled workflow that GitHub switches off.** GitHub disables
+  scheduled workflows in a public repository after 60 days without
+  activity, which stops the stale closer in a quiet repository.
+
+## Planned next: check on a schedule as well
+
+Three of the limits above (changes that start no run, a run that keeps
+failing, the stale dry-run label) have one cause: the gate only looks at a
+PR when an event for that PR arrives. A follow-up will add a daily run that
+judges every open PR opened since the start date from its live state, takes
+`gate-dry-run` off a PR that now passes, and keys the explanatory comment on
+the reason for the close, not on the event. With that in place the gate no
+longer depends on the event's payload at all. It is separate from this
+design so that the first version can be tried in dry run as it is, and it
+lands before any repository sets `dry-run: "false"`.
+
 ## Not in this design
 
-- **inspect_ai.** It keeps its own gate. It could move to this one later,
-  with its extension-package door added as an input.
+- **inspect_ai.** It keeps its own gate. Two copies drift: inspect_ai added
+  the `maintainer-only` veto on the day this one was ported. It should move
+  to this gate once it has run elsewhere for a few weeks, with its
+  extension-package door added as an input; until then a change to either
+  gate is checked against the other by hand.
 - **PR templates.** Each repository keeps its own.
 - **The existing open PRs.** PRs opened before a repository's start date are
   never gated or marked stale. Maintainers work through them by hand.
