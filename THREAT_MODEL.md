@@ -263,10 +263,12 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   branch's activity record shows that the head and every commit the PR adds
   over the target came from the App's own pushes, back to its last force
   push or creation of the branch. Commit authors and signatures are not
-  used: they do not show who pushed. Before it edits the PR body it checks
-  again that the PR and its branch are as it checked them; GitHub's PR
-  update takes no expected head, so a push in the moment between is not
-  caught. The step never edits a PR opened by another account. It can
+  used: they do not show who pushed. The commit is made only if the branch
+  is still at the checked head. The step does not check the PR or the
+  target again between that check and its writes, because GitHub offers no
+  condition on either for a write: a PR closed, retargeted or edited, or a
+  target moved, in those seconds still gets the rename. The step never
+  edits a PR opened by another account. It can
   retry an App-opened PR once GitHub shows the required activity
   (`tests/test_release_notes_heading.py`).
 - The release-note converter escapes Slack control syntax and emits only

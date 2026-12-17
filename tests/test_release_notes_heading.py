@@ -123,13 +123,6 @@ def ancestors(sha):
     return seen
 
 
-def then(call):
-    """Someone pushes to the release branch right after `call`, when the test says so."""
-    if (sha := state["push_after"].get(call)) is not None:
-        for b in state["branches"].values():
-            b["head"] = sha
-
-
 jq = value("--jq")
 if args[:2] == ["pr", "list"]:
     assert value("--repo") == repo and value("--state") == "open", args
@@ -156,15 +149,18 @@ elif args[:1] == ["api"] and value("--input"):
         state["branches"][branch]["head"] = new
         state["commits"].append(commit)
         data = json.dumps({"data": {"createCommitOnBranch": {"commit": {"oid": new}}}})
-        then("graphql")
     else:
         assert args[1:4] == ["-X", "PATCH", args[3]] and args[3].startswith(f"repos/{repo}/pulls/"), args
+        if state.pop("fail_patch", False):
+            (store / "state.json").write_text(json.dumps(state))
+            fail("gh: Server Error (HTTP 502)")
         number = int(args[3].rsplit("/", 1)[1])
         next(pr for pr in state["prs"] if pr["number"] == number)["body"] = payload["body"]
         state["patches"].append(number)
         data = "{}"
 elif args[:1] == ["api"]:
-    path, _, query = args[1].partition("?")
+    url = urllib.parse.urlsplit(args[1])
+    path, query = urllib.parse.unquote(url.path), url.query
     prefix = f"repos/{repo}/"
     assert path.startswith(prefix), args
     path = path[len(prefix):]
@@ -175,17 +171,19 @@ elif args[:1] == ["api"]:
         assert ref.startswith("refs/heads/"), args
         branch = state["branches"][ref[len("refs/heads/"):]]
         # GitHub had not yet recorded the newest push at the first read, when the test says so.
-        data = json.dumps(branch.pop("stale_activity", None) or branch["activity"])
+        data = json.dumps(branch.pop("stale_activity") if "stale_activity" in branch else branch["activity"])
     elif path.startswith("branches/"):
         name = path[len("branches/"):]
-        data = json.dumps({"commit": {"sha": state["branches"][name]["head"] if name in state["branches"] else state["targets"][name]}})
+        if name in state["branches"]:
+            data = json.dumps({"commit": {"sha": state["branches"][name]["head"]}})
+        elif name in state["targets"]:
+            data = json.dumps({"commit": {"sha": state["targets"][name]}})
+        else:
+            fail("gh: Branch not found (HTTP 404)")
     elif path.startswith("compare/"):
         base, head = path[len("compare/"):].split("...")
         added = sorted(ancestors(head) - ancestors(base))
         data = json.dumps({"ahead_by": len(added) + state["unlisted"], "commits": [{"sha": s} for s in added]})
-    elif path.startswith("pulls/"):
-        found = next(pr for pr in state["prs"] if pr["number"] == int(path[len("pulls/"):]))
-        data = json.dumps({"state": "open", "base": {"ref": found["baseRefName"]}, "head": {"ref": found["headRefName"]}})
     elif path == "contents/CHANGELOG.md":
         assert value("-H") == "Accept: application/vnd.github.object", args
         sha = query.removeprefix("ref=")
@@ -199,7 +197,6 @@ elif args[:1] == ["api"]:
         encoded = base64.b64encode(found[0].encode("utf-8")).decode("ascii")
         # GitHub wraps a blob's base64 content at 60 characters.
         data = json.dumps({"content": "\n".join(encoded[i:i + 60] for i in range(0, len(encoded), 60)), "encoding": "base64"})
-        then("blob")
     else:
         fail(f"fake gh: unexpected call {args}")
 else:
@@ -263,8 +260,8 @@ class Run:
         parents: dict[str, list[str]] | None = None,
         target_head: str = BASE,
         stale_activity: list[dict] | None = None,
-        push_after: dict[str, str] | None = None,
         unlisted: int = 0,
+        fail_patch: bool = False,
     ):
         self.store = tmp_path / "gh"
         self.store.mkdir()
@@ -278,12 +275,13 @@ class Run:
             "targets": {target: target_head},
             # Release Please's commit sits on the target branch's head.
             "parents": {HEAD: [BASE]} if parents is None else parents,
-            "push_after": push_after or {},
             # Commits GitHub's comparison counts but does not list.
             "unlisted": unlisted,
             "commits": [],
             "patches": [],
             "fail_writes": fail_writes,
+            # The PR body edit fails once, after the commit has been made.
+            "fail_patch": fail_patch,
         }
         if stale_activity is not None:
             for b in state["branches"].values():
@@ -384,9 +382,11 @@ def test_prs_other_than_this_targets_release_pr_are_ignored(other, tmp_path):
 def test_component_release_branch_and_hotfix_target_are_handled(tmp_path):
     # inspect_vscode and inspect-skills name a component in the branch; a
     # hotfix run targets its maintenance branch.
-    # The "+" checks that the activity query encodes the branch name.
-    component = "release-please--branches--hotfix/1.4.x--components--inspect+ai"
-    run = Run(tmp_path, [pr(9, branch=component, base="hotfix/1.4.x")], {component: changelog(GENERATED)}, target="hotfix/1.4.x")
+    # "#", "%" and "+" are valid in a branch name: every REST lookup of the
+    # target and the release branch must encode them.
+    target = "hotfix/1.4.x#rc%25"
+    component = f"release-please--branches--{target}--components--inspect+ai"
+    run = Run(tmp_path, [pr(9, branch=component, base=target)], {component: changelog(GENERATED)}, target=target)
     ok(run())
     assert run.state["branches"][component]["changelog"] == changelog(RENAMED)
     assert run.state["patches"] == [9]
@@ -461,11 +461,23 @@ def test_identity_comes_from_the_token_step(tmp_path):
     assert renamed_both(run)
 
 
-def test_push_recorded_after_the_first_read_is_waited_for(tmp_path):
-    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, stale_activity=[push(E, kind="force_push")])
+def activity_reads(run: Run) -> int:
+    return sum(c[1].startswith(f"repos/{REPO}/activity") for c in run.calls() if c[0] == "api")
+
+
+@pytest.mark.parametrize("stale", [[], [push(E, kind="force_push")]], ids=["no-activity-yet", "older-push-only"])
+def test_push_recorded_after_the_first_read_is_waited_for(stale, tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, stale_activity=stale)
     ok(run())
     assert renamed_both(run)
-    assert sum(c[1].startswith(f"repos/{REPO}/activity") for c in run.calls() if c[0] == "api") == 2
+    assert activity_reads(run) == 2
+
+
+def test_push_never_recorded_is_skipped_after_the_second_read(tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=[])
+    assert "Skipped #7:" in ok(run()).stdout
+    assert activity_reads(run) == 2
+    assert run.write_calls() == []
 
 
 @pytest.mark.parametrize(
@@ -477,10 +489,14 @@ def test_push_recorded_after_the_first_read_is_waited_for(tmp_path):
         [push(HEAD, PERSON, kind="force_push", before="e" * 40), push("e" * 40, PERSON, before=HEAD), push(HEAD, kind="force_push")],
         [push(HEAD, None, before="e" * 40), push("e" * 40, kind="force_push")],
         [push("e" * 40, kind="force_push")],
-        [push(HEAD, kind="pr_merge")],
+        # An older App force push would otherwise anchor the walk.
+        [push(HEAD, kind="pr_merge", before=E), push(E, kind="force_push")],
         [push(HEAD, before="e" * 40), push("d" * 40, kind="force_push")],
         [push(HEAD, before="e" * 40), push("f" * 40, PERSON, kind="force_push", before="e" * 40), push("e" * 40, kind="force_push")],
         [push(HEAD, kind="branch_creation", before="0" * 40)],
+        [push(HEAD, before=BASE), push(BASE, PERSON, kind="branch_creation", before="0" * 40)],
+        # The App's pushes alone, with no force push or creation to anchor them.
+        [push(HEAD, before=BASE)],
     ],
     ids=[
         "person-pushed-the-head",
@@ -493,6 +509,8 @@ def test_push_recorded_after_the_first_read_is_waited_for(tmp_path):
         "gap-before-the-apps-push",
         "newer-update-between-the-apps",
         "branch-created-at-the-head",
+        "person-created-the-branch",
+        "app-pushes-without-an-anchor",
     ],
 )
 def test_branch_carrying_another_accounts_push_is_not_written(activity, tmp_path):
@@ -529,32 +547,31 @@ def test_missing_app_identity_fails_before_any_call(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "activity, parents, unlisted",
+    "activity, parents, unlisted, target_head",
     [
         # The target was rewound past the commit the App created the branch at.
-        ([push(HEAD, before=E), push(E, kind="branch_creation", before="0" * 40)], {HEAD: [E], E: [D]}, 0),
+        ([push(HEAD, before=E), push(E, kind="branch_creation", before="0" * 40)], {HEAD: [E], E: [D]}, 0, D),
         # The App's force push sits on a commit the target does not have.
-        (RELEASE_PLEASE, {HEAD: [E], E: [BASE]}, 0),
+        (RELEASE_PLEASE, {HEAD: [E], E: [BASE]}, 0, BASE),
         # GitHub's comparison lists only some of the added commits.
-        (RELEASE_PLEASE, None, 1),
+        (RELEASE_PLEASE, None, 1, BASE),
+        # The target already holds the head, so the PR adds nothing.
+        (RELEASE_PLEASE, None, 0, HEAD),
     ],
-    ids=["creation-at-a-rewound-target", "force-push-off-the-target", "comparison-incomplete"],
+    ids=["creation-at-a-rewound-target", "force-push-off-the-target", "comparison-incomplete", "head-on-the-target"],
 )
-def test_added_commit_the_app_did_not_push_is_not_written(activity, parents, unlisted, tmp_path):
-    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=activity, parents=parents, unlisted=unlisted)
+def test_added_commit_the_app_did_not_push_is_not_written(activity, parents, unlisted, target_head, tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=activity, parents=parents, unlisted=unlisted, target_head=target_head)
     assert "Skipped #7:" in ok(run()).stdout
     assert run.write_calls() == []
 
 
-def test_body_is_not_edited_after_the_head_moves(tmp_path):
-    # Body only: the CHANGELOG.md is already renamed, and someone pushes after the step read it.
-    run = Run(tmp_path, [pr()], {BRANCH: changelog(RENAMED)}, push_after={"blob": F})
-    assert "Skipped the body of #7" in ok(run()).stdout
-    assert run.write_calls() == []
-
-
-def test_body_is_not_edited_after_the_head_moves_past_the_steps_commit(tmp_path):
-    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, push_after={"graphql": F})
-    assert "Skipped the body of #7" in ok(run()).stdout
+def test_rerun_after_a_failed_body_edit_edits_only_the_body(tmp_path):
+    # The step's own commit is the App's push, so the next run accepts the branch.
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, fail_patch=True)
+    assert run().returncode == 1
+    assert len(run.state["commits"]) == 1 and run.state["patches"] == []
+    ok(run())
     assert len(run.state["commits"]) == 1
-    assert run.state["patches"] == []
+    assert run.state["patches"] == [7]
+    assert renamed_both(run)

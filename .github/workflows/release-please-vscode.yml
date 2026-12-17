@@ -283,6 +283,15 @@ jobs:
               return [pr for pr in prs if opened_by_app(pr) and not pr["isCrossRepository"] and (pr["headRefName"] == branch or pr["headRefName"].startswith(branch + "--components--"))]
 
 
+          def quoted(name):
+              """A branch or ref name for a REST path or query, with reserved characters such as # and % encoded."""
+              return urllib.parse.quote(name, safe="/")
+
+
+          def branch_head(repo, branch):
+              return gh("api", f"repos/{repo}/branches/{quoted(branch)}", "--jq", ".commit.sha").strip()
+
+
           def app_pushes(repo, branch, head, author):
               """The commits the App's own pushes put on `branch` back from `head`, or None.
 
@@ -293,8 +302,7 @@ jobs:
               step's createCommitOnBranch is a push on top of it. A branch creation adds no
               commit of the App's. The activity record identifies who pushed.
               """
-              ref = urllib.parse.quote(f"refs/heads/{branch}", safe="/")
-              read = lambda: json.loads(gh("api", f"repos/{repo}/activity?ref={ref}&per_page=100"))
+              read = lambda: json.loads(gh("api", f"repos/{repo}/activity?ref={quoted(f'refs/heads/{branch}')}&per_page=100"))
               # Newest first. A walk that runs past these 100 entries fails.
               activity = read()
               if not activity or activity[0]["after"] != head:
@@ -318,22 +326,10 @@ jobs:
 
           def added_commits(repo, target, head):
               """The commits `head` has that `target` lacks, or None when GitHub lists only some."""
-              base = gh("api", f"repos/{repo}/branches/{target}", "--jq", ".commit.sha").strip()
+              base = branch_head(repo, target)
               compare = json.loads(gh("api", f"repos/{repo}/compare/{base}...{head}", "--jq", "{ahead_by, commits: [.commits[].sha]}"))
               # The comparison lists at most 250 commits.
               return set(compare["commits"]) if compare["ahead_by"] == len(compare["commits"]) else None
-
-
-          def still_at(repo, target, pr, sha):
-              """Whether the PR is still open from its branch into `target`, and the branch is at `sha`.
-
-              GitHub's PR update takes no expected head, so a push between this check and
-              the edit is not caught.
-              """
-              now = json.loads(gh("api", f"repos/{repo}/pulls/{pr['number']}", "--jq", "{state, base: .base.ref, branch: .head.ref}"))
-              # The branch, not the PR's head.sha, which GitHub updates some time after a push.
-              head = gh("api", f"repos/{repo}/branches/{pr['headRefName']}", "--jq", ".commit.sha").strip()
-              return now == {"state": "open", "base": target, "branch": pr["headRefName"]} and head == sha
 
 
           def read_changelog(repo, sha):
@@ -348,8 +344,10 @@ jobs:
 
           def fix(repo, target, author, pr):
               branch = pr["headRefName"]
-              head = gh("api", f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha").strip()
+              head = branch_head(repo, branch)
               # The head and every commit the PR adds over the target must come from the App's pushes.
+              # The writes below rely on this one check: the step does not read the PR or the
+              # target again, because GitHub offers no condition on either for a write.
               pushed = app_pushes(repo, branch, head, author)
               added = added_commits(repo, target, head) if pushed else None
               if not added or head not in added or not added <= pushed:
@@ -366,12 +364,9 @@ jobs:
                       "message": {"headline": f"chore: use the Breaking Changes heading in {CHANGELOG}"},
                       "fileChanges": {"additions": [{"path": CHANGELOG, "contents": base64.b64encode(renamed.encode("utf-8")).decode("ascii")}]},
                   }
-                  head = gh("api", "graphql", "--jq", ".data.createCommitOnBranch.commit.oid", payload={"query": CREATE_COMMIT, "variables": {"input": commit}}).strip()
+                  gh("api", "graphql", payload={"query": CREATE_COMMIT, "variables": {"input": commit}})
                   print(f"Renamed the heading in {CHANGELOG} on {branch}")
               if (body := rename(pr["body"])) != pr["body"]:
-                  if not still_at(repo, target, pr, head):
-                      print(f"Skipped the body of #{pr['number']}: the PR changed since its commits were checked")
-                      return
                   gh("api", "-X", "PATCH", f"repos/{repo}/pulls/{pr['number']}", payload={"body": body})
                   print(f"Renamed the heading in the body of #{pr['number']}")
 
