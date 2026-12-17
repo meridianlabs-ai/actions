@@ -257,19 +257,23 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   restores and saves no Actions cache. Only the `deploy` job holds
   `pages: write` and `id-token: write`, and it runs no step but
   `actions/deploy-pages`.
+- The release workflows' "Rename the breaking changes heading" step writes
+  with the Release Please App's token only to an open release PR that the
+  App opened from this repository's release branch, and only when the
+  branch's activity record shows that the head and every commit the PR adds
+  over the target came from the App's own pushes, back to its last force
+  push or creation of the branch. Commit authors and signatures are not
+  used: they do not show who pushed. Before it edits the PR body it checks
+  again that the PR and its branch are as it checked them; GitHub's PR
+  update takes no expected head, so a push in the moment between is not
+  caught. The step never edits a PR opened by another account. It can
+  retry an App-opened PR once GitHub shows the required activity
+  (`tests/test_release_notes_heading.py`).
 - The release-note converter escapes Slack control syntax and emits only
   `http(s)` links, and the notes go to Slack with automatic parsing off
   (`verbatim`), so plain words are shown as written and a bare URL is not
   made a link; callers must supply a trusted release URL for the
   separate full-release link, which is not converted.
-- The release workflows' "Rename the breaking changes heading" step writes
-  with the Release Please App's token only to an open release PR that the
-  App opened from this repository's release branch, and only when the
-  branch's activity record shows that the App made the push that produced
-  its head and every push back to the App's last creation or force push of
-  the branch. Commit authors and signatures are not used: they do not show
-  who pushed. Any other release PR is left as it is until Release Please
-  force-pushes its branch again (`tests/test_release_notes_heading.py`).
 - The VS Code release workflow's `build` job, which runs the calling repo's
   code and its dependencies and produces the `.vsix` the `publish` job
   ships, holds only the read-only job token, persists no credential into

@@ -7,11 +7,11 @@ the open release PR's body (the GitHub Release notes are taken from it when
 the PR is merged) and in the newest section of CHANGELOG.md on the release
 branch, leaving everything else byte-identical and changing nothing when the
 heading is absent or already renamed. It writes only to a release PR the
-Release Please App opened whose branch the App alone has pushed to since its
-last force push or creation, by the branch's activity record. The step is
-lifted from the YAML and run under bash with a stand-in for gh on PATH that
-keeps the PR, the branch, its activity and its CHANGELOG.md in a state file
-and records every call.
+Release Please App opened, and only when the branch head and every commit the
+PR adds over the target came from the App's own pushes, by the branch's
+activity record. The step is lifted from the YAML and run under bash with a
+stand-in for gh on PATH that keeps the PR, the branches, their commits and
+activity, and CHANGELOG.md in a state file and records every call.
 
 Run with `python3 -m pytest` from the repo root (needs pytest, PyYAML and jq;
 `.github/workflows/tests.yml` does the same in CI).
@@ -35,6 +35,8 @@ BRANCH = "release-please--branches--main"
 GENERATED = "### \u26a0 BREAKING CHANGES"
 RENAMED = "### Breaking Changes"
 HEAD = "c" * 40
+# The target branch's head, the parent of Release Please's commit.
+BASE = "b" * 40
 APP = "meridian-release-bot"
 APP_BOT = f"{APP}[bot]"
 PERSON = "octocat"
@@ -112,6 +114,22 @@ def blob(changelog):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
+def ancestors(sha):
+    seen, todo = set(), [sha]
+    while todo:
+        if (s := todo.pop()) not in seen:
+            seen.add(s)
+            todo += state["parents"].get(s, [])
+    return seen
+
+
+def then(call):
+    """Someone pushes to the release branch right after `call`, when the test says so."""
+    if (sha := state["push_after"].get(call)) is not None:
+        for b in state["branches"].values():
+            b["head"] = sha
+
+
 jq = value("--jq")
 if args[:2] == ["pr", "list"]:
     assert value("--repo") == repo and value("--state") == "open", args
@@ -132,16 +150,19 @@ elif args[:1] == ["api"] and value("--input"):
         assert change["path"] == "CHANGELOG.md"
         state["branches"][branch]["changelog"] = base64.b64decode(change["contents"]).decode("utf-8")
         new = "%040x" % (len(state["commits"]) + 1)
+        state["parents"][new] = [commit["expectedHeadOid"]]
         # GitHub records the commit as a push by the token's account, the App.
-        state["branches"][branch]["activity"].insert(0, {"activity_type": "push", "actor": {"login": os.environ["APP_BOT"]}, "before": commit["expectedHeadOid"], "after": new})
+        state["branches"][branch]["activity"].insert(0, {"activity_type": "push", "actor": {"login": os.environ["RELEASE_AUTHOR"]}, "before": commit["expectedHeadOid"], "after": new})
         state["branches"][branch]["head"] = new
         state["commits"].append(commit)
+        data = json.dumps({"data": {"createCommitOnBranch": {"commit": {"oid": new}}}})
+        then("graphql")
     else:
         assert args[1:4] == ["-X", "PATCH", args[3]] and args[3].startswith(f"repos/{repo}/pulls/"), args
         number = int(args[3].rsplit("/", 1)[1])
         next(pr for pr in state["prs"] if pr["number"] == number)["body"] = payload["body"]
         state["patches"].append(number)
-    data = "{}"
+        data = "{}"
 elif args[:1] == ["api"]:
     path, _, query = args[1].partition("?")
     prefix = f"repos/{repo}/"
@@ -152,9 +173,19 @@ elif args[:1] == ["api"]:
         assert params["per_page"] == ["100"], args
         ref = params["ref"][0]
         assert ref.startswith("refs/heads/"), args
-        data = json.dumps(state["branches"][ref[len("refs/heads/"):]]["activity"])
+        branch = state["branches"][ref[len("refs/heads/"):]]
+        # GitHub had not yet recorded the newest push at the first read, when the test says so.
+        data = json.dumps(branch.pop("stale_activity", None) or branch["activity"])
     elif path.startswith("branches/"):
-        data = json.dumps({"commit": {"sha": state["branches"][path[len("branches/"):]]["head"]}})
+        name = path[len("branches/"):]
+        data = json.dumps({"commit": {"sha": state["branches"][name]["head"] if name in state["branches"] else state["targets"][name]}})
+    elif path.startswith("compare/"):
+        base, head = path[len("compare/"):].split("...")
+        added = sorted(ancestors(head) - ancestors(base))
+        data = json.dumps({"ahead_by": len(added) + state["unlisted"], "commits": [{"sha": s} for s in added]})
+    elif path.startswith("pulls/"):
+        found = next(pr for pr in state["prs"] if pr["number"] == int(path[len("pulls/"):]))
+        data = json.dumps({"state": "open", "base": {"ref": found["baseRefName"]}, "head": {"ref": found["headRefName"]}})
     elif path == "contents/CHANGELOG.md":
         assert value("-H") == "Accept: application/vnd.github.object", args
         sha = query.removeprefix("ref=")
@@ -168,6 +199,7 @@ elif args[:1] == ["api"]:
         encoded = base64.b64encode(found[0].encode("utf-8")).decode("ascii")
         # GitHub wraps a blob's base64 content at 60 characters.
         data = json.dumps({"content": "\n".join(encoded[i:i + 60] for i in range(0, len(encoded), 60)), "encoding": "base64"})
+        then("blob")
     else:
         fail(f"fake gh: unexpected call {args}")
 else:
@@ -210,7 +242,7 @@ def pr(number: int = 7, heading: str = GENERATED, *, branch: str = BRANCH, base:
 
 def push(after: str, actor: str | None = APP_BOT, kind: str = "push", before: str = "a" * 40) -> dict:
     """An entry of a branch's activity record, as GET /repos/{repo}/activity returns it."""
-    return {"activity_type": kind, "actor": {"login": actor, "type": "Bot" if actor == APP_BOT else "User"} if actor else None, "before": before, "after": after}
+    return {"activity_type": kind, "actor": {"login": actor, "type": "Bot" if actor.endswith("[bot]") else "User"} if actor else None, "before": before, "after": after}
 
 
 # Release Please's own update of its branch: a force push of a fresh commit.
@@ -218,7 +250,22 @@ RELEASE_PLEASE = [push(HEAD, kind="force_push")]
 
 
 class Run:
-    def __init__(self, tmp_path: Path, prs: list[dict], branches: dict[str, str | None], *, target: str = "main", fail_writes: bool = False, activity: list[dict] = RELEASE_PLEASE, app_bot: str = APP_BOT):
+    def __init__(
+        self,
+        tmp_path: Path,
+        prs: list[dict],
+        branches: dict[str, str | None],
+        *,
+        target: str = "main",
+        fail_writes: bool = False,
+        activity: list[dict] = RELEASE_PLEASE,
+        app_bot: str = APP_BOT,
+        parents: dict[str, list[str]] | None = None,
+        target_head: str = BASE,
+        stale_activity: list[dict] | None = None,
+        push_after: dict[str, str] | None = None,
+        unlisted: int = 0,
+    ):
         self.store = tmp_path / "gh"
         self.store.mkdir()
         bindir = tmp_path / "bin"
@@ -228,12 +275,21 @@ class Run:
         state = {
             "prs": prs,
             "branches": {name: {"head": HEAD, "changelog": text, "activity": activity} for name, text in branches.items()},
+            "targets": {target: target_head},
+            # Release Please's commit sits on the target branch's head.
+            "parents": {HEAD: [BASE]} if parents is None else parents,
+            "push_after": push_after or {},
+            # Commits GitHub's comparison counts but does not list.
+            "unlisted": unlisted,
             "commits": [],
             "patches": [],
             "fail_writes": fail_writes,
         }
+        if stale_activity is not None:
+            for b in state["branches"].values():
+                b["stale_activity"] = stale_activity
         (self.store / "state.json").write_text(json.dumps(state))
-        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_GH_DIR": str(self.store), "GH_TOKEN": "token", "REPO": REPO, "TARGET_BRANCH": target, "RELEASE_AUTHOR": app_bot, "APP_BOT": APP_BOT}
+        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_GH_DIR": str(self.store), "GH_TOKEN": "token", "REPO": REPO, "TARGET_BRANCH": target, "RELEASE_AUTHOR": app_bot}
         self.tmp_path = tmp_path
 
     def __call__(self) -> subprocess.CompletedProcess:
@@ -328,7 +384,8 @@ def test_prs_other_than_this_targets_release_pr_are_ignored(other, tmp_path):
 def test_component_release_branch_and_hotfix_target_are_handled(tmp_path):
     # inspect_vscode and inspect-skills name a component in the branch; a
     # hotfix run targets its maintenance branch.
-    component = "release-please--branches--hotfix/1.4.x--components--inspect-ai"
+    # The "+" checks that the activity query encodes the branch name.
+    component = "release-please--branches--hotfix/1.4.x--components--inspect+ai"
     run = Run(tmp_path, [pr(9, branch=component, base="hotfix/1.4.x")], {component: changelog(GENERATED)}, target="hotfix/1.4.x")
     ok(run())
     assert run.state["branches"][component]["changelog"] == changelog(RENAMED)
@@ -364,15 +421,51 @@ def test_large_changelog_round_trips(tmp_path):
 # --- Provenance ---------------------------------------------------------------------
 
 
+E, D, F = "e" * 40, "d" * 40, "f" * 40
+
+
+def renamed_both(run: Run) -> bool:
+    return run.state["branches"][BRANCH]["changelog"] == changelog(RENAMED) and run.state["prs"][0]["body"] == body(RENAMED)
+
+
 def test_branch_the_app_created_and_pushed_to_is_fixed(tmp_path):
     # The record GitHub keeps for a new release branch: the App creates it at
     # the target's head, pushes Release Please's commit, and an earlier run of
     # this step pushed its own commit on top.
-    activity = [push(HEAD, before="e" * 40), push("e" * 40, before="d" * 40), push("d" * 40, kind="branch_creation", before="0" * 40)]
+    activity = [push(HEAD, before=E), push(E, before=D), push(D, kind="branch_creation", before="0" * 40)]
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=activity, parents={HEAD: [E], E: [D]}, target_head=D)
+    ok(run())
+    assert renamed_both(run)
+    assert run.state["patches"] == [7]
+
+
+def test_another_accounts_push_replaced_by_the_apps_force_push_is_fixed(tmp_path):
+    # As on inspect_vscode on 2026-12-08: a person pushed, and Release Please's next force push replaced it.
+    activity = [push(HEAD, kind="force_push", before=E), push(E, PERSON, before=D), push(D, kind="branch_creation", before="0" * 40)]
     run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=activity)
     ok(run())
-    assert run.state["branches"][BRANCH]["changelog"] == changelog(RENAMED)
-    assert run.state["patches"] == [7]
+    assert renamed_both(run)
+
+
+def test_target_that_moved_on_still_gets_the_fix(tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, parents={HEAD: [BASE], F: [BASE]}, target_head=F)
+    ok(run())
+    assert renamed_both(run)
+
+
+def test_identity_comes_from_the_token_step(tmp_path):
+    # Another App's token: its own PRs and pushes qualify, the default App's would not.
+    author = {"id": "BOT_2", "is_bot": True, "login": "app/other-bot", "name": ""}
+    run = Run(tmp_path, [pr(author=author)], {BRANCH: changelog(GENERATED)}, activity=[push(HEAD, "other-bot[bot]", kind="force_push")], app_bot="other-bot[bot]")
+    ok(run())
+    assert renamed_both(run)
+
+
+def test_push_recorded_after_the_first_read_is_waited_for(tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, stale_activity=[push(E, kind="force_push")])
+    ok(run())
+    assert renamed_both(run)
+    assert sum(c[1].startswith(f"repos/{REPO}/activity") for c in run.calls() if c[0] == "api") == 2
 
 
 @pytest.mark.parametrize(
@@ -385,14 +478,31 @@ def test_branch_the_app_created_and_pushed_to_is_fixed(tmp_path):
         [push(HEAD, None, before="e" * 40), push("e" * 40, kind="force_push")],
         [push("e" * 40, kind="force_push")],
         [push(HEAD, kind="pr_merge")],
+        [push(HEAD, before="e" * 40), push("d" * 40, kind="force_push")],
+        [push(HEAD, before="e" * 40), push("f" * 40, PERSON, kind="force_push", before="e" * 40), push("e" * 40, kind="force_push")],
+        [push(HEAD, kind="branch_creation", before="0" * 40)],
     ],
-    ids=["person-pushed-the-head", "person-pushed-under-the-app", "person-force-pushed", "person-reset-to-an-app-commit", "unknown-actor", "head-not-recorded", "other-activity"],
+    ids=[
+        "person-pushed-the-head",
+        "person-pushed-under-the-app",
+        "person-force-pushed",
+        "person-reset-to-an-app-commit",
+        "unknown-actor",
+        "head-not-recorded",
+        "other-activity",
+        "gap-before-the-apps-push",
+        "newer-update-between-the-apps",
+        "branch-created-at-the-head",
+    ],
 )
 def test_branch_carrying_another_accounts_push_is_not_written(activity, tmp_path):
     # The CHANGELOG.md has the generated heading and the PR is the App's, but
     # the head is not on the branch by the App's pushes alone.
     run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=activity)
-    assert "Skipped #7:" in ok(run()).stdout
+    out = ok(run()).stdout
+    assert "Skipped #7:" in out
+    # The log names the PR by number only.
+    assert BRANCH not in out and PERSON not in out
     assert run.write_calls() == []
     assert run.state["branches"][BRANCH]["changelog"] == changelog(GENERATED)
     assert run.state["prs"][0]["body"] == body(GENERATED)
@@ -416,3 +526,35 @@ def test_missing_app_identity_fails_before_any_call(tmp_path):
     assert r.returncode == 1
     assert "::error::the Release Please App's bot account is not known" in r.stdout
     assert run.calls() == []
+
+
+@pytest.mark.parametrize(
+    "activity, parents, unlisted",
+    [
+        # The target was rewound past the commit the App created the branch at.
+        ([push(HEAD, before=E), push(E, kind="branch_creation", before="0" * 40)], {HEAD: [E], E: [D]}, 0),
+        # The App's force push sits on a commit the target does not have.
+        (RELEASE_PLEASE, {HEAD: [E], E: [BASE]}, 0),
+        # GitHub's comparison lists only some of the added commits.
+        (RELEASE_PLEASE, None, 1),
+    ],
+    ids=["creation-at-a-rewound-target", "force-push-off-the-target", "comparison-incomplete"],
+)
+def test_added_commit_the_app_did_not_push_is_not_written(activity, parents, unlisted, tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=activity, parents=parents, unlisted=unlisted)
+    assert "Skipped #7:" in ok(run()).stdout
+    assert run.write_calls() == []
+
+
+def test_body_is_not_edited_after_the_head_moves(tmp_path):
+    # Body only: the CHANGELOG.md is already renamed, and someone pushes after the step read it.
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(RENAMED)}, push_after={"blob": F})
+    assert "Skipped the body of #7" in ok(run()).stdout
+    assert run.write_calls() == []
+
+
+def test_body_is_not_edited_after_the_head_moves_past_the_steps_commit(tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, push_after={"graphql": F})
+    assert "Skipped the body of #7" in ok(run()).stdout
+    assert len(run.state["commits"]) == 1
+    assert run.state["patches"] == []
