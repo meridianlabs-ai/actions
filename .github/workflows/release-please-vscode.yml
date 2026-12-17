@@ -143,7 +143,7 @@ on:
         required: false # if set, posts a Slack ping to a dedicated approvals channel when a release awaits publish approval
     outputs:
       release_created:
-        description: "'true' when this run created a release (or `publish-tag` named one); the caller's publish job runs only then."
+        description: "True when the newly created release passes the created-release check or the supplied `publish-tag` passes the existing-tag check; the caller's publish job runs only then."
         value: ${{ jobs.release-please.outputs.release_created }}
       tag_name:
         description: "The release tag the caller's publish job passes to vscode-publish as `tag`."

@@ -146,7 +146,7 @@ check_pending_release_prs() {
   fi
 }
 
-# check_created_release
+# check_created_release [notes]
 # Run after Release Please, when it created releases. Release Please picks the
 # pull requests to release itself, so this checks what it created.
 # PATHS_RELEASED, RELEASE_ID and RELEASE_PR are its `paths_released`, `id`
@@ -157,8 +157,9 @@ check_pending_release_prs() {
 # a plain release tag that points at the release's commit (GitHub keeps a tag
 # that already exists), and its URL is that of the tag; and that commit is
 # the merge commit of the release PR Release Please released. Only then
-# writes release_created, tag_name, sha, html_url and body (the release's
-# notes, from the same read as its URL) to the step's outputs. Each read is
+# writes release_created, tag_name, sha and html_url to the step's outputs;
+# with the argument notes, also body (the release's notes, from the same read
+# as its URL), and fails when it cannot write them. Each read is
 # retried (gh_read). Release Please has removed the PR's pending label by
 # now, so when the reads still fail, rerunning the normal workflow will not
 # return that release; README.md says how each kind of caller recovers it.
@@ -225,6 +226,16 @@ check_created_release() {
   elif [ "$merged" != 0 ]; then
     echo "::error::release $RELEASE_ID is of $sha, which is not the merge commit of release PR #$RELEASE_PR into $RELEASE_BRANCH"
     return 1
+  fi
+  if [ "${1:-}" != "notes" ]; then
+    {
+      echo "release_created<<EOF"; echo "true"; echo "EOF"
+      echo "tag_name<<EOF"; echo "$tag"; echo "EOF"
+      echo "sha<<EOF"; echo "$sha"; echo "EOF"
+      echo "html_url<<EOF"; echo "$url"; echo "EOF"
+    } >> "$GITHUB_OUTPUT"
+    echo "Release $tag at $sha, merged in #$RELEASE_PR"
+    return 0
   fi
   if [ "$notes" = "-" ]; then
     echo "::error::the notes of release $RELEASE_ID hold a NUL character, which a step output cannot carry"

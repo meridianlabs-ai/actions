@@ -500,16 +500,30 @@ def run_created(tmp_path: Path, api: dict, *, kind: str = "python", release_id: 
     return collect(tmp_path, result, ping)
 
 
-def test_notes_holding_a_nul_are_refused(tmp_path):
-    run = run_created(tmp_path, created_api(body="before\u0000after"))
-    refused(run, f"the notes of release {RELEASE_ID} hold a NUL character, which a step output cannot carry")
+VSCODE_OUTPUTS = {"release_created": "true", "tag_name": "v0.7.2", "sha": MERGE_SHA, "html_url": f"https://github.com/{REPO}/releases/tag/v0.7.2"}
 
 
+@pytest.mark.parametrize("kind", ["python", "vscode"])
+def test_notes_holding_a_nul_are_refused_where_they_are_exported(tmp_path, kind):
+    run = run_created(tmp_path, created_api(body="before\u0000after"), kind=kind)
+    if kind == "python":
+        refused(run, f"the notes of release {RELEASE_ID} hold a NUL character, which a step output cannot carry")
+    else:
+        # The VS Code workflow exports no notes, so they don't hold up its release.
+        assert run.result.returncode == 0, run.log
+        assert run.outputs == VSCODE_OUTPUTS
+
+
+@pytest.mark.parametrize("kind", ["python", "vscode"])
 @pytest.mark.parametrize("od", ["#!/bin/sh\nexit 1\n", "#!/bin/sh\necho ' 0a 1b'\n", "#!/bin/sh\necho ' 0a 1b'\nexit 1\n"], ids=["fails", "short", "short-then-fails"])
-def test_a_failed_delimiter_read_writes_no_outputs(tmp_path, od):
+def test_a_failed_delimiter_read_writes_no_outputs(tmp_path, kind, od):
     # Without pipefail, a pipeline's last command decides its status; the delimiter must still be whole.
-    run = run_created(tmp_path, created_api(), od=od)
-    refused(run, f"could not make a delimiter for the notes of release {RELEASE_ID}")
+    run = run_created(tmp_path, created_api(), kind=kind, od=od)
+    if kind == "python":
+        refused(run, f"could not make a delimiter for the notes of release {RELEASE_ID}")
+    else:
+        assert run.result.returncode == 0, run.log
+        assert run.outputs == VSCODE_OUTPUTS
 
 
 @pytest.mark.parametrize("notes", ["notes\n\n", "-n", "-e", "", "\n"], ids=["trailing-blank-lines", "dash-n", "dash-e", "empty", "one-line-break"])
@@ -524,7 +538,8 @@ def test_release_notes_are_output_exactly(tmp_path, notes):
 def test_a_plain_tag_of_a_release_pr_merge_commit_is_output(tmp_path, kind, tag):
     run = run_created(tmp_path, created_api(tag), kind=kind)
     assert run.result.returncode == 0, run.log
-    assert run.outputs == {"release_created": "true", "tag_name": tag, "sha": MERGE_SHA, "html_url": f"https://github.com/{REPO}/releases/tag/{tag}", "body": NOTES}
+    expected = {"release_created": "true", "tag_name": tag, "sha": MERGE_SHA, "html_url": f"https://github.com/{REPO}/releases/tag/{tag}"}
+    assert run.outputs == ({**expected, "body": NOTES} if kind == "python" else expected)
     assert run.result.stdout == f"Release {tag} at {MERGE_SHA}, merged in #{RELEASE_PR}\n"
     assert [call[1] for call in run.gh_calls] == [f"repos/{REPO}/releases/{RELEASE_ID}", f"repos/{REPO}/commits/refs/tags/{tag}", f"repos/{REPO}/pulls/{RELEASE_PR}"]
     if kind == "python":
@@ -772,10 +787,11 @@ def test_pending_release_prs_are_checked_before_release_please_with_its_inputs(k
 
 
 def test_both_workflows_run_the_same_created_release_step_after_the_rename():
-    def without_branch(s: dict) -> dict:
-        return {**s, "env": {k: v for k, v in s["env"].items() if k != "RELEASE_BRANCH"}}
+    # Only the Python workflow exports the notes, so only it asks for them.
+    def without_branch_or_run(s: dict) -> dict:
+        return {**s, "env": {k: v for k, v in s["env"].items() if k != "RELEASE_BRANCH"}, "run": None}
 
-    assert without_branch(step("python", CREATED)) == without_branch(step("vscode", CREATED))
+    assert without_branch_or_run(step("python", CREATED)) == without_branch_or_run(step("vscode", CREATED))
     for kind in WORKFLOWS:
         s = step(kind, CREATED)
         release = next(st for st in steps(kind) if st.get("id") == "release")
@@ -792,7 +808,7 @@ def test_both_workflows_run_the_same_created_release_step_after_the_rename():
             "GH_REPO": "${{ github.repository }}",
             "LC_ALL": "C",
         }
-        assert s["run"] == f"{SOURCE}\ncheck_created_release\n"
+        assert s["run"] == f"{SOURCE}\ncheck_created_release{' notes' if kind == 'python' else ''}\n"
         order = names(kind)
         assert order.index(RENAME) + 1 == order.index("created"), kind
 

@@ -61,16 +61,16 @@ on:
         required: false
     outputs:
       release_created:
-        description: "true when the release PR was merged and a release cut"
+        description: "True when this run created a release and the release checks passed."
         value: ${{ jobs.release-please.outputs.release_created }}
       tag_name:
-        description: "tag of the created release, if any"
+        description: "Tag of the checked release, if any."
         value: ${{ jobs.release-please.outputs.tag_name }}
       html_url:
-        description: "URL of the created GitHub Release (for announcements)"
+        description: "URL of the checked release, if any (for announcements)."
         value: ${{ jobs.release-please.outputs.html_url }}
       body:
-        description: "release notes body of the created release (for announcements)"
+        description: "Release notes of the checked release, if any (for announcements)."
         value: ${{ jobs.release-please.outputs.body }}
 
 jobs:
@@ -293,7 +293,7 @@ jobs:
           LC_ALL: C
         run: |
           . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
-          check_created_release
+          check_created_release notes
 
       # Approval ping (retrofit style: publish runs in this same run, so
       # github.run_id is the run that will pause on the pypi environment).
