@@ -82,11 +82,10 @@ jobs:
     outputs:
       release_created: ${{ steps.created.outputs.release_created }}
       tag_name: ${{ steps.created.outputs.tag_name }}
-      # The URL holds the tag, so both are empty unless the Created release
-      # step passed and the URL it checked is the one Release Please created
-      # the notes with.
-      html_url: ${{ steps.created.outputs.html_url != '' && steps.created.outputs.html_url == steps.release.outputs.html_url && steps.created.outputs.html_url || '' }}
-      body: ${{ steps.created.outputs.html_url != '' && steps.created.outputs.html_url == steps.release.outputs.html_url && steps.release.outputs.body || '' }}
+      # The URL holds the tag, so it and the notes come from the release the
+      # Created release step checked, in the same read.
+      html_url: ${{ steps.created.outputs.html_url }}
+      body: ${{ steps.created.outputs.body }}
     steps:
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
@@ -113,8 +112,8 @@ jobs:
 
       # Release Please considers up to 200 merged PRs into the target branch,
       # most recently updated first. It selects pending PRs it can parse
-      # without checking the author or head repository. The workflow checks
-      # every page of closed PRs for pending merges, and fails before Release
+      # without checking the author or head repository. The workflow reads
+      # every PR, oldest first, for pending merges, and fails before Release
       # Please runs unless its config has one root package and the default
       # label, and at most one PR is pending, a release PR the Release Please
       # App opened from this repository's release-please branch for the
@@ -276,7 +275,8 @@ jobs:
       # release_created and tag_name outputs come from this step. The check
       # never prints a rejected tag. Its reads are retried; if they still
       # fail, Release Please has already taken the pending label off the PR,
-      # so a rerun of the workflow creates no release and hands nothing on.
+      # so no rerun hands the release on: a maintainer publishes that version
+      # by hand.
       - name: Created release
         id: created
         if: ${{ steps.release.outputs.releases_created == 'true' }}

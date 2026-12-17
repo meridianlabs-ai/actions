@@ -131,9 +131,10 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 - **A merged PR's `autorelease: pending` label is not provenance.**
   Release Please considers up to 200 merged PRs into the target branch, most
   recently updated first. It selects pending PRs it can parse without
-  checking the author or head repository, and takes the version from the
-  PR's title and the notes from its body. The workflow checks every page of
-  closed PRs for pending merges. Before Release Please runs, both release
+  checking the author or head repository, and reads release metadata from
+  the selected PR's title and body. The workflow reads every PR in the
+  repository, oldest first, for pending merges into the target branch, and
+  counts each PR once. Before Release Please runs, both release
   workflows, with or without `publish-tag`, fail the job unless the release
   config holds one root package and the default label, the target branch's
   name holds neither `--components--` nor `--groups--`, and at most one PR
@@ -147,9 +148,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   already exists) and whose URL the release has, and that commit is the merge commit of the release PR
   Release Please names, which must be such a pull request. Otherwise the job
   withholds `release_created`, `tag_name`, the Python workflow's `html_url`
-  and `body` (also withheld when Release Please's URL is not the checked
-  one), and the approval ping. A read that still fails after the check's
-  retries withholds them too, and a rerun creates no release to check. The tag is read from the API, so no
+  and `body` (read with the checked release), and the approval ping. A read
+  that still fails after the check's retries withholds them too; no rerun
+  hands that release on, and a maintainer publishes that version by hand. The tag is read from the API, so no
   step's environment holds it before that check, and the check never prints
   a rejected tag; Release Please's own messages and step debug logs, which
   run before it, are outside that. The outputs gate only the callers' jobs that
