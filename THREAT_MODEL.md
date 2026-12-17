@@ -138,15 +138,18 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   label and each such pull request is one the Release Please App opened into
   the target branch from this repository's
   `release-please--branches--<branch>` branch (the check `publish-tag` uses
-  for its commit). After it runs, a release is handed on in the job's
-  outputs only when it is the App's, its tag is a plain release tag that
-  points at the release's commit (GitHub keeps a tag that already exists),
-  and that commit is the merge commit of such a pull request; the tag is
-  read from the API, so no step's environment holds it before that check.
-  The outputs gate only the callers' jobs that read them. A caller workflow
-  that publishes on the `release` event is gated by its publish
-  environment's required reviewers instead. The release PR was reviewed only
-  as far as the target branch's rules require review.
+  for its commit). The pinned Release Please action has no input that names
+  the pull requests to release, so a release it creates anyway is checked
+  after it runs: it is handed on only when it is the App's, its tag is a
+  plain release tag that points at the release's commit (GitHub keeps a tag
+  that already exists), and that commit is the merge commit of such a pull
+  request. Otherwise the job withholds `release_created`, `tag_name` and the
+  approval ping. The tag is read from the API, so no step's environment
+  holds it before that check. The outputs gate only the callers' jobs that
+  read them: a caller workflow that publishes on the `release` event rather
+  than from these outputs is outside that gate until it moves to them. The
+  release PR was reviewed only as far as the target branch's rules require
+  review.
 - **A built docs site is repo output.** In `publish-docs.yml` the `build`
   job runs the calling repo's code at the release tag (its install, Quarto's
   pre- and post-render scripts, any executed cells), and the `deploy` job
@@ -293,6 +296,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   and hyphens only) that points at the release's commit, and that commit is
   the merge commit of such a pull request. The Python workflow's approval
   ping names only that checked tag, and no check prints a tag that failed it.
+  A caller that publishes on the `release` event rather than from these
+  outputs is not covered by the second check.
 - The VS Code release workflow's `build` job, which runs the calling repo's
   code and its dependencies and produces the `.vsix` the `publish` job
   ships, holds only the read-only job token, persists no credential into
