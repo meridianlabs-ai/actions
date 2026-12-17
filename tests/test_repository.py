@@ -8,6 +8,11 @@ The release steps ask for the Meridian Release Bot's two write permissions.
 check can be a required check: GitHub leaves a required check pending on a PR
 that a paths filter skips.
 
+The provider API keys and the Slack bot token are secrets of environments
+that only `main` may use, so a run on another branch cannot read them. Every
+job that references one declares the environment that holds it, and the
+table below pins each such job.
+
 Dependabot leaves the self-pins alone (they are re-pinned by hand) and puts
 every other action update, `astral-sh/setup-uv` included, in the weekly group
 PR.
@@ -18,6 +23,8 @@ Run with `python3 -m pytest` from the repo root (needs pytest and PyYAML;
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 import yaml
@@ -28,6 +35,24 @@ RELEASE_WORKFLOWS = (
     ".github/workflows/release-please-python.yml",
     ".github/workflows/release-please-vscode.yml",
 )
+
+# The secrets only `main` may read, by the environment that holds them. The
+# environments' deployment branch policies (only `main`) are repository
+# settings.
+MAIN_ONLY_SECRETS = {
+    "provider-api-keys": re.compile(r"[A-Z0-9_]+_API_KEY"),
+    "slack-bot": re.compile(r"SLACK_BOT_TOKEN|SLACK_CHANNEL_ID[A-Z0-9_]*"),
+}
+# Every job that references one of them, and the environment it declares.
+MAIN_ONLY_JOBS = {
+    ("docs-link-check.yml", "report"): "slack-bot",
+    ("inspect-ai-fork-sync.yml", "notify"): "slack-bot",
+    ("inspect-ai-scheduled-tests.yml", "slow-tests"): "provider-api-keys",
+    ("inspect-ai-scheduled-tests.yml", "report"): "slack-bot",
+    ("inspect-ai-scheduled-tests.yml", "test-slack-access"): "slack-bot",
+    ("inspect-swe-nightly-tests.yml", "nightly-tests"): "provider-api-keys",
+    ("inspect-swe-nightly-tests.yml", "report"): "slack-bot",
+}
 
 
 def app_token_steps():
@@ -78,3 +103,29 @@ def test_dependabot_skips_self_pins_and_groups_every_other_action():
     (actions,) = [u for u in config["updates"] if u["package-ecosystem"] == "github-actions"]
     assert {"dependency-name": "meridianlabs-ai/actions/*"} in actions["ignore"]
     assert actions["groups"]["github-actions"] == {"patterns": ["*"]}
+
+
+def main_only_secrets(value):
+    """The main-only secret names that a workflow fragment references, by environment."""
+    names = set(re.findall(r"secrets\.([A-Za-z0-9_]+)", json.dumps(value)))
+    found = {env: {n for n in names if pattern.fullmatch(n)} for env, pattern in MAIN_ONLY_SECRETS.items()}
+    return {env: found_names for env, found_names in found.items() if found_names}
+
+
+def test_every_job_that_reads_a_main_only_secret_declares_its_environment():
+    seen = {}
+    for path in sorted((GITHUB / "workflows").glob("*.yml")):
+        doc = yaml.safe_load(path.read_text())
+        # Outside a job (workflow-level `env`, for one) no environment applies.
+        outside = {key: value for key, value in doc.items() if key != "jobs"}
+        assert not main_only_secrets(outside), f"{path.name}: a main-only secret outside a job"
+        for name, job in doc.get("jobs", {}).items():
+            envs = main_only_secrets(job)
+            if not envs:
+                continue
+            # A job has one environment, so it reads the secrets of one.
+            assert list(envs) == [job.get("environment")], (
+                f"{path.name} {name}: reads {envs}, declares environment {job.get('environment')!r}"
+            )
+            seen[(path.name, name)] = job["environment"]
+    assert seen == MAIN_ONLY_JOBS

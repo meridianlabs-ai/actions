@@ -887,6 +887,13 @@ def test_only_the_jobs_that_read_this_repos_run_data_add_actions_read():
     assert all("permissions" not in job for job in nightly.values())
 
 
+def test_only_a_push_to_main_runs_the_scheduled_suite():
+    # Only main may use the keys' environment, so a push to another branch
+    # would fail slow-tests and report at the environment gate.
+    push = yaml.safe_load(SCHEDULED.read_text())["on"]["push"]
+    assert push == {"branches": ["main"], "paths": [".github/workflows/inspect-ai-scheduled-tests.yml"]}
+
+
 @pytest.mark.parametrize("workflow", [SCHEDULED, NIGHTLY], ids=REF_IDS)
 def test_no_checkout_persists_the_job_token(workflow):
     checkouts = [(name, s) for name, job in workflow_jobs(workflow).items() for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]

@@ -42,6 +42,11 @@
 # - slow-tests uploads `test-durations-<mode>`, per-test timings for people
 #   to read. No job or later run consumes it.
 #
+# The provider keys are secrets of the `provider-api-keys` environment and
+# the Slack token and channel of the `slack-bot` environment, which only
+# `main` may use. slow-tests, report and test-slack-access declare them, so
+# on any other branch GitHub fails those jobs before they start.
+#
 # tests/test_scheduled_workflows.py checks the permissions, checkout and
 # cache contract and runs the scripts below.
 name: Inspect AI Scheduled Tests
@@ -50,13 +55,13 @@ name: Inspect AI Scheduled Tests
   schedule:
     # Every 2 hours; check-commit skips the tests if inspect_ai main has no commit since the last successful run
     - cron: "0 */2 * * *"
-  # A push runs the suite only when this workflow file itself changes, on any
-  # branch: the development cycle for this workflow keeps its per-push checks,
-  # while pushes to unrelated branches no longer attach slow-test results to
-  # their PRs. workflow_dispatch remains for running it on any branch by hand.
+  # A push to main that changes this workflow file runs the suite at once,
+  # rather than at the next schedule. Only main gets the keys, so a push to
+  # another branch runs nothing. A dispatch on another branch runs
+  # check-commit and static-analysis, and the jobs that need the secrets fail.
   push:
     branches:
-      - "**"
+      - main
     paths:
       - ".github/workflows/inspect-ai-scheduled-tests.yml"
   workflow_dispatch:
@@ -312,6 +317,8 @@ jobs:
     # -n auto xdist parallelism and docker churn scale with cores.
     runs-on: slow_test_runner
     timeout-minutes: 180
+    # The provider keys; only main may use this environment (see the header).
+    environment: provider-api-keys
     strategy:
       fail-fast: false
       matrix:
@@ -530,6 +537,8 @@ jobs:
     needs: [check-commit, slow-tests, static-analysis]
     if: always() && needs.check-commit.result == 'success' && needs.check-commit.outputs.skip_tests != 'true'
     runs-on: ubuntu-latest
+    # The Slack token and channel; only main may use this environment.
+    environment: slack-bot
     # actions: read for the artifact-name check below (this run's own
     # artifact list). The uploads use the runner's artifact service, not the
     # job token.
@@ -740,6 +749,7 @@ jobs:
   test-slack-access:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_slack_access }}
     runs-on: ubuntu-latest
+    environment: slack-bot
 
     steps:
       - name: Test Slack Channel Access

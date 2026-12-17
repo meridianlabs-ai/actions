@@ -31,7 +31,9 @@ where the script calls them (`tests/test_scheduled_workflows.py`,
 `tests/test_inspect_ai_fork_sync.py` the fork sync's workflow and its push,
 `tests/test_app_token_minting.py` that no workflow hardcodes the machine account's identity, and
 `tests/test_repository.py` checks that every App token step names its
-permissions and that `tests.yml` runs on every pull request).
+permissions, that `tests.yml` runs on every pull request, and that every job
+that reads a provider API key or the Slack bot token declares the main-only
+environment that holds it).
 `.github/workflows/tests.yml` runs them in CI on every pull request, and on
 every push to `main` that touches a path in its `push.paths` list.
 

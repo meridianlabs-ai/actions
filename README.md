@@ -90,6 +90,7 @@ Checks the published docs sites of inspect_ai, inspect_scout, inspect_viz, inspe
 - Checks the live sites, so a broken link shows up once it is deployed.
 - The run summary lists each broken link and the page it is on. The Slack message links to it and does not ping the channel.
 - A push that changes the workflow or `lychee.toml` runs the check without posting to Slack.
+- The Slack token and channel are secrets of the `slack-bot` environment, which only `main` may use.
 
 ### Inspect AI Fork Sync
 

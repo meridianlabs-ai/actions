@@ -107,7 +107,7 @@ def test_key_job_runs_only_first_party_code():
     # package install, cache, container or job env in the job with the key.
     jobs = workflow()["jobs"]
     credentialed = [name for name, job in jobs.items()
-                    if "SYNC_APP" in json.dumps(job) or "environment" in job]
+                    if "SYNC_APP" in json.dumps(job) or job.get("environment") == "inspect-ai-fork-sync"]
     assert credentialed == ["sync"]
     job = jobs["sync"]
     assert set(job) == {"if", "concurrency", "runs-on", "timeout-minutes", "environment", "cache-mode", "steps"}
@@ -173,7 +173,8 @@ def test_slack_report_runs_on_a_failed_or_cancelled_sync_without_the_key():
     assert notify["if"] == (
         "always() && contains(fromJSON('[\"failure\",\"cancelled\"]'), needs.sync.result)"
     )
-    assert "environment" not in notify
+    # The Slack token's environment, which only `main` may use; not the key's.
+    assert notify["environment"] == "slack-bot"
     assert notify["cache-mode"] == "none"
     [step] = notify["steps"]
     assert step["uses"].startswith("slackapi/slack-github-action@")
