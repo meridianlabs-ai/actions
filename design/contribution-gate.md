@@ -67,17 +67,42 @@ outside the shared text markers, as now.
 ### The gate (`pr-gate/`)
 
 A composite action holding `pr_gate.py`, ported from inspect_ai with its
-tests (`tests/test_pr_gate.py`). The decision is unchanged: a PR passes if
-its author is an organization member or collaborator, is on the qualified
-list, the PR carries the `qualified` label, it is a trivial docs fix, or a
-linked issue is `accepted`; a linked `deferred` issue closes it unless a
-maintainer has vouched for it. PRs opened before the repository's start date
-are never touched.
+tests (`tests/test_pr_gate.py`). A PR passes if its author is team (below),
+is on the qualified list, the PR carries the `qualified` label, it is a
+trivial docs fix, or a linked issue is `accepted`. `good first issue` counts
+as `accepted`, as in inspect_ai, both for the repository's own issues and
+for those of a repository named in `accepted-issue-repos`: it is a label a
+maintainer applies to invite a fix, and the shared text says so. Qualified
+PRs pass; for all others, a linked `deferred` issue takes precedence over an
+accepted issue or a trivial docs fix. PRs opened before the repository's
+start date are never touched.
 
 What differs from inspect_ai's copy:
 
+- **Team is a permission lookup.** inspect_ai's copy trusts the event's
+  `author_association`, which is fixed when the event is made, so a queued
+  or re-run job would still pass someone whose access was removed. This
+  gate asks GitHub what the author holds on the repository now
+  (`GET /repos/{repo}/collaborators/{user}/permission`) and counts triage,
+  write, maintain or admin as team. Read does not count: everyone has it on
+  a public repository. The lookup fails closed: if it errors, the job fails
+  and nothing is written. The organization's base permission is none, so a
+  member with no access to a repository is not team there; they are on the
+  shared list or get the `qualified` label.
+- **Only the default branch is gated.** GitHub ignores closing keywords on
+  a PR into any other branch, so `Fixes #NNN` on an accepted issue would
+  look unlinked and a valid PR would be closed (contributors have targeted
+  feature branches in inspect_swe#53 and inspect_petri#6). The gate leaves
+  those PRs alone; a maintainer handles them. A PR retargeted to the
+  default branch is gated then.
+- **A dry run writes one thing.** It applies `gate-dry-run` to a PR it
+  would close, and does not apply `qualified` to a PR it passes: that label
+  passes a PR by itself from then on. In both modes the gate reads the PR
+  again before any write and leaves it alone if it was closed, made a draft,
+  pushed to, edited, retargeted or endorsed since the run began.
 - **Settings are inputs.** `dry-run`, `policy-start` (the date the rule
-  starts in that repository), `docs-paths` (which files count as docs for
+  starts in that repository, checked to be a real UTC date and time),
+  `docs-globs` (which files count as docs for
   the trivial carve-out) and `project-name` (for the comment).
 - **`accepted-issue-repos`.** Other repositories whose `accepted` and
   `deferred` labels count, as `owner/name`. Empty by default, so only the
@@ -143,7 +168,9 @@ here by hand.
 A composite action around `actions/stale` with inspect_ai's settings: PRs
 only, never issues; drafts exempt; warn at 60 days, close 7 days later. The
 one input is `start-date`, so PRs opened before the rule are left to be
-handled by hand. The caller runs it daily.
+handled by hand. The action stops unless it is a real UTC date and time,
+because `actions/stale` reads an empty one as no cutoff. The caller runs it
+daily.
 
 ### Labels (`labels.json`)
 
@@ -166,15 +193,30 @@ have closed. After a week, the labeled PRs are read: a real contributor
 among them is added to a qualified list. A second PR then sets
 `dry-run: "false"`.
 
+Two conditions on those PRs:
+
+- **The trial week starts when the labels exist.** `sync-labels` reads
+  `labels.json` from its own pinned commit, so the first PR moves the
+  `sync-labels` pin as well as the policy check's, and the week is counted
+  from the day `gate-dry-run`, `qualified` and `stale` are confirmed to
+  exist in the repository.
+- **The enabling PR carries the additions.** A person added to the shared
+  list reaches a repository only when its gate pin moves. The PR that sets
+  `dry-run: "false"` therefore also moves the gate pin to a commit that
+  holds every addition from that repository's trial, or adds them to the
+  repository's own `.github/qualified.yml`. Changing `dry-run` alone could
+  close that contributor's PR on their next push.
+
 - **First:** inspect_petri, inspect_scout, ts-mono, inspect_swe,
   inspect_flow, inspect_ranges, petri_bloom, inspect_harbor.
 - **Then:** inspect_sandboxes, inspect_steward, inspect_swarm, petri_dish,
   inspect_viz, inspect_vscode, inspect_sentinel, inspect-skills.
 
-inspect_scout and inspect_sentinel already hold the shared text. Their
-policy text check fails when their pin moves past the text change, until the
-new text is copied in; that is the check working, and their rollout PR does
-both at once.
+inspect_scout and inspect_sentinel already hold the shared text and a
+`sync-labels` pin that knows only `accepted` and `deferred`. Their policy
+text check fails when its pin moves past the text change, until the new text
+is copied in; that is the check working. Their rollout PR moves both pins
+and copies the text at once.
 
 ## Not in this design
 
