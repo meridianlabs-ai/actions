@@ -24,7 +24,9 @@ name: Release Please — Python package (reusable)
 # ("Selected branches and tags", the default branch), no required reviewers
 # (the job runs on every push), and the key held only there. A release from
 # any other branch is refused by the environment until that branch is added
-# to its deployment branches; the release runbook covers hotfixes. The caller still
+# to its deployment branches. Before adding a hotfix branch, protect it like
+# the release branch, and remove its deployment rule once the hotfix is
+# released; the release runbook covers the rest. The caller still
 # passes the secrets, by name or with `secrets: inherit`; GitHub gives this
 # job the environment's value. After every caller has moved, follow the
 # README's sequence: remove the other copies of the key, rotate it and revoke

@@ -75,7 +75,8 @@ name: Release Please — VS Code extension (reusable)
 # started, so a rerun keeps the default it started with. A hotfix release from
 # another branch needs this check widened in a PR here and the deployment
 # branch policies of the caller's `release-please` and publish environments
-# widened in its settings.
+# widened in its settings. Before adding a hotfix branch, protect it like the
+# release branch, and remove its deployment rules once the hotfix is released.
 #
 # The App key: the release-please job runs in the caller's `release-please`
 # environment and reads RELEASE_PLEASE_APP_PRIVATE_KEY (and
