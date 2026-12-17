@@ -129,24 +129,27 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   as far as the branch's rules require review: `main` in inspect_vscode
   requires an approval.
 - **A merged PR's `autorelease: pending` label is not provenance.**
-  Release Please releases every merged pull request into its target branch
-  that carries its label, with the version from the pull request's title and
-  the notes from its body, whoever opened it and from whatever branch, and it
-  selects those pull requests itself when it runs. Before it runs, both
-  release workflows, with or without `publish-tag`, fail the job, releasing
-  nothing, unless the release config holds one root package and the default
-  label and each such pull request is one the Release Please App opened into
-  the target branch from this repository's
-  `release-please--branches--<branch>` branch (the check `publish-tag` uses
-  for its commit). The pinned Release Please action has no input that names
+  Release Please considers up to 200 merged PRs into the target branch, most
+  recently updated first. It selects pending PRs it can parse without
+  checking the author or head repository, and takes the version from the
+  PR's title and the notes from its body. The workflow checks every page of
+  closed PRs for pending merges. Before Release Please runs, both release
+  workflows, with or without `publish-tag`, fail the job unless the release
+  config holds one root package and the default label, the target branch's
+  name holds neither `--components--` nor `--groups--`, and at most one PR
+  is pending, one the Release Please App opened into the target branch from
+  this repository's `release-please--branches--<branch>` branch (the check
+  `publish-tag` uses for its commit). The pinned Release Please action has no input that names
   the pull requests to release, so a release it creates anyway is checked
   after it runs: it is handed on only when it is the run's one release, of
   the root package, published, immutable and the App's, its tag is a plain
   release tag that points at the release's commit (GitHub keeps a tag that
-  already exists), and that commit is the merge commit of the release PR
+  already exists) and whose URL the release has, and that commit is the merge commit of the release PR
   Release Please names, which must be such a pull request. Otherwise the job
   withholds `release_created`, `tag_name`, the Python workflow's `html_url`
-  and `body`, and the approval ping. The tag is read from the API, so no
+  and `body` (also withheld when Release Please's URL is not the checked
+  one), and the approval ping. A read that still fails after the check's
+  retries withholds them too, and a rerun creates no release to check. The tag is read from the API, so no
   step's environment holds it before that check, and the check never prints
   a rejected tag; Release Please's own messages and step debug logs, which
   run before it, are outside that. The outputs gate only the callers' jobs that
@@ -290,10 +293,10 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   separate full-release link, which is not converted.
 - The reusable release workflows (`release-please-python.yml`,
   `release-please-vscode.yml`) fail before Release Please runs unless the
-  release config holds one root package and the default label and every
-  merged pull request into the target branch labelled `autorelease: pending`
-  was opened by the Release Please App from this repository's release
-  branch. They output `release_created` and `tag_name` for a release Release
+  release config holds one root package and the default label and at most
+  one merged pull request into the target branch is labelled
+  `autorelease: pending`, opened by the Release Please App from this
+  repository's release branch. They output `release_created` and `tag_name` for a release Release
   Please creates only when it is the run's one release, of the root package,
   published, immutable and the App's, its tag is a plain
   release tag (an optional component prefix that starts with a letter and

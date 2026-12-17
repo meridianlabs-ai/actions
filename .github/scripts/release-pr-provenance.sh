@@ -22,6 +22,22 @@ RELEASE_TAG_RE='^([A-Za-z][A-Za-z0-9-]*-)?v?[0-9]+\.[0-9]+\.[0-9]+$'
 # The label Release Please releases from, its default; no caller sets another.
 PENDING_LABEL="autorelease: pending"
 
+# gh_read ARGS...
+# Runs `gh ARGS` and prints its output. A failed call is tried again after 2
+# and then 5 seconds, and a failed attempt's output is discarded. gh's own
+# error messages are not printed: they can name the path, and so a tag.
+gh_read() {
+  local out delay
+  for delay in 2 5 ""; do
+    if out="$(gh "$@" 2>/dev/null)"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    [ -n "$delay" ] || return 1
+    sleep "$delay"
+  done
+}
+
 # is_release_pr AUTHOR BASE HEAD_REPO HEAD_REF
 # True when the pull request was opened by the App, into RELEASE_BRANCH, from
 # this repository's release-please--branches--RELEASE_BRANCH head (plain,
@@ -49,25 +65,30 @@ release_pr_of_commit() {
 
 # is_merged_release_pr NUMBER SHA
 # True when pull request NUMBER is merged, is a release PR (is_release_pr),
-# and its merge commit is SHA. Fails when the lookup fails.
+# and its merge commit is SHA. Fails when the lookup fails after its retries.
 is_merged_release_pr() {
   local row number author merge_sha base head_repo head_ref
-  row="$(gh api "repos/$GH_REPO/pulls/$1" --jq "select(.merged_at != null) | $RELEASE_PR_FIELDS")" || return 1
+  row="$(gh_read api "repos/$GH_REPO/pulls/$1" --jq "select(.merged_at != null) | $RELEASE_PR_FIELDS")" || return 1
   read -r number author merge_sha base head_repo head_ref <<< "$row"
   [ "$number" = "$1" ] && [ "$merge_sha" = "$2" ] && is_release_pr "$author" "$base" "$head_repo" "$head_ref"
 }
 
 # check_pending_release_prs
 # Run before Release Please. Release Please (17.6.0, the version
-# release-please-action v5.0.0 locks) releases every merged pull request into
-# its target branch that carries its label, whoever opened it and from
-# wherever. Fails unless the release config (CONFIG_FILE, read at
-# RELEASE_BRANCH as Release Please reads it) has one package, at the root,
-# and the default label, and every merged pull request into the branch with
-# that label is a release PR. It scans all pages of closed pull requests into
-# the branch, newest first by creation.
+# release-please-action v5.0.0 locks) considers up to 200 merged pull
+# requests into the target branch, most recently updated first. It selects
+# pending ones it can parse without checking the author or head repository.
+# Fails unless the release config (CONFIG_FILE, read at RELEASE_BRANCH as
+# Release Please reads it) has one package, at the root, and the default
+# label, and exactly one or no merged pull request into the branch with that
+# label, a release PR. It checks every page of closed pull requests into the
+# branch for pending merges, newest first by creation.
 check_pending_release_prs() {
-  if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
+  # Release Please joins --components-- and --groups-- to the branch name in
+  # its head branches, so a branch name holding one could pass for another
+  # branch's release PR head.
+  if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]] \
+      || [[ "$RELEASE_BRANCH" == *--components--* || "$RELEASE_BRANCH" == *--groups--* ]]; then
     echo "::error::the release branch must be a plain branch name"
     return 1
   fi
@@ -82,7 +103,7 @@ check_pending_release_prs() {
     echo "::error::the release config must hold one package, at the root (\".\"), and keep Release Please's default label"
     return 1
   fi
-  local prs number author merge_sha base head_repo head_ref refused=""
+  local prs number author merge_sha base head_repo head_ref refused="" pending=""
   if ! prs="$(gh api --paginate "repos/$GH_REPO/pulls?state=closed&base=$RELEASE_BRANCH&sort=created&direction=desc&per_page=100" \
       --jq ".[] | select(.merged_at != null and any(.labels[]; .name == \"$PENDING_LABEL\")) | $RELEASE_PR_FIELDS")"; then
     echo "::error::could not list the merged pull requests into $RELEASE_BRANCH"
@@ -97,9 +118,17 @@ check_pending_release_prs() {
     if ! is_release_pr "$author" "$base" "$head_repo" "$head_ref" || ! [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]]; then
       echo "::error::merged pull request #$number into $RELEASE_BRANCH is labelled '$PENDING_LABEL' but is not a release PR the Release Please App opened from this repository's release-please--branches--$RELEASE_BRANCH branch; nothing is released until the label is removed from it"
       refused=1
+    else
+      pending="$pending #$number"
     fi
   done <<< "$prs"
-  [ -z "$refused" ]
+  [ -z "$refused" ] || return 1
+  # One root package gets one release per run; Release Please would release
+  # each of these.
+  if [[ "$pending" == *" #"*" #"* ]]; then
+    echo "::error::more than one merged release PR into $RELEASE_BRANCH is labelled '$PENDING_LABEL' (${pending# }); nothing is released until the label is removed from all but one"
+    return 1
+  fi
 }
 
 # check_created_release
@@ -111,9 +140,12 @@ check_pending_release_prs() {
 # a rejected tag. Fails unless Release Please created one release, of the
 # root package; the release is published, immutable and the App's; its tag is
 # a plain release tag that points at the release's commit (GitHub keeps a tag
-# that already exists); and that commit is the merge commit of the release PR
-# Release Please released. Only then writes release_created, tag_name and sha
-# to the step's outputs.
+# that already exists), and its URL is that of the tag; and that commit is
+# the merge commit of the release PR Release Please released. Only then
+# writes release_created, tag_name, sha and html_url to the step's outputs.
+# Each read is retried (gh_read). Release Please has removed the PR's pending
+# label by now, so when the reads still fail, a rerun creates no release and
+# hands nothing on.
 check_created_release() {
   if [ "$PATHS_RELEASED" != '["."]' ]; then
     echo "::error::Release Please created more than one release, or a release of a package other than the root; none is handed on"
@@ -123,10 +155,10 @@ check_created_release() {
     echo "::error::could not determine the release Release Please created"
     return 1
   fi
-  local release draft immutable author sha tag tagged
+  local release draft immutable author sha url tag tagged
   # The trailing | marks the end of the tag, so a tag that ends in a line
   # break is not shortened by the command substitution.
-  if ! release="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.draft) \(.immutable) \(.author.login) \(.target_commitish) \(.tag_name)|"')" \
+  if ! release="$(gh_read api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.draft) \(.immutable) \(.author.login) \(.target_commitish) \(.html_url) \(.tag_name)|"')" \
       || [[ "$release" != *"|" ]]; then
     echo "::error::could not read release $RELEASE_ID"
     return 1
@@ -139,6 +171,8 @@ check_created_release() {
   author="${release%% *}"
   release="${release#* }"
   sha="${release%% *}"
+  release="${release#* }"
+  url="${release%% *}"
   tag="${release#* }"
   if ! [[ "$tag" =~ $RELEASE_TAG_RE ]]; then
     echo "::error::Release Please created a release whose tag is not a plain release tag such as v1.2.3"
@@ -152,7 +186,11 @@ check_created_release() {
     echo "::error::release $RELEASE_ID was not created by $RELEASE_AUTHOR at a commit"
     return 1
   fi
-  if ! tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)" || [ "$tagged" != "$sha" ]; then
+  if [ "$url" != "$GITHUB_SERVER_URL/$GH_REPO/releases/tag/$tag" ]; then
+    echo "::error::the URL of release $RELEASE_ID is not that of its tag"
+    return 1
+  fi
+  if ! tagged="$(gh_read api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)" || [ "$tagged" != "$sha" ]; then
     echo "::error::the tag of release $RELEASE_ID does not point at $sha"
     return 1
   fi
@@ -164,6 +202,7 @@ check_created_release() {
     echo "release_created<<EOF"; echo "true"; echo "EOF"
     echo "tag_name<<EOF"; echo "$tag"; echo "EOF"
     echo "sha<<EOF"; echo "$sha"; echo "EOF"
+    echo "html_url<<EOF"; echo "$url"; echo "EOF"
   } >> "$GITHUB_OUTPUT"
   echo "Release $tag at $sha, merged in #$RELEASE_PR"
 }

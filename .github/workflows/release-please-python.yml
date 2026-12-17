@@ -82,10 +82,11 @@ jobs:
     outputs:
       release_created: ${{ steps.created.outputs.release_created }}
       tag_name: ${{ steps.created.outputs.tag_name }}
-      # Release Please's URL holds the tag, so both are empty unless the
-      # Created release step passed.
-      html_url: ${{ steps.created.outputs.release_created == 'true' && steps.release.outputs.html_url || '' }}
-      body: ${{ steps.created.outputs.release_created == 'true' && steps.release.outputs.body || '' }}
+      # The URL holds the tag, so both are empty unless the Created release
+      # step passed and the URL it checked is the one Release Please created
+      # the notes with.
+      html_url: ${{ steps.created.outputs.html_url != '' && steps.created.outputs.html_url == steps.release.outputs.html_url && steps.created.outputs.html_url || '' }}
+      body: ${{ steps.created.outputs.html_url != '' && steps.created.outputs.html_url == steps.release.outputs.html_url && steps.release.outputs.body || '' }}
     steps:
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
@@ -110,11 +111,14 @@ jobs:
           sparse-checkout-cone-mode: false
           path: _meridian_release_checks
 
-      # Release Please releases every merged PR into its target branch labelled
-      # `autorelease: pending`, whoever opened it. Fail before it runs unless
-      # its config has one root package and the default label, and each such
-      # PR is a release PR the Release Please App opened from this
-      # repository's release-please branch for the target branch. An empty
+      # Release Please considers up to 200 merged PRs into the target branch,
+      # most recently updated first. It selects pending PRs it can parse
+      # without checking the author or head repository. The workflow checks
+      # every page of closed PRs for pending merges, and fails before Release
+      # Please runs unless its config has one root package and the default
+      # label, and at most one PR is pending, a release PR the Release Please
+      # App opened from this repository's release-please branch for the
+      # target branch. An empty
       # ref makes actions/checkout fetch the default branch, so the step first
       # requires the checks' checkout to be the workflow's own commit; the
       # later steps that source them run only after this one passed.
@@ -270,7 +274,9 @@ jobs:
       # mrkdwn reads) that points at the release's commit, and that commit the
       # merge commit of the release PR Release Please released. The job's
       # release_created and tag_name outputs come from this step. The check
-      # never prints a rejected tag.
+      # never prints a rejected tag. Its reads are retried; if they still
+      # fail, Release Please has already taken the pending label off the PR,
+      # so a rerun of the workflow creates no release and hands nothing on.
       - name: Created release
         id: created
         if: ${{ steps.release.outputs.releases_created == 'true' }}

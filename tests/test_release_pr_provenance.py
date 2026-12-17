@@ -1,16 +1,17 @@
 """Tests for what the reusable release workflows release on a normal run.
 
-Release Please releases every merged pull request into its target branch
-that carries the `autorelease: pending` label, whoever opened it and from
-wherever. release-please-python.yml and release-please-vscode.yml therefore
+Release Please considers up to 200 merged pull requests into the target
+branch, most recently updated first. It selects pending ones it can parse
+without checking the author or head repository. release-please-python.yml and release-please-vscode.yml therefore
 run two checks from .github/scripts/release-pr-provenance.sh, which they
 fetch from their own commit:
 
 - Pending release PRs, before Release Please: the release config must hold
-  one root package and the default label, and every merged pull request into
-  the target branch with that label must be one the Release Please App opened
-  from this repository's release-please--branches--<branch> branch, or the
-  job fails and nothing is released. The cases mirror the publish-tag path's
+  one root package and the default label, and the merged pull requests into
+  the target branch with that label, on every page of closed ones, must be at
+  most one, opened by the Release Please App from this repository's
+  release-please--branches--<branch> branch, or the job fails before Release
+  Please runs. The cases mirror the publish-tag path's
   (test_vscode_release_workflow.py), which uses the same is_release_pr.
 - Created release, after it: Release Please must have created one release,
   of the root package, and the check reads it from the API by its id. The
@@ -72,11 +73,15 @@ def pulls_query(branch: str = BRANCH) -> str:
 FAKE_GH = f'''#!{sys.executable}
 """Stand-in for `gh api [--paginate] PATH --jq FILTER`. $FAKE_API maps a path under repos/$GH_REPO/ to its JSON
 body, or with --paginate to a list of pages; FILTER is applied with jq, to each page in turn. A page "FAIL" fails
-the call after the pages before it were printed; a body {{"FAIL_AFTER": body}} prints body and then fails. A path
-it doesn't hold fails like gh: the error JSON on stdout and a non-zero exit. Each call is logged to $FAKE_GH_LOG."""
+the call after the pages before it were printed; a body {{"FAIL_AFTER": body}} prints body and then fails; a body
+{{"FAIL_TIMES": n, "BODY": body}} fails the first n identical calls and then answers with body. A path it doesn't
+hold fails like gh: the error JSON on stdout, and on stderr an error that names the path, as gh's does for a missing
+ref. Each call is logged to $FAKE_GH_LOG."""
 import json, os, subprocess, sys
 
 args = sys.argv[1:]
+with open(os.environ["FAKE_GH_LOG"]) as log:
+    earlier = sum(1 for line in log if json.loads(line) == args)
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
     log.write(json.dumps(args) + "\\n")
 paginate = args[1:2] == ["--paginate"]
@@ -88,7 +93,11 @@ if args[:1] != ["api"] or not args[1].startswith(repo) or args[2:3] != ["--jq"] 
 body = json.loads(os.environ["FAKE_API"]).get(args[1][len(repo):])
 if body is None:
     print(json.dumps({{"message": "Not Found", "status": "404"}}))
-    sys.exit("gh: Not Found (HTTP 404)")
+    sys.exit("gh: No commit found for " + args[1] + " (HTTP 404)")
+if isinstance(body, dict) and "FAIL_TIMES" in body:
+    if earlier < body["FAIL_TIMES"]:
+        sys.exit("gh: Bad Gateway (HTTP 502)")
+    body = body["BODY"]
 fail_after = isinstance(body, dict) and "FAIL_AFTER" in body
 if fail_after:
     body = body["FAIL_AFTER"]
@@ -100,6 +109,14 @@ for page in body if paginate else [body]:
         sys.exit(r.returncode)
 if fail_after:
     sys.exit("gh: Bad Gateway (HTTP 502)")
+'''
+
+FAKE_SLEEP = f'''#!{sys.executable}
+"""Stand-in for sleep: records each delay in $FAKE_SLEEP_LOG and returns at once."""
+import os, sys
+
+with open(os.environ["FAKE_SLEEP_LOG"], "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
 '''
 
 FAKE_CURL = f'''#!{sys.executable}
@@ -150,6 +167,7 @@ class Run:
     gh_calls: list[list[str]]
     posted: str | None = None
     ping: subprocess.CompletedProcess | None = None
+    sleeps: list[str] | None = None
 
     @property
     def log(self) -> str:
@@ -168,10 +186,10 @@ def workspace(tmp_path: Path, api: dict) -> dict:
     checks_sha = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("gh", FAKE_GH), ("curl", FAKE_CURL)):
+    for name, body in (("gh", FAKE_GH), ("curl", FAKE_CURL), ("sleep", FAKE_SLEEP)):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
-    for name in ("output", "gh.log"):
+    for name in ("output", "gh.log", "sleep.log"):
         (tmp_path / name).touch()
     return {
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -181,6 +199,8 @@ def workspace(tmp_path: Path, api: dict) -> dict:
         "GITHUB_OUTPUT": str(tmp_path / "output"),
         "FAKE_GH_LOG": str(tmp_path / "gh.log"),
         "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
+        "FAKE_SLEEP_LOG": str(tmp_path / "sleep.log"),
+        "GITHUB_SERVER_URL": "https://github.com",
         "FAKE_API": json.dumps(api),
         "RELEASE_AUTHOR": APP,
         "GH_REPO": REPO,
@@ -191,7 +211,8 @@ def workspace(tmp_path: Path, api: dict) -> dict:
 
 def collect(tmp_path: Path, result: subprocess.CompletedProcess, ping: subprocess.CompletedProcess | None = None) -> Run:
     log = tmp_path / "curl.log"
-    return Run(result, read_outputs(tmp_path / "output"), [json.loads(line) for line in (tmp_path / "gh.log").read_text().splitlines()], log.read_text() if log.exists() else None, ping)
+    gh_calls = [json.loads(line) for line in (tmp_path / "gh.log").read_text().splitlines()]
+    return Run(result, read_outputs(tmp_path / "output"), gh_calls, log.read_text() if log.exists() else None, ping, (tmp_path / "sleep.log").read_text().split())
 
 
 def refused(run: Run, error: str) -> None:
@@ -299,6 +320,12 @@ def test_one_bad_pull_request_fails_the_job_beside_the_release_pr(tmp_path, orde
     assert "#250" not in run.log
 
 
+def test_two_pending_release_prs_fail_the_job(tmp_path):
+    # One root package gets one release a run, but Release Please would release each.
+    run = run_pending(tmp_path, [[release_pr(251)], [release_pr(250)]])
+    refused(run, f"more than one merged release PR into {BRANCH} is labelled '{LABEL}' (#251 #250); nothing is released until the label is removed from all but one")
+
+
 def test_every_bad_pull_request_is_named_with_what_to_do(tmp_path):
     run = run_pending(tmp_path, [[release_pr(77, user={"login": "someone"}), release_pr(250), release_pr(78, head={"ref": "feature/x", "repo": {"full_name": REPO}})]])
     refused(run, f"merged pull request #77 into {BRANCH}")
@@ -319,7 +346,7 @@ def test_a_malformed_pull_request_number_is_refused_unprinted(tmp_path):
     assert "injected" not in run.log
 
 
-@pytest.mark.parametrize("branch", ["main#x", "main?x", "main&base=x", "-x", "../main", "a..b", "a b", "", "maín", "main\n::notice::injected"])
+@pytest.mark.parametrize("branch", ["main#x", "main?x", "main&base=x", "-x", "../main", "a..b", "a b", "", "maín", "main\n::notice::injected", "main--components--x", "main--groups--x"])
 def test_a_release_branch_that_is_not_a_plain_name_is_refused_unprinted(tmp_path, branch):
     run = run_pending(tmp_path, [[release_pr()]], branch=branch)
     refused(run, "the release branch must be a plain branch name")
@@ -380,7 +407,16 @@ def test_a_release_config_that_names_the_default_label_passes(tmp_path):
 def created_api(tag: str = "v0.7.2", *, author: str = APP, target: str = MERGE_SHA, tagged: str | None = MERGE_SHA, pr: dict | None = None, branch: str = BRANCH, **release) -> dict:
     """The API answers for the Created release step; pass None, or another value, to break one."""
     api: dict = {
-        f"releases/{RELEASE_ID}": {"id": int(RELEASE_ID), "author": {"login": author}, "target_commitish": target, "tag_name": tag, "draft": False, "immutable": True, **release},
+        f"releases/{RELEASE_ID}": {
+            "id": int(RELEASE_ID),
+            "author": {"login": author},
+            "target_commitish": target,
+            "tag_name": tag,
+            "html_url": f"https://github.com/{REPO}/releases/tag/{tag}",
+            "draft": False,
+            "immutable": True,
+            **release,
+        },
         f"pulls/{RELEASE_PR}": release_pr(labels=("autorelease: tagged",), branch=branch) if pr is None else pr,
     }
     if tagged is not None:
@@ -420,7 +456,7 @@ def run_created(tmp_path: Path, api: dict, *, kind: str = "python", release_id: 
 def test_a_plain_tag_of_a_release_pr_merge_commit_is_output(tmp_path, kind, tag):
     run = run_created(tmp_path, created_api(tag), kind=kind)
     assert run.result.returncode == 0, run.log
-    assert run.outputs == {"release_created": "true", "tag_name": tag, "sha": MERGE_SHA}
+    assert run.outputs == {"release_created": "true", "tag_name": tag, "sha": MERGE_SHA, "html_url": f"https://github.com/{REPO}/releases/tag/{tag}"}
     assert run.result.stdout == f"Release {tag} at {MERGE_SHA}, merged in #{RELEASE_PR}\n"
     assert [call[1] for call in run.gh_calls] == [f"repos/{REPO}/releases/{RELEASE_ID}", f"repos/{REPO}/commits/refs/tags/{tag}", f"repos/{REPO}/pulls/{RELEASE_PR}"]
     if kind == "python":
@@ -506,13 +542,17 @@ def test_a_tag_that_ends_in_a_line_break_is_not_shortened_into_a_plain_one(tmp_p
         (created_api(target="main"), f"release {RELEASE_ID} was not created by {APP} at a commit"),
         (created_api(draft=True), f"release {RELEASE_ID} is a draft or mutable"),
         (created_api(immutable=False), f"release {RELEASE_ID} is a draft or mutable"),
+        (created_api(immutable=None), f"release {RELEASE_ID} is a draft or mutable"),
+        ({**created_api(), f"releases/{RELEASE_ID}": {k: v for k, v in created_api()[f"releases/{RELEASE_ID}"].items() if k not in ("draft", "immutable")}}, f"release {RELEASE_ID} is a draft or mutable"),
+        (created_api(html_url=f"https://github.com/{REPO}/releases/tag/untagged-0123"), f"the URL of release {RELEASE_ID} is not that of its tag"),
         ({}, f"could not read release {RELEASE_ID}"),
         ({**created_api(), f"releases/{RELEASE_ID}": {"FAIL_AFTER": created_api()[f"releases/{RELEASE_ID}"]}}, f"could not read release {RELEASE_ID}"),
     ],
     ids=[
         "tag-moved", "tag-missing", "tag-lookup-fails-after-printing", "pr-missing", "pr-lookup-fails-after-printing",
         "pr-not-merged", "pr-by-a-person", "pr-from-a-fork", "other-merge-commit", "other-number",
-        "release-by-hand", "branch-target", "draft", "mutable", "no-release", "release-lookup-fails-after-printing",
+        "release-by-hand", "branch-target", "draft", "mutable", "immutable-null", "flags-missing", "other-url",
+        "no-release", "release-lookup-fails-after-printing",
     ],
 )
 def test_a_release_that_is_not_bound_to_a_release_pr_is_not_handed_on(tmp_path, api, error):
@@ -546,6 +586,55 @@ def test_anything_but_one_root_release_is_refused(tmp_path, kind, paths):
     run = run_created(tmp_path, created_api(), kind=kind, paths_released=paths)
     refused(run, "Release Please created more than one release, or a release of a package other than the root")
     assert run.gh_calls == []
+
+
+@pytest.mark.parametrize("kind", ["python", "vscode"])
+@pytest.mark.parametrize("read", ["release", "tag", "pr"])
+def test_a_read_that_fails_once_is_retried_and_hands_the_release_on_once(tmp_path, kind, read):
+    # Release Please has taken the pending label off by now, so a rerun would create no release.
+    api = created_api()
+    key = {"release": f"releases/{RELEASE_ID}", "tag": "commits/refs/tags/v0.7.2", "pr": f"pulls/{RELEASE_PR}"}[read]
+    api[key] = {"FAIL_TIMES": 1, "BODY": api[key]}
+    run = run_created(tmp_path, api, kind=kind)
+    assert run.result.returncode == 0, run.log
+    assert run.outputs["release_created"] == "true"
+    assert run.result.stdout.count("Release v0.7.2 at") == 1
+    assert run.sleeps == ["2"]
+    assert [call[1] for call in run.gh_calls].count(f"repos/{REPO}/{key}") == 2
+    if kind == "python":
+        assert json.loads(run.posted)["text"].count("v0.7.2") == 1
+
+
+@pytest.mark.parametrize("read", ["release", "tag", "pr"])
+def test_a_read_that_keeps_failing_hands_nothing_on(tmp_path, read):
+    api = created_api()
+    key = {"release": f"releases/{RELEASE_ID}", "tag": "commits/refs/tags/v0.7.2", "pr": f"pulls/{RELEASE_PR}"}[read]
+    api[key] = {"FAIL_TIMES": 3, "BODY": api[key]}
+    run = run_created(tmp_path, api)
+    assert run.result.returncode == 1, run.log
+    assert run.outputs == {} and run.ping is None and run.posted is None
+    assert run.sleeps == ["2", "5"]
+    assert [call[1] for call in run.gh_calls].count(f"repos/{REPO}/{key}") == 3
+
+
+@pytest.mark.parametrize("kind", ["python", "vscode"])
+def test_a_missing_tag_ref_is_not_named_by_gh_or_the_check(tmp_path, kind):
+    # gh names the ref it could not find on stderr.
+    run = run_created(tmp_path, created_api("v9.8.7", tagged=None), kind=kind)
+    refused(run, f"the tag of release {RELEASE_ID} does not point at {MERGE_SHA}")
+    assert "9.8.7" not in run.log
+
+
+@pytest.mark.parametrize("fields", NOT_RELEASE_PRS.values(), ids=NOT_RELEASE_PRS.keys())
+def test_the_named_release_pr_must_be_the_apps(tmp_path, fields):
+    run = run_created(tmp_path, created_api(pr=release_pr(**fields)))
+    refused(run, f"release {RELEASE_ID} is of {MERGE_SHA}, which is not the merge commit of release PR #{RELEASE_PR} into {BRANCH}")
+
+
+def test_the_named_release_pr_may_have_a_component_head(tmp_path):
+    pr = release_pr(head={"ref": f"release-please--branches--{BRANCH}--components--inspect-scout", "repo": {"full_name": REPO}})
+    run = run_created(tmp_path, created_api(pr=pr))
+    assert run.result.returncode == 0, run.log
 
 
 def test_a_hotfix_release_is_checked_against_its_own_branch(tmp_path):
@@ -644,8 +733,9 @@ def test_python_outputs_and_ping_take_the_tag_from_the_checked_step():
     assert outputs["release_created"] == "${{ steps.created.outputs.release_created }}"
     assert outputs["tag_name"] == "${{ steps.created.outputs.tag_name }}"
     # Release Please's URL holds the tag.
-    assert outputs["html_url"] == "${{ steps.created.outputs.release_created == 'true' && steps.release.outputs.html_url || '' }}"
-    assert outputs["body"] == "${{ steps.created.outputs.release_created == 'true' && steps.release.outputs.body || '' }}"
+    agree = "steps.created.outputs.html_url != '' && steps.created.outputs.html_url == steps.release.outputs.html_url"
+    assert outputs["html_url"] == f"${{{{ {agree} && steps.created.outputs.html_url || '' }}}}"
+    assert outputs["body"] == f"${{{{ {agree} && steps.release.outputs.body || '' }}}}"
     assert step("python", NOTIFY)["env"]["TAG"] == "${{ steps.created.outputs.tag_name }}"
     order = names("python")
     assert order.index("created") < order.index(NOTIFY)
