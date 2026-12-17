@@ -257,6 +257,20 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   restores and saves no Actions cache. Only the `deploy` job holds
   `pages: write` and `id-token: write`, and it runs no step but
   `actions/deploy-pages`.
+- The release workflows' "Rename the breaking changes heading" step writes
+  with the Release Please App's token only to an open release PR that the
+  App opened from the calling repository's release branch, and only when the
+  branch's activity record shows that the head and every commit the PR adds
+  over the target came from the App's own pushes, back to its last force
+  push or creation of the branch. Commit authors and signatures are not
+  used: they do not show who pushed. The commit is made only if the branch
+  is still at the checked head. The step does not check the PR or the
+  target again between that check and its writes, because GitHub offers no
+  condition on either for a write: a PR closed, retargeted or edited, or a
+  target moved, in those seconds still gets the rename. The step never
+  edits a PR opened by another account. It can
+  retry an App-opened PR once GitHub shows the required activity
+  (`tests/test_release_notes_heading.py`).
 - The release-note converter escapes Slack control syntax and emits only
   `http(s)` links, and the notes go to Slack with automatic parsing off
   (`verbatim`), so plain words are shown as written and a bare URL is not
