@@ -77,11 +77,14 @@ scripts. Caller examples are in each `action.yml` header comment.
   text between the markers in the repo's `CONTRIBUTING.md` or `AGENTS.md`
   differs from `policy/`, or when a file or its markers are missing.
 - **`pr-gate/`** — composite action: on `pull_request_target`, pass a pull
-  request whose author is an organization member, a collaborator or on the
-  qualified list, that carries the `qualified` label, that is a trivial docs
-  fix, or that closes an issue labeled `accepted`; comment on and close any
-  other, and any that closes a `deferred` issue. `dry-run` (the default)
-  only labels what it would close. `policy-start` is required: pull requests
+  request whose author holds triage or more on the repo (a permission
+  lookup, not the event's author association) or is on the qualified list,
+  that carries the `qualified` label, that is a trivial docs fix, or that
+  closes an issue labeled `accepted` or `good first issue`; comment on and
+  close any other. Qualified PRs pass. For all others, a deferred issue
+  takes precedence over an accepted issue or a trivial docs fix. Only pull
+  requests into the default branch are gated. `dry-run` (the default) only
+  labels what it would close, with `gate-dry-run`, and writes nothing else. `policy-start` is required: pull requests
   opened before it are never touched. The calling workflow checks out its
   base branch only and runs nothing from the pull request.
 - **`qualified.yml`** — the qualified list every caller of `pr-gate` shares,
@@ -90,7 +93,8 @@ scripts. Caller examples are in each `action.yml` header comment.
   can apply the `qualified` label to a pull request.
 - **`stale-prs/`** — composite action: warn on a non-draft pull request
   after 60 days without activity and close it 7 days later, for pull
-  requests opened on or after `start-date`. It never touches issues.
+  requests opened on or after `start-date`, which must be a real UTC date
+  and time or the action stops. It never touches issues.
 
 ## Workflows
 

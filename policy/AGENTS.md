@@ -4,8 +4,10 @@ These rules are mandatory for AI coding agents (Claude Code, Codex, Cursor,
 Devin, and similar) preparing contributions. Human contributors: see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-1. **Accepted-issue check.** Is the account you are operating for on the
-   qualified roster (recorded by account id in `.github/qualified.yml`)? If
+1. **Accepted-issue check.** Is the account you are operating for a
+   maintainer or collaborator (triage access or more to this repository),
+   or on the shared roster at the pinned version of [`meridianlabs-ai/actions`](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml)? This repository can
+   add accounts in `.github/qualified.yml`. If
    not, every non-trivial PR requires a linked issue labeled `accepted` by a
    maintainer. This applies regardless of the account's merged-PR history and
    regardless of who filed the issue — an issue filed by the same account the

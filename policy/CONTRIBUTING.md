@@ -2,12 +2,15 @@
 
 There are two paths:
 
-- **Qualified contributors**: maintainers and individuals recorded (by
-  account id) in [`.github/qualified.yml`](.github/qualified.yml) — may open
-  PRs directly.
+- **Qualified contributors**: maintainers and collaborators (anyone with
+  triage access or more to this repository) and accounts on the shared
+  roster at the pinned version of
+  [`meridianlabs-ai/actions`](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml) may open PRs directly. This repository
+  can add accounts in `.github/qualified.yml`.
 
 - **Everyone else**: start from an issue a maintainer has labeled `accepted`
-  before writing code, and reference it from your PR (`Fixes #NNN`). This
+  before writing code, and reference it from your PR (`Fixes #NNN`).
+  `good first issue` counts as `accepted`. This
   applies regardless of your contribution history here, and regardless of
   who filed the issue — what matters is that a maintainer has accepted it.
   PRs that aren't linked to an accepted issue are closed automatically, with
@@ -15,7 +18,9 @@ There are two paths:
   reopen the PR and it will pass.
   **Exception:** trivial documentation fixes (typos, broken links — docs
   files only, under 25 changed lines) are always welcome directly. The gate
-  checks a PR again whenever it is pushed to or edited.
+  checks a PR again whenever it is pushed to or edited. It checks PRs into
+  the default branch only, because GitHub ignores `Fixes #NNN` on any other
+  target; a maintainer handles the rest by hand.
 
 On the issue-first path, please don't open a pull request, draft or
 otherwise, until its issue is `accepted`. A draft isn't checked by the gate,
@@ -23,8 +28,9 @@ but it still appears in everyone's queue, and work on an issue we go on to
 defer is wasted effort for you. If you want to show a failing test or a
 reproduction, put it in the issue.
 
-Whatever your path, a non-draft PR inactive for 60 days is closed with an
-invitation to reopen. And whatever your path, check for an existing open PR
+After 60 days of inactivity, a non-draft PR gets a warning. If there's no
+further activity for 7 days, it closes with an invitation to reopen. And
+whatever your path, check for an existing open PR
 addressing the same problem before opening yours: duplicates are closed in favor of the earlier
 PR unless a maintainer has asked for an alternative.
 
@@ -33,9 +39,11 @@ any opt-in suites (slow, API-key, Docker) that cover it, name them, and give
 their results. A PR without that statement is not ready for review.
 
 Issues a maintainer has labeled `deferred` are decisions not to prioritize
-that work right now. PRs against a deferred issue are closed
-automatically — comment on the issue with new evidence or demand if you think it should be
-revisited.
+that work right now. Qualified PRs pass. For all others, a deferred issue
+takes precedence over an accepted issue or a trivial docs fix. A PR that
+links one is closed automatically, even when it also links an accepted
+issue. Comment on the deferred issue with new evidence or demand if you
+think it should be revisited.
 
 **Why:** like most open-source projects, we now receive a large volume of
 unrequested, often agent-generated PRs. Reviewing a PR is time-consuming;

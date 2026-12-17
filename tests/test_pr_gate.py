@@ -8,6 +8,8 @@ enforcement layers run against a fake `gh` that records the calls.
 import importlib.util
 import pathlib
 import re
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -49,7 +51,7 @@ def make_ctx(**overrides):
         "repo": LOCAL_REPO,  # GH_REPO: the PR's base repository
         "author": "somebody",
         "author_id": 999999,
-        "author_association": "NONE",
+        "author_is_team": False,  # the permission lookup's answer
         "pr_labels": [],
         "files": [{"filename": "src/pkg/x.py", "additions": 40, "deletions": 3}],
         # closing issues: [{"author": login, "repo": nameWithOwner, "labels": [...]}]
@@ -245,12 +247,12 @@ def test_usage_checks_out_the_base_branch_without_credentials():
 
 
 def test_team_passes_as_qualified():
-    v = pr_gate.decide(make_ctx(author_association="MEMBER"))
+    v = pr_gate.decide(make_ctx(author_is_team=True))
     assert v.verdict == "pass" and v.tier == "qualified"
 
 
 def test_collaborator_passes_as_qualified():
-    v = pr_gate.decide(make_ctx(author_association="COLLABORATOR"))
+    v = pr_gate.decide(make_ctx(author_is_team=True))
     assert v.verdict == "pass" and v.tier == "qualified"
 
 
@@ -347,7 +349,7 @@ def test_deferred_label_is_case_insensitive():
 
 def test_team_passes_despite_deferred():
     v = pr_gate.decide(
-        make_ctx(author_association="MEMBER", linked_issues=[issue(["deferred"])])
+        make_ctx(author_is_team=True, linked_issues=[issue(["deferred"])])
     )
     assert v.verdict == "pass" and v.tier == "qualified"
 
@@ -493,7 +495,7 @@ def test_issue_without_repo_provenance_does_not_veto():
 def test_team_passes_despite_foreign_issues():
     v = pr_gate.decide(
         make_ctx(
-            author_association="MEMBER",
+            author_is_team=True,
             linked_issues=[issue(["deferred"], repo=FOREIGN_REPO)],
         )
     )
@@ -510,6 +512,16 @@ def test_close_comment_has_marker_and_the_issue_door(monkeypatch):
     assert "interest in Some Project" in body
     assert "../issues/new" in body and "`accepted`" in body
     assert "extension" not in body
+
+
+def test_close_comment_sends_readers_to_the_checks_before_filing(monkeypatch):
+    body = pr_gate.close_comment()
+    human, _, agent = body.partition("```agent-instructions")
+    assert human.index("What we accept") < human.index("../issues/new")
+    assert "#what-we-accept" in human
+    assert "Filing issues" in agent and "AGENTS.md" in agent
+    assert "existing issue" in agent
+    assert "only if" in agent
 
 
 def test_deferred_close_comment_is_distinct_and_marked():
@@ -539,6 +551,76 @@ def test_pr_created_at_policy_start_is_not_grandfathered():
 # --- fetch layer: linked issues carry their repository ---
 
 
+def permission(level):
+    """GET /collaborators/{user}/permission, cut down to what the gate reads."""
+    rank = ["pull", "triage", "push", "maintain", "admin"]
+    held = {"none": -1, "read": 0, "triage": 1, "write": 2, "maintain": 3, "admin": 4}
+    return {
+        "permission": level,
+        "user": {"permissions": {k: i <= held[level] for i, k in enumerate(rank)}},
+    }
+
+
+@pytest.mark.parametrize(
+    ("level", "team"),
+    [
+        ("admin", True),
+        ("maintain", True),
+        ("write", True),
+        ("triage", True),
+        # what everyone has on a public repository
+        ("read", False),
+        ("none", False),
+    ],
+)
+def test_team_is_whoever_holds_triage_or_more_right_now(level, team):
+    assert pr_gate.is_team(permission(level)) is team
+
+
+@pytest.mark.parametrize("answer", [{}, {"user": None}, {"user": {"permissions": None}}])
+def test_an_answer_without_permissions_is_not_team(answer):
+    assert pr_gate.is_team(answer) is False
+
+
+def test_fetch_ctx_asks_for_the_authors_current_permission(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    asked = []
+
+    def fake_gh_json(*args):
+        asked.append(args[0])
+        if args[0].endswith("/permission"):
+            return permission("write")
+        return no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
+    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 1)
+    assert f"repos/{LOCAL_REPO}/collaborators/somebody/permission" in asked
+    assert ctx["author_is_team"] is True
+
+
+def test_a_failed_permission_lookup_stops_the_run_without_a_write(monkeypatch):
+    # No exemption and no close on a lookup that did not answer.
+    fake = FakeGitHub(make_ctx(), [])
+
+    def failing(*args):
+        if args[0].endswith("/permission"):
+            raise subprocess.CalledProcessError(1, "gh")
+        return fake.gh_json(*args) if "/pulls/42" in args[0] else no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", failing)
+    monkeypatch.setattr(pr_gate, "gh", fake.gh)
+    gate_env(monkeypatch, make_ctx(), "opened", "false")
+    with pytest.raises(subprocess.CalledProcessError):
+        pr_gate.main()
+    assert fake.calls == []
+
+
+def test_the_event_s_author_association_is_not_read():
+    (step,) = ACTION["runs"]["steps"]
+    assert "PR_AUTHOR_ASSOC" not in step["env"]
+    assert "author_association" not in (REPO / "pr-gate" / "action.yml").read_text()
+
+
 def graphql_response(nodes):
     return {
         "data": {
@@ -557,6 +639,8 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
             return [{"filename": "src/pkg/x.py", "additions": 1, "deletions": 0}]
         if args[0].endswith("/labels"):
             return [{"name": "Bug"}]
+        if args[0].endswith("/permission"):
+            return permission("read")
         assert args[0] == "graphql"
         return graphql_response(
             [
@@ -574,7 +658,7 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
         )
 
     monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
-    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999, "NONE")
+    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
 
     assert ctx["repo"] == LOCAL_REPO
     assert ctx["pr_labels"] == ["bug"]
@@ -603,7 +687,7 @@ def test_fetch_ctx_lists_one_page_of_files(
         return graphql_response([])
 
     monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
-    pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999, "NONE")
+    pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
 
     assert [c for c in calls if "/files" in c[0]] == [
         (f"repos/{LOCAL_REPO}/pulls/42/files?per_page={pr_gate.FILES_PAGE_SIZE}",)
@@ -655,7 +739,7 @@ def live(
     """The PR as GET /pulls/N returns it, with some of the fork metadata."""
     return {
         "head": {"sha": sha, "repo": {"pushed_at": fork_pushed_at}},
-        "base": {"ref": base},
+        "base": {"ref": base, "repo": {"default_branch": "main"}},
         "state": state,
         "draft": draft,
         "body": body,
@@ -673,7 +757,7 @@ class FakeGitHub:
         self.prs = [pr or live(HEAD_SHA) for pr in prs]
         self.calls: list[tuple[str, ...]] = []
 
-    def fetch_ctx(self, repo, pr_number, author, author_id, assoc):
+    def fetch_ctx(self, repo, pr_number, author, author_id):
         assert repo == self.ctx["repo"]
         return self.ctx
 
@@ -711,16 +795,19 @@ def run_gate(
     monkeypatch.setattr(pr_gate, "fetch_ctx", fake.fetch_ctx)
     monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
     monkeypatch.setattr(pr_gate, "gh", fake.gh)
+    gate_env(monkeypatch, ctx, action, dry_run)
+    assert pr_gate.main() == 0
+    return fake
+
+
+def gate_env(monkeypatch, ctx, action, dry_run):
     monkeypatch.setenv("GH_REPO", ctx["repo"])
     monkeypatch.setenv("PR_NUMBER", "42")
     monkeypatch.setenv("PR_AUTHOR", ctx["author"])
     monkeypatch.setenv("PR_AUTHOR_ID", str(ctx["author_id"]))
-    monkeypatch.setenv("PR_AUTHOR_ASSOC", ctx["author_association"])
     monkeypatch.setenv("PR_CREATED_AT", "2026-09-15T12:00:00Z")
     monkeypatch.setenv("PR_EVENT_ACTION", action)
     monkeypatch.setenv("DRY_RUN", dry_run)
-    assert pr_gate.main() == 0
-    return fake
 
 
 def test_close_verdict_comments_and_closes(monkeypatch):
@@ -852,9 +939,66 @@ def test_pass_verdict_does_not_close(monkeypatch):
 
 
 def test_qualified_pass_labels_without_closing(monkeypatch):
-    fake = run_gate(monkeypatch, make_ctx(author_association="MEMBER"))
+    fake = run_gate(monkeypatch, make_ctx(author_is_team=True))
     assert fake.labels_added == ["labels[]=qualified"]
     assert not fake.closed
+
+
+def test_dry_run_does_not_label_a_qualified_pass(monkeypatch):
+    # `qualified` passes a PR by itself later; a trial run must not hand it out.
+    fake = run_gate(monkeypatch, make_ctx(author_is_team=True), dry_run="true")
+    assert fake.calls == []
+
+
+BOTH_MODES = pytest.mark.parametrize("dry_run", ["true", "false"])
+
+
+@BOTH_MODES
+@pytest.mark.parametrize(
+    "now",
+    [
+        live(HEAD_SHA, state="closed"),
+        live(HEAD_SHA, draft=True),
+        live("b" * 40),
+        live(HEAD_SHA, body="Fixes #2"),
+        live(HEAD_SHA, base="release"),
+        live(HEAD_SHA, labels=("Qualified",)),
+    ],
+    ids=["closed", "draft", "head", "body", "base", "endorsed"],
+)
+def test_a_pr_that_changed_during_the_run_gets_no_write(monkeypatch, dry_run, now):
+    fake = run_gate(
+        monkeypatch, make_ctx(), dry_run=dry_run, prs=(live(HEAD_SHA), now)
+    )
+    assert fake.calls == []
+
+
+@BOTH_MODES
+def test_qualified_label_is_not_added_to_a_pr_that_changed(monkeypatch, dry_run):
+    ctx = make_ctx(author_is_team=True)
+    fake = run_gate(
+        monkeypatch, ctx, dry_run=dry_run, prs=(live(HEAD_SHA), live("b" * 40))
+    )
+    assert fake.calls == []
+
+
+# --- only pull requests into the default branch ---
+
+
+@BOTH_MODES
+def test_pr_into_another_branch_is_left_alone(monkeypatch, dry_run):
+    # GitHub ignores `Fixes #N` there, so an accepted fix would look unlinked.
+    fake = run_gate(
+        monkeypatch, make_ctx(), dry_run=dry_run, prs=(live(HEAD_SHA, base="release"),)
+    )
+    assert fake.calls == []
+
+
+def test_pr_retargeted_to_the_default_branch_is_gated(monkeypatch):
+    # Retargeting fires `edited`, which the caller listens for.
+    assert "edited" in usage_workflow()[True]["pull_request_target"]["types"]
+    fake = run_gate(monkeypatch, make_ctx(), action="edited")
+    assert fake.closed
 
 
 def test_dry_run_labels_instead_of_closing(monkeypatch):
@@ -894,6 +1038,8 @@ def test_queued_run_leaves_a_pr_that_is_no_longer_open_and_ready(monkeypatch, no
 
 
 def no_issues(*args):
+    if args[0].endswith("/permission"):
+        return permission("read")
     return graphql_response([]) if args[0] == "graphql" else []
 
 
@@ -915,7 +1061,7 @@ def test_shared_and_local_qualified_lists_are_merged(monkeypatch, tmp_path, sett
     (tmp_path / ".github" / "qualified.yml").write_text("users:\n  - 111222\n")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_gate, "gh_json", no_issues)
-    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 555, "NONE")
+    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 555)
     assert ctx["qualified_users"] == {555, 111222}
     assert pr_gate.decide(ctx).tier == "qualified"
 
@@ -926,24 +1072,38 @@ def test_repository_without_its_own_list_uses_the_shared_one(
     settings.write_text("users:\n  - 555\n")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_gate, "gh_json", no_issues)
-    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 1, "NONE")
+    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 1)
     assert ctx["qualified_users"] == {555}
 
 
 def test_shipped_qualified_list_parses_and_sits_where_the_script_looks():
     shipped = REPO / "qualified.yml"
-    assert pr_gate.parse_qualified(shipped.read_text())
+    ids = pr_gate.parse_qualified(shipped.read_text())
+    # the file is YAML as well as the gate's line format, and both agree
+    assert ids and ids == set(yaml.safe_load(shipped.read_text())["users"])
     script = (REPO / "pr-gate" / "pr_gate.py").resolve()
     assert script.parent.parent / "qualified.yml" == shipped.resolve()
 
 
 @pytest.mark.parametrize(
-    "start", ["", "2027-01-05", "2027-01-05T00:00:00+00:00", "soon"]
+    "start",
+    [
+        "",
+        "2027-01-05",
+        "2027-01-05T00:00:00+00:00",
+        "soon",
+        "2027-01-32T00:00:00Z",
+        "2027-02-30T00:00:00Z",
+        "2027-01-05T24:00:00Z",
+    ],
 )
 def test_gate_refuses_to_run_without_a_well_formed_policy_start(monkeypatch, start):
     monkeypatch.setattr(pr_gate, "POLICY_START", start)
+    fake = FakeGitHub(make_ctx(), [])
+    monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
+    monkeypatch.setattr(pr_gate, "fetch_ctx", pytest.fail)
     with pytest.raises(SystemExit, match="POLICY_START"):
-        run_gate(monkeypatch, make_ctx())
+        pr_gate.main()
 
 
 def test_gate_refuses_a_malformed_accepted_issue_repo(monkeypatch):
@@ -961,13 +1121,23 @@ def test_pr_opened_before_the_repositorys_start_is_left_alone(monkeypatch):
 # --- the stale closer ---
 
 
+STALE = REPO / "stale-prs"
+
+
 def test_stale_action_closes_prs_only_from_the_callers_start_date():
-    action = yaml.safe_load((REPO / "stale-prs" / "action.yml").read_text())
-    (step,) = action["runs"]["steps"]
+    action = yaml.safe_load((STALE / "action.yml").read_text())
+    check, step = action["runs"]["steps"]
+    # The date is checked first: a failed step stops a composite action.
+    assert check["run"] == 'python3 "$GITHUB_ACTION_PATH/check_start_date.py"'
+    assert check["env"] == {"START_DATE": "${{ inputs.start-date }}"}
     assert re.fullmatch(r"actions/stale@[0-9a-f]{40}", step["uses"])
     settings = step["with"]
     assert settings["days-before-issue-stale"] == -1
     assert settings["days-before-issue-close"] == -1
+    # or a comment on an issue someone labelled `stale` would take the label off
+    assert settings["remove-issue-stale-when-updated"] is False
+    assert "remove-pr-stale-when-updated" not in settings
+    assert "remove-stale-when-updated" not in settings
     assert (settings["days-before-pr-stale"], settings["days-before-pr-close"]) == (
         60,
         7,
@@ -975,3 +1145,71 @@ def test_stale_action_closes_prs_only_from_the_callers_start_date():
     assert settings["exempt-draft-pr"] is True
     assert settings["start-date"] == "${{ inputs.start-date }}"
     assert action["inputs"]["start-date"]["required"] is True
+
+
+def check_start_date(env):
+    return subprocess.run(
+        [sys.executable, str(STALE / "check_start_date.py")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"START_DATE": ""},
+        {"START_DATE": "  "},
+        {"START_DATE": "2027-01-05"},
+        {"START_DATE": "2027-01-05T00:00:00+00:00"},
+        {"START_DATE": "2027-01-32T00:00:00Z"},
+        {"START_DATE": "soon"},
+    ],
+    ids=["missing", "blank", "spaces", "date-only", "offset", "impossible", "word"],
+)
+def test_stale_action_stops_without_a_real_utc_start_date(env):
+    # actions/stale reads an empty start-date as "no cutoff": every old PR.
+    result = check_start_date(env)
+    assert result.returncode != 0
+    assert "start-date" in result.stderr
+
+
+def test_stale_action_goes_ahead_on_a_real_utc_start_date():
+    assert check_start_date({"START_DATE": "2027-01-05T00:00:00Z"}).returncode == 0
+
+
+# --- the policy text matches what the gate and the stale closer do ---
+
+POLICY = REPO / "policy"
+
+
+def test_policy_names_the_shared_roster_not_only_a_local_file():
+    for name in ("CONTRIBUTING.md", "AGENTS.md"):
+        text = " ".join((POLICY / name).read_text().split())
+        assert "meridianlabs-ai/actions/blob/main/qualified.yml" in text, name
+        # the local file is optional, so the text does not link to it
+        assert "](.github/qualified.yml)" not in text, name
+
+
+def test_policy_states_the_stale_timing_the_action_uses():
+    text = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
+    assert "After 60 days of inactivity, a non-draft PR gets a warning" in text
+    assert "no further activity for 7 days" in text
+
+
+def test_policy_states_the_order_the_gate_decides_in():
+    order = (
+        "Qualified PRs pass. For all others, a deferred issue takes precedence "
+        "over an accepted issue or a trivial docs fix."
+    )
+    for path in (POLICY / "CONTRIBUTING.md", REPO / "README.md"):
+        assert order in " ".join(path.read_text().split()), path.name
+
+
+def test_policy_says_what_else_counts_as_accepted_and_where_the_gate_applies():
+    text = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
+    assert "`good first issue` counts as `accepted`" in text
+    assert "default branch" in text

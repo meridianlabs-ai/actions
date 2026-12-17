@@ -216,7 +216,10 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   base branch, never the pull request's head, and only to read
   `.github/qualified.yml`. The script reads API metadata: the changed
   files' names and line counts, labels, and the linked issues' labels and
-  repositories. The pull request's title and body never reach a shell, and
+  repositories. Whether the author is team comes from a lookup of what the
+  account holds on the repository now, never from the event's author
+  association, and a lookup that fails ends the job with nothing written.
+  The pull request's title and body never reach a shell, and
   the author, number and dates arrive through `env:`. A label counts only
   from the caller's own repository or one the caller names in
   `accepted-issue-repos`, because whoever can label there can pass or close

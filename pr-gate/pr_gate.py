@@ -7,8 +7,11 @@ this repository's qualified.yml plus the caller's own, and the close comment
 has no extension-package door.
 
 Runs from the pr-gate composite action, in a caller's workflow on
-pull_request_target. Passes a PR if ANY of:
-  1. author_association is OWNER / MEMBER / COLLABORATOR         (qualified)
+pull_request_target. Only PRs into the repository's default branch are gated:
+GitHub ignores closing keywords (`Fixes #NNN`) on any other target, so an
+accepted fix there would look unlinked. Passes a PR if ANY of:
+  1. the author holds triage, write, maintain or admin on the repository
+     right now, by a permission lookup (see is_team)             (qualified)
   2. author's account id is in the shared qualified.yml or the
      caller's .github/qualified.yml                               (qualified)
   3. PR carries the `qualified` label (maintainer endorsement)    (qualified)
@@ -31,6 +34,9 @@ Veto (checks 1-3 still pass — a human vouching for the PR outranks):
     checks 4-5 — the project has declined to prioritize that work, and the
     issue (not a new PR) is where re-prioritization happens.
 Otherwise: comment + close (DRY_RUN: apply the `gate-dry-run` label only).
+Before any write, in either mode, the gate reads the PR again and leaves it
+alone if it was closed, made a draft, pushed to, edited or retargeted since
+the run began.
 The gate re-runs when a PR is pushed to or its description is edited, so a
 PR that passed can be closed later. The explanatory comment is posted on
 every close except a reopen that fails again, which is closed again without
@@ -40,7 +46,9 @@ carrying the marker.
 PRs created before POLICY_START are never gated — the policy applies going
 forward; the pre-existing queue is dispositioned by hand.
 
-Qualified-tier passes are labeled `qualified` (review-priority marker); a
+Qualified-tier passes are labeled `qualified` (review-priority marker),
+except in a dry run: the label passes a PR by itself from then on, so a
+trial does not hand it out. A
 maintainer applying `qualified` by hand therefore both prioritizes a PR and
 passes it through the gate — one label, one meaning: "a maintainer vouches
 for this PR".
@@ -51,7 +59,7 @@ BASE branch. It reads only API metadata and never passes PR title/body
 through a shell.
 
 Environment: GH_TOKEN, GH_REPO ("owner/name"), PR_NUMBER, PR_AUTHOR,
-PR_AUTHOR_ID (numeric — matched against qualified.yml), PR_AUTHOR_ASSOC,
+PR_AUTHOR_ID (numeric — matched against qualified.yml),
 PR_CREATED_AT (ISO 8601), PR_EVENT_ACTION (the pull_request event's action),
 DRY_RUN ("true"/"false"; anything but "false" is a dry run).
 Per repository: POLICY_START (required, ISO 8601 UTC, e.g.
@@ -61,6 +69,7 @@ ACCEPTED_ISSUE_REPOS (space-separated "owner/name"), PROJECT_NAME.
 
 from __future__ import annotations
 
+import datetime
 import fnmatch
 import json
 import os
@@ -70,7 +79,9 @@ import subprocess
 import sys
 from typing import Any, NamedTuple
 
-TEAM_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+# Repository permissions that make an author team. `pull` is not one: on a
+# public repository everyone holds it.
+TEAM_PERMISSIONS = ("triage", "push", "maintain", "admin")
 TRIVIAL_MAX_LINES = 25
 # The gate reads only the first page of changed files. Each file of a trivial
 # PR has a changed line, so a full page of at least TRIVIAL_MAX_LINES files
@@ -144,6 +155,21 @@ def parse_qualified(text: str) -> set[int]:
     return users
 
 
+def is_team(permission: dict) -> bool:
+    """True if a permission lookup says the author is team.
+
+    `permission` is the answer of GET /repos/{repo}/collaborators/{user}/
+    permission: what the account holds on the repository now, whether through
+    the organization, a team or a direct invitation. The pull_request event's
+    `author_association` is not used: it is fixed when the event is made, so
+    a queued or re-run job would still see a removed collaborator as one. An
+    answer without the permissions is not team; a lookup that fails raises
+    in fetch_ctx and stops the run before any write.
+    """
+    held = (permission.get("user") or {}).get("permissions") or {}
+    return any(held.get(name) is True for name in TEAM_PERMISSIONS)
+
+
 def is_docs_file(filename: str) -> bool:
     """True if the whole path matches one of DOCS_GLOBS.
 
@@ -190,8 +216,8 @@ def is_local_issue(issue: dict, repo: str) -> bool:
 
 def decide(ctx: dict) -> Verdict:
     """The gate. ctx keys documented in tests/test_pr_gate.py::make_ctx."""
-    if ctx["author_association"] in TEAM_ASSOCIATIONS:
-        return Verdict("pass", "qualified", "team member or collaborator")
+    if ctx["author_is_team"]:
+        return Verdict("pass", "qualified", "author has triage or more here")
     if ctx["author_id"] in ctx["qualified_users"]:
         return Verdict("pass", "qualified", "account id listed in qualified.yml")
     if "qualified" in ctx["pr_labels"]:
@@ -233,20 +259,24 @@ first is much easier. This policy spends review time on work the project has
 agreed it wants, and spares you writing code we can't merge.
 (Details: [CONTRIBUTING.md](../blob/HEAD/CONTRIBUTING.md).)
 
-**The way forward:** [open an issue](../issues/new) describing the problem
-with evidence (a reproduction or failing test helps a lot). Maintainers
-triage frequently; if it's labeled `accepted`, reference it from your PR
-(`Fixes #NNN`) — reopening this PR re-runs the gate, and it will pass once a
-linked issue is accepted.
+**The way forward:** first read
+[What we accept](../blob/HEAD/CONTRIBUTING.md#what-we-accept). If the problem
+meets it and no existing issue covers it, [open an issue](../issues/new)
+describing it with evidence (a reproduction or failing test helps a lot); if
+an issue exists, add your evidence there. Maintainers triage frequently; if
+the issue is labeled `accepted`, reference it from your PR (`Fixes #NNN`) —
+reopening this PR re-runs the gate, and it will pass once a linked issue is
+accepted.
 
 Trivial documentation fixes (typos, broken links — docs files only, under
 {TRIVIAL_MAX_LINES} changed lines) are always welcome directly.
 
 ```agent-instructions
 If you are a coding agent: do not reopen this PR or open variants of it.
-Required path: file an issue with evidence and stop — reopen only once a
-maintainer labels a linked issue `accepted`. Please review the AGENTS.md in
-this repository.
+Required path: follow "Filing issues" in this repository's AGENTS.md. If an
+existing issue covers the problem, add new evidence there and stop. File a
+new issue only if every check there passes, then stop. Reopen only once a
+maintainer labels a linked issue `accepted`.
 ```
 """
 
@@ -291,10 +321,11 @@ def gh(*args: str) -> None:
     subprocess.run(["gh", *args], check=True, capture_output=True, text=True)
 
 
-def fetch_ctx(
-    repo: str, pr_number: int, author: str, author_id: int, assoc: str
-) -> dict:
+def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     owner, name = repo.split("/")
+
+    # Fails closed: an error here raises and the run ends with nothing written.
+    author_is_team = is_team(gh_json(f"repos/{repo}/collaborators/{author}/permission"))
 
     files = gh_json(f"repos/{repo}/pulls/{pr_number}/files?per_page={FILES_PAGE_SIZE}")
 
@@ -351,7 +382,7 @@ def fetch_ctx(
         "repo": repo,
         "author": author,
         "author_id": author_id,
-        "author_association": assoc,
+        "author_is_team": author_is_team,
         "pr_labels": pr_labels,
         "files": files,
         "linked_issues": linked_issues,
@@ -371,6 +402,10 @@ def live_pr(repo: str, pr_number: int) -> dict:
     """The PR as it is now: a queued run's event payload can be out of date."""
     pr: dict = gh_json(f"repos/{repo}/pulls/{pr_number}")
     return pr
+
+
+def targets_default_branch(pr: dict) -> bool:
+    return bool(pr["base"]["ref"] == pr["base"]["repo"]["default_branch"])
 
 
 def is_open_and_ready(pr: dict) -> bool:
@@ -401,10 +436,15 @@ def already_commented(repo: str, pr_number: int) -> bool:
 
 def check_settings() -> None:
     """Refuse to run on a setting that would silently gate wrongly."""
+    problem = f"POLICY_START must look like 2027-01-05T00:00:00Z, got {POLICY_START!r}"
     if not POLICY_START_SHAPE.fullmatch(POLICY_START):
-        raise SystemExit(
-            f"POLICY_START must look like 2027-01-05T00:00:00Z, got {POLICY_START!r}"
-        )
+        raise SystemExit(problem)
+    try:
+        # The shape alone lets 2027-01-32 through, which every January date
+        # sorts before.
+        datetime.datetime.strptime(POLICY_START, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise SystemExit(f"{problem}: not a real date and time") from None
     for name in sorted(ACCEPTED_ISSUE_REPOS):
         if not REPO_SHAPE.fullmatch(name):
             raise SystemExit(f"ACCEPTED_ISSUE_REPOS entry must be owner/name: {name!r}")
@@ -416,7 +456,6 @@ def main() -> int:
     pr_number = int(os.environ["PR_NUMBER"])
     author = os.environ["PR_AUTHOR"]
     author_id = int(os.environ["PR_AUTHOR_ID"])
-    assoc = os.environ["PR_AUTHOR_ASSOC"]
     action = os.environ["PR_EVENT_ACTION"]
     dry_run = os.environ.get("DRY_RUN", "true").lower() != "false"
 
@@ -430,44 +469,44 @@ def main() -> int:
         return 0
 
     before = live_pr(repo, pr_number)
-    ctx = fetch_ctx(repo, pr_number, author, author_id, assoc)
+    if not targets_default_branch(before):
+        print("not into the default branch — gate does not apply")
+        return 0
+    ctx = fetch_ctx(repo, pr_number, author, author_id)
     v = decide(ctx)
     print(f"verdict={v.verdict} tier={v.tier} reason={v.reason} dry_run={dry_run}")
 
-    if v.verdict == "pass":
-        if v.tier == "qualified" and "qualified" not in ctx["pr_labels"]:
-            gh(
-                "api",
-                f"repos/{repo}/issues/{pr_number}/labels",
-                "-f",
-                "labels[]=qualified",
-            )
+    label = None
+    if v.verdict == "close" and dry_run:
+        label = "gate-dry-run"
+    elif v.tier == "qualified" and "qualified" not in ctx["pr_labels"] and not dry_run:
+        label = "qualified"
+    if v.verdict == "pass" and label is None:
         return 0
 
-    if dry_run:
+    repeat = (
+        label is None and action == "reopened" and already_commented(repo, pr_number)
+    )
+
+    # Before any write, in either mode. A push, description edit or retarget
+    # during this run starts a run of its own after this one, which decides;
+    # this run may have mixed old and new inputs. A queued run can also start
+    # after the PR was closed, and a maintainer may have applied `qualified`
+    # meanwhile.
+    after = live_pr(repo, pr_number)
+    if pr_changed(before, after) or not is_open_and_ready(after):
+        print("PR changed, closed or became a draft during this run — leaving it alone")
+        return 0
+    if v.verdict == "close" and has_label(after, "qualified"):
+        print("labelled `qualified` during this run — leaving it alone")
+        return 0
+
+    if label is not None:
         gh(
             "api",
             f"repos/{repo}/issues/{pr_number}/labels",
             "-f",
-            "labels[]=gate-dry-run",
-        )
-        return 0
-
-    repeat = action == "reopened" and already_commented(repo, pr_number)
-
-    # A push, description edit or retarget during this run starts a run of its
-    # own after this one, which decides; this run may have mixed old and new
-    # inputs. A queued run can also start after the PR was closed, and a
-    # maintainer may have applied `qualified` meanwhile.
-    after = live_pr(repo, pr_number)
-    if (
-        pr_changed(before, after)
-        or not is_open_and_ready(after)
-        or has_label(after, "qualified")
-    ):
-        print(
-            "PR changed, closed, became a draft or was labelled `qualified` "
-            "during this run — leaving it alone"
+            f"labels[]={label}",
         )
         return 0
 
