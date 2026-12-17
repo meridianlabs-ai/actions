@@ -546,10 +546,8 @@ def test_a_plain_tag_of_a_release_pr_merge_commit_is_output(tmp_path, kind, tag)
         assert f"*{REPO}* {tag} release created" in json.loads(run.posted)["text"]
 
 
-def test_a_release_pr_merged_after_the_check_ran_is_handed_on_once(tmp_path):
-    # The check before Release Please saw no pending PR; the release PR merged while this run went on, and this
-    # run released it (removing its pending label, so the merge's own run releases nothing). The release is checked
-    # on its own, so this run hands it on.
+def test_qualifying_release_is_checked_and_announced_once(tmp_path):
+    # The release check verifies the specific PR Release Please reports.
     assert run_pending(tmp_path / "before", [[]]).result.returncode == 0
     run = run_created(tmp_path / "after", created_api())
     assert run.result.returncode == 0, run.log

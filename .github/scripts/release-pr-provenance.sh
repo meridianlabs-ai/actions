@@ -227,39 +227,33 @@ check_created_release() {
     echo "::error::release $RELEASE_ID is of $sha, which is not the merge commit of release PR #$RELEASE_PR into $RELEASE_BRANCH"
     return 1
   fi
-  if [ "${1:-}" != "notes" ]; then
-    {
-      echo "release_created<<EOF"; echo "true"; echo "EOF"
-      echo "tag_name<<EOF"; echo "$tag"; echo "EOF"
-      echo "sha<<EOF"; echo "$sha"; echo "EOF"
-      echo "html_url<<EOF"; echo "$url"; echo "EOF"
-    } >> "$GITHUB_OUTPUT"
-    echo "Release $tag at $sha, merged in #$RELEASE_PR"
-    return 0
-  fi
-  if [ "$notes" = "-" ]; then
-    echo "::error::the notes of release $RELEASE_ID hold a NUL character, which a step output cannot carry"
-    return 1
-  fi
-  # The x keeps the notes' trailing line breaks from the command substitution.
-  if ! notes="$(base64 -d <<< "$notes" && echo x)"; then
-    echo "::error::could not read the notes of release $RELEASE_ID"
-    return 1
-  fi
-  notes="${notes%x}"
-  # The notes are any text, so they end at a random delimiter.
-  random="$(od -An -N16 -tx1 /dev/urandom)" || random=""
-  delimiter="EOF_${random//[$' \n']/}"
-  if ! [[ "$delimiter" =~ ^EOF_[0-9a-f]{32}$ ]]; then
-    echo "::error::could not make a delimiter for the notes of release $RELEASE_ID"
-    return 1
+  if [ "${1:-}" = "notes" ]; then
+    if [ "$notes" = "-" ]; then
+      echo "::error::the notes of release $RELEASE_ID hold a NUL character, which a step output cannot carry"
+      return 1
+    fi
+    # The x keeps the notes' trailing line breaks from the command substitution.
+    if ! notes="$(base64 -d <<< "$notes" && echo x)"; then
+      echo "::error::could not read the notes of release $RELEASE_ID"
+      return 1
+    fi
+    notes="${notes%x}"
+    # The notes are any text, so they end at a random delimiter.
+    random="$(od -An -N16 -tx1 /dev/urandom)" || random=""
+    delimiter="EOF_${random//[$' \n']/}"
+    if ! [[ "$delimiter" =~ ^EOF_[0-9a-f]{32}$ ]]; then
+      echo "::error::could not make a delimiter for the notes of release $RELEASE_ID"
+      return 1
+    fi
   fi
   {
     echo "release_created<<EOF"; echo "true"; echo "EOF"
     echo "tag_name<<EOF"; echo "$tag"; echo "EOF"
     echo "sha<<EOF"; echo "$sha"; echo "EOF"
     echo "html_url<<EOF"; echo "$url"; echo "EOF"
-    echo "body<<$delimiter"; printf '%s\n' "$notes"; echo "$delimiter"
+    if [ "${1:-}" = "notes" ]; then
+      echo "body<<$delimiter"; printf '%s\n' "$notes"; echo "$delimiter"
+    fi
   } >> "$GITHUB_OUTPUT"
   echo "Release $tag at $sha, merged in #$RELEASE_PR"
 }
