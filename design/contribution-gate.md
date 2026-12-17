@@ -1,0 +1,191 @@
+# The contribution gate
+
+UKGovernmentBEIS/inspect_ai asks outside contributors to start from an issue
+a maintainer has accepted, closes PRs that don't, and defers issue reports
+found by scanning the code. This design brings the same rules to the Meridian
+repositories, from one copy held in this repository.
+
+## Why
+
+The Meridian repositories get the same unrequested, often agent-written PRs
+and issues that inspect_ai does. In the 90 days to 2026-12-17, people outside
+the organization opened 258 PRs and 162 issues across 16 public repositories;
+one account opened PRs or issues on 14 of them. Each one costs a maintainer a
+read, and most are closed.
+
+Today the rule is written down in two repositories only (inspect_scout and
+inspect_sentinel, through `policy/` here), and nothing enforces it anywhere.
+The shared text says such PRs "may be closed", and has no rule for issues
+found by scanning.
+
+## What inspect_ai has
+
+1. The written rule: outside contributors need a linked issue labeled
+   `accepted`; a qualified list of account ids may open PRs directly.
+2. "What we accept": the grounds on which an issue is accepted, and the rule
+   that findings from reading or scanning the code are labeled `deferred`
+   without individual review.
+3. A gate (`pr-gate.yml`, `pr_gate.py`) that comments on and closes a PR that
+   fails the rule, and re-checks it on every push and edit.
+4. A stale closer: a non-draft PR idle for 60 days is warned, and closed 7
+   days later.
+5. An issue template that asks for what was seen and how it was found.
+
+## Approaches
+
+- **Copy inspect_ai's files into each repository.** Sixteen copies of a
+  450-line script, its tests and a qualified list. They drift, and a fix to
+  the gate is sixteen PRs. Rejected.
+- **Keep the written rule only, and close by hand.** This is what
+  inspect_scout has today. It drew 65 outside PRs in 90 days. Rejected.
+- **One copy here, a small caller in each repository.** Chosen. It is how
+  the repositories already share the policy text, the labels and the title
+  lint.
+
+## Design
+
+### Shared text (`policy/`)
+
+`policy/CONTRIBUTING.md` gains, from inspect_ai's CONTRIBUTING.md:
+
+- The gate's behavior: a PR with no accepted issue is closed automatically
+  with a comment, and reopening it after the issue is accepted passes. The
+  words "may be closed" go.
+- The draft rule (don't open a draft before the issue is accepted) and the
+  stale rule (60 days, then 7).
+- "What we accept" and "Writing a report we can act on", with the
+  inspect_ai-only wording made general. The fourth ground, "it silently
+  gives a wrong score", becomes "it silently gives a wrong result": a
+  documented feature, used as documented, produces a wrong value without an
+  error, on input that real use produces.
+
+`policy/AGENTS.md` gains inspect_ai's "Filing issues" checks for agents.
+
+A repository's docs carve-out and anything else particular to it stay
+outside the shared text markers, as now.
+
+### The gate (`pr-gate/`)
+
+A composite action holding `pr_gate.py`, ported from inspect_ai with its
+tests (`tests/test_pr_gate.py`). The decision is unchanged: a PR passes if
+its author is an organization member or collaborator, is on the qualified
+list, the PR carries the `qualified` label, it is a trivial docs fix, or a
+linked issue is `accepted`; a linked `deferred` issue closes it unless a
+maintainer has vouched for it. PRs opened before the repository's start date
+are never touched.
+
+What differs from inspect_ai's copy:
+
+- **Settings are inputs.** `dry-run`, `policy-start` (the date the rule
+  starts in that repository), `docs-paths` (which files count as docs for
+  the trivial carve-out) and `project-name` (for the comment).
+- **`accepted-issue-repos`.** Other repositories whose `accepted` and
+  `deferred` labels count, as `owner/name`. Empty by default, so only the
+  PR's own repository counts, as in inspect_ai. ts-mono sets it to
+  `UKGovernmentBEIS/inspect_ai meridianlabs-ai/inspect_scout`, because a
+  ts-mono fix often belongs to an issue in one of those. The repositories
+  named are ones whose labels our own maintainers apply.
+- **The close comment** drops inspect_ai's extension-package door, which
+  the other repositories don't have.
+
+The caller is a workflow on `pull_request_target`, the same shape as
+inspect_ai's:
+
+```yaml
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize, edited]
+permissions: {}
+jobs:
+  gate:
+    if: github.event.pull_request.draft == false && github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@<sha>   # base branch: the repository's own qualified.yml
+        with:
+          persist-credentials: false
+      - uses: meridianlabs-ai/actions/pr-gate@<full commit SHA> # main
+        with:
+          dry-run: "true"
+          policy-start: "2027-01-05T00:00:00Z"
+```
+
+**Security.** `pull_request_target` gives the job a write token, so the job
+never checks out or runs anything from the PR. The checkout is the base
+branch. The script reads API metadata only, takes the PR's number, author
+and dates through `env:`, and never passes the title or body through a
+shell. The action is pinned by commit SHA. `THREAT_MODEL.md` gets an entry
+for it.
+
+### The qualified list (`qualified.yml`)
+
+One list in this repository, seeded with the 45 account ids in inspect_ai's
+`.github/qualified.yml`. The gate reads it from its own commit, and adds the
+calling repository's `.github/qualified.yml` if there is one. Starting from
+the whole inspect_ai list, not only the people who have contributed to each
+repository, is deliberate: the first weeks should not close a real
+contributor's PR.
+
+A change to the shared list is a PR here, and reaches a repository when its
+pin moves (Dependabot, weekly). In the meantime a maintainer can apply the
+`qualified` label to a PR, which passes it at once, or add the id to that
+repository's own list.
+
+The list is not synced with inspect_ai's. A person added there is added
+here by hand.
+
+### The stale closer (`stale-prs/`)
+
+A composite action around `actions/stale` with inspect_ai's settings: PRs
+only, never issues; drafts exempt; warn at 60 days, close 7 days later. The
+one input is `start-date`, so PRs opened before the rule are left to be
+handled by hand. The caller runs it daily.
+
+### Labels (`labels.json`)
+
+Adds `qualified`, `gate-dry-run` and `stale`, so `sync-labels` creates them.
+
+### Issues
+
+There is no gate for issues. The scanning rule is carried by the written
+text, which maintainers cite when they label an issue `deferred`, and by an
+issue template (`policy/ISSUE_TEMPLATE.md`, copied into each repository's
+`.github/`) that asks what happened and how it was found.
+
+## Rollout
+
+Each repository gets one PR that adds the shared text between markers in
+`CONTRIBUTING.md` and `AGENTS.md`, the policy text check and label sync
+where they are missing, the issue template, the stale closer, and the gate
+with `dry-run: "true"`. In dry run the gate only labels the PRs it would
+have closed. After a week, the labeled PRs are read: a real contributor
+among them is added to a qualified list. A second PR then sets
+`dry-run: "false"`.
+
+- **First:** inspect_petri, inspect_scout, ts-mono, inspect_swe,
+  inspect_flow, inspect_ranges, petri_bloom, inspect_harbor.
+- **Then:** inspect_sandboxes, inspect_steward, inspect_swarm, petri_dish,
+  inspect_viz, inspect_vscode, inspect_sentinel, inspect-skills.
+
+inspect_scout and inspect_sentinel already hold the shared text. Their
+policy text check fails when their pin moves past the text change, until the
+new text is copied in; that is the check working, and their rollout PR does
+both at once.
+
+## Not in this design
+
+- **inspect_ai.** It keeps its own gate. It could move to this one later,
+  with its extension-package door added as an input.
+- **PR templates.** Each repository keeps its own.
+- **The existing open PRs.** PRs opened before a repository's start date are
+  never gated or marked stale. Maintainers work through them by hand.
+- **This repository, canaries, inspect_charxiv, inspect-docs,** the test
+  repositories, the forks and the private repositories. None gets outside
+  PRs.
+- **An organization `.github` repository** to supply the issue template by
+  default. It would save a file per repository; it is a new public
+  repository, and can come later.
