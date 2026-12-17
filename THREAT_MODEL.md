@@ -124,9 +124,11 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   a release made by a workflow that reads the App key (see "The Release
   Please App's key" below), or a release published before the setting, edited and published
   again. The merge-commit check is the bound for all of these: the commit
-  must be the merge of a PR the App opened from its release branch, so it
-  was the branch's head when a Release Please PR merged. That PR was reviewed only
-  as far as the branch's rules require review: `main` in inspect_vscode
+  must be the merge of a PR from the App's release branch into the protected
+  default branch. The App's identity does not show which workflow opened
+  that PR or made the release, a retried older release included, so what
+  bounds the commit is the merge into the protected branch and the review
+  its rules require: `main` in inspect_vscode
   requires an approval.
 - **A built docs site is repo output.** In `publish-docs.yml` the `build`
   job runs the calling repo's code at the release tag (its install, Quarto's
@@ -142,20 +144,21 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   whoever holds its key can act as the App on each of them, with every
   permission the App holds. The `release-please` job of both reusable release
   workflows runs in the caller's `release-please` environment and reads the
-  key from it; that environment's deployment branch policy, a caller setting,
-  admits only the release branch, so a workflow on any other branch, or one
-  that calls an older pin of these workflows, gets no key. GitHub gives a job
-  in a reusable workflow the environment secrets of the caller's environment
-  that job names, and an environment secret takes precedence over a
-  repository or organization secret of the same name. Any workflow on the
-  release branch can still read the key, so changes to that branch's
-  workflow files are inside the trust boundary. While a repository or
-  organization copy of the key exists, and until the key is rotated after
-  that copy is removed, a workflow on any branch of any repository the copy
-  reaches can act as the App: then a release, tag, branch or PR made by the App proves
-  nothing about which workflow made it, and only checks that do not rest on
-  App authorship (a merge into a protected branch, its required review) bound
-  what a release contains.
+  key from it. GitHub gives a job in a reusable workflow the secrets of the
+  caller's environment that the job names, and an environment secret takes
+  precedence over a repository or organization secret of the same name. The
+  environment's deployment branch policy, a caller setting, admits only the
+  release branch. Once no repository or organization copy of the key
+  remains, a workflow on any other branch, or one that calls an older pin of
+  these workflows, gets no key. Any workflow on the release branch can still
+  read it, so changes to that branch's workflow files are inside the trust
+  boundary. The migration ends with the other copies removed and the key
+  rotated, the old key deleted from the App (README.md). Installation tokens
+  already minted with the old key stay valid until they expire, one hour
+  after minting. A release, tag, branch or PR made by the App does not show
+  which workflow made it, before the migration or after. Checks that do not
+  rest on the App's identity, such as a merge into a protected branch and
+  its required review, are what bound what a release contains.
 - **Dependabot's PRs are untrusted beyond the facts the merge job
   checks.** The Dependabot merge job (`dependabot-merge.yml`) acts on every
   repository the GitHub App `meridian-dependabot-merger` is installed on.

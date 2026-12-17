@@ -18,15 +18,17 @@ name: Release Please — Python package (reusable)
 # to the actual paused run).
 #
 # The App key: the release-please job runs in the caller's `release-please`
-# environment, and that environment holds RELEASE_PLEASE_APP_PRIVATE_KEY (and
-# SLACK_APPROVALS_WEBHOOK_URL, if set) as environment secrets. Restrict the
-# environment's deployment branches to the release branch ("Selected branches
-# and tags", the default branch only; add a maintenance branch only while it
-# is cutting a hotfix) and give it no required reviewers, since it runs on
-# every push. Keep no repository or organization copy of the key: a workflow
-# on any branch can read those. The caller still passes the secrets by name;
-# GitHub gives this job the environment's value. The App ID is not secret and
-# can stay a repository or organization secret.
+# environment and reads RELEASE_PLEASE_APP_PRIVATE_KEY (and
+# SLACK_APPROVALS_WEBHOOK_URL, if set) from it. Set up the environment as
+# README.md says: deployment branches limited to the release branch
+# ("Selected branches and tags", the default branch; add a maintenance
+# branch only while it cuts a hotfix, then remove it), no required reviewers
+# (the job runs on every push), and the key held only there. The caller still
+# passes the secrets, by name or with `secrets: inherit`; GitHub gives this
+# job the environment's value. After every caller has moved, follow the
+# README's sequence: remove the other copies of the key, rotate it and revoke
+# the old one. The App ID is not secret and can stay a repository or
+# organization secret.
 #
 # Caller (retrofit style — publish in the same run):
 #   jobs:

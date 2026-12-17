@@ -73,18 +73,21 @@ name: Release Please — VS Code extension (reusable)
 # before Release Please runs. Dispatch a publish-tag retry from the default
 # branch. The default is the one the run's event recorded when the run
 # started, so a rerun keeps the default it started with. A hotfix release from
-# another branch needs this check widened in a PR here and the caller's
-# publish environment's deployment branch policy widened in its settings.
+# another branch needs this check widened in a PR here and the deployment
+# branch policies of the caller's `release-please` and publish environments
+# widened in its settings.
 #
 # The App key: the release-please job runs in the caller's `release-please`
-# environment, and that environment holds RELEASE_PLEASE_APP_PRIVATE_KEY (and
-# SLACK_APPROVALS_WEBHOOK_URL, if set) as environment secrets. Restrict the
-# environment's deployment branches to the default branch ("Selected branches
-# and tags") and give it no required reviewers, since it runs on every push.
-# Keep no repository or organization copy of the key: a workflow on any branch
-# can read those. The caller still passes the secrets by name; GitHub gives
-# this job the environment's value. The App ID is not secret and can stay a
-# repository or organization secret.
+# environment and reads RELEASE_PLEASE_APP_PRIVATE_KEY (and
+# SLACK_APPROVALS_WEBHOOK_URL, if set) from it. Set up the environment as
+# README.md says: deployment branches limited to the default branch
+# ("Selected branches and tags"), no required reviewers (the job runs on
+# every push), and the key held only there. The caller still passes the
+# secrets, by name or with `secrets: inherit`; GitHub gives this job the
+# environment's value. After every caller has moved, follow the README's
+# sequence: remove the other copies of the key, rotate it and revoke the old
+# one. The App ID is not secret and can stay a repository or organization
+# secret.
 #
 # Caller (in a consuming repo, .github/workflows/release.yml):
 #   name: Release
