@@ -13,10 +13,14 @@
 # from a REST pull request object.
 RELEASE_PR_FIELDS='"\(.number) \(.user.login) \(.merge_commit_sha) \(.base.ref) \(.head.repo.full_name // "-") \(.head.ref)"'
 
-# A plain release tag: an optional component prefix, an optional v, and
-# X.Y.Z. No caller releases a prerelease. Only letters, digits, periods and
-# hyphens, none of which means anything in Slack mrkdwn.
-RELEASE_TAG_RE='^([A-Za-z0-9][A-Za-z0-9.-]*-)?v?[0-9]+\.[0-9]+\.[0-9]+$'
+# A plain release tag: an optional component prefix that starts with a letter
+# and holds no period (so a version is never read as a prefix), an optional
+# v, and X.Y.Z. No caller releases a prerelease. Only letters, digits,
+# periods and hyphens, none of which means anything in Slack mrkdwn.
+RELEASE_TAG_RE='^([A-Za-z][A-Za-z0-9-]*-)?v?[0-9]+\.[0-9]+\.[0-9]+$'
+
+# The label Release Please releases from, its default; no caller sets another.
+PENDING_LABEL="autorelease: pending"
 
 # is_release_pr AUTHOR BASE HEAD_REPO HEAD_REF
 # True when the pull request was opened by the App, into RELEASE_BRANCH, from
@@ -28,23 +32,48 @@ is_release_pr() {
     && { [ "$4" = "$prefix" ] || [[ "$4" == "$prefix--components--"* || "$4" == "$prefix--groups--"* ]]; }
 }
 
+# release_pr_of_commit SHA
+# Prints the number of the merged release PR (is_release_pr) whose merge
+# commit is SHA; fails when there is none.
+release_pr_of_commit() {
+  local number author merge_sha base head_repo head_ref pr=""
+  while read -r number author merge_sha base head_repo head_ref; do
+    if [ "$merge_sha" = "$1" ] && is_release_pr "$author" "$base" "$head_repo" "$head_ref"; then
+      pr="$number"
+    fi
+  done < <(gh api "repos/$GH_REPO/commits/$1/pulls?per_page=100" --jq ".[] | select(.merged_at != null) | $RELEASE_PR_FIELDS" || true)
+  [[ "$pr" =~ ^[0-9]+$ ]] || return 1
+  echo "$pr"
+}
+
 # check_pending_release_prs
 # Run before Release Please. Release Please (17.6.0, the version
 # release-please-action v5.0.0 locks) releases every merged pull request into
-# its target branch that carries its label, `autorelease: pending` (no caller
-# sets another), whoever opened it and from wherever. Fails unless every such
-# pull request is a release PR (is_release_pr), so Release Please then
-# releases nothing else. It lists every closed pull request into the branch,
-# a superset of the 200 merged ones Release Please reads. Writes the merge
-# commits of the release PRs it found to the step's `merge_commits` output.
+# its target branch that carries its label, whoever opened it and from
+# wherever. Fails unless the release config (CONFIG_FILE, read at
+# RELEASE_BRANCH as Release Please reads it) has one package, at the root,
+# and the default label, and every merged pull request into the branch with
+# that label is a release PR. It lists every closed pull request into the
+# branch, a superset of the 200 merged ones Release Please reads.
 check_pending_release_prs() {
   if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
     echo "::error::the release branch must be a plain branch name"
     return 1
   fi
-  local prs number author merge_sha base head_repo head_ref merge_commits="" refused=""
+  if ! [[ "$CONFIG_FILE" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || [[ "$CONFIG_FILE" == *..* ]]; then
+    echo "::error::the release config file must be a plain path in the repository"
+    return 1
+  fi
+  local config
+  config="$(gh api "repos/$GH_REPO/contents/$CONFIG_FILE?ref=$RELEASE_BRANCH" \
+    --jq '.content | gsub("\n"; "") | @base64d | fromjson | ((.packages | keys) == ["."]) and ((has("label") | not) or .label == "'"$PENDING_LABEL"'")')" || true
+  if [ "$config" != "true" ]; then
+    echo "::error::the release config must hold one package, at the root (\".\"), and keep Release Please's default label"
+    return 1
+  fi
+  local prs number author merge_sha base head_repo head_ref refused=""
   if ! prs="$(gh api --paginate "repos/$GH_REPO/pulls?state=closed&base=$RELEASE_BRANCH&sort=updated&direction=desc&per_page=100" \
-      --jq ".[] | select(.merged_at != null and any(.labels[]; .name == \"autorelease: pending\")) | $RELEASE_PR_FIELDS")"; then
+      --jq ".[] | select(.merged_at != null and any(.labels[]; .name == \"$PENDING_LABEL\")) | $RELEASE_PR_FIELDS")"; then
     echo "::error::could not list the merged pull requests into $RELEASE_BRANCH"
     return 1
   fi
@@ -54,35 +83,57 @@ check_pending_release_prs() {
       echo "::error::could not read the merged pull requests into $RELEASE_BRANCH"
       return 1
     fi
-    if is_release_pr "$author" "$base" "$head_repo" "$head_ref" && [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]]; then
-      merge_commits="$merge_commits $merge_sha"
-    else
-      echo "::error::merged pull request #$number into $RELEASE_BRANCH is labelled 'autorelease: pending' but is not a release PR the Release Please App opened from this repository's release-please--branches--$RELEASE_BRANCH branch; nothing is released until the label is removed from it"
+    if ! is_release_pr "$author" "$base" "$head_repo" "$head_ref" || ! [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "::error::merged pull request #$number into $RELEASE_BRANCH is labelled '$PENDING_LABEL' but is not a release PR the Release Please App opened from this repository's release-please--branches--$RELEASE_BRANCH branch; nothing is released until the label is removed from it"
       refused=1
     fi
   done <<< "$prs"
-  [ -z "$refused" ] || return 1
-  { echo "merge_commits<<EOF"; echo "${merge_commits# }"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+  [ -z "$refused" ]
 }
 
 # check_created_release
-# Run after Release Please, when it created a release. TAG and SHA are its
-# tag_name and sha outputs; MERGE_COMMITS is check_pending_release_prs's
-# output. Fails unless the tag is a plain release tag and the commit is one
-# of those merge commits (a pull request labelled after the check ran is not),
-# and only then writes release_created and tag_name to the step's outputs.
+# Run after Release Please, when it created a release. RELEASE_ID is its `id`
+# output; the tag and commit are read from the API here, so a tag reaches no
+# step's environment, and no log, before it passes. Fails unless the release
+# is the App's, its tag is a plain release tag that points at the release's
+# commit (GitHub keeps a tag that already exists), and that commit is the
+# merge commit of a release PR, and only then writes release_created,
+# tag_name and sha to the step's outputs.
 check_created_release() {
-  if ! [[ "$TAG" =~ $RELEASE_TAG_RE ]]; then
+  if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
+    echo "::error::could not determine the release Release Please created"
+    return 1
+  fi
+  local release author sha tag tagged pr
+  if ! release="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.author.login) \(.target_commitish) \(.tag_name)"')"; then
+    echo "::error::could not read release $RELEASE_ID"
+    return 1
+  fi
+  author="${release%% *}"
+  release="${release#* }"
+  sha="${release%% *}"
+  tag="${release#* }"
+  if ! [[ "$tag" =~ $RELEASE_TAG_RE ]]; then
     echo "::error::Release Please created a release whose tag is not a plain release tag such as v1.2.3"
     return 1
   fi
-  # shellcheck disable=SC2153 # MERGE_COMMITS is the step's env, not merge_commits above
-  if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || [[ " $MERGE_COMMITS " != *" $SHA "* ]]; then
-    echo "::error::Release Please released a commit that is not the merge commit of a release PR checked before it ran"
+  if [ "$author" != "$RELEASE_AUTHOR" ] || ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "::error::release $RELEASE_ID was not created by $RELEASE_AUTHOR at a commit"
+    return 1
+  fi
+  tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)" || true
+  if [ "$tagged" != "$sha" ]; then
+    echo "::error::the tag of release $RELEASE_ID does not point at $sha"
+    return 1
+  fi
+  if ! pr="$(release_pr_of_commit "$sha")"; then
+    echo "::error::release $RELEASE_ID is of $sha, which is not the merge commit of a release PR into $RELEASE_BRANCH"
     return 1
   fi
   {
     echo "release_created<<EOF"; echo "true"; echo "EOF"
-    echo "tag_name<<EOF"; echo "$TAG"; echo "EOF"
+    echo "tag_name<<EOF"; echo "$tag"; echo "EOF"
+    echo "sha<<EOF"; echo "$sha"; echo "EOF"
   } >> "$GITHUB_OUTPUT"
+  echo "Release $tag at $sha, merged in #$pr"
 }

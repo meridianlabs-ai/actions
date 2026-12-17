@@ -110,11 +110,13 @@ jobs:
 
       # Release Please releases every merged PR into its target branch labelled
       # `autorelease: pending`, whoever opened it. Fail before it runs unless
-      # each is a release PR the Release Please App opened from this
+      # its config has one root package and the default label, and each such
+      # PR is a release PR the Release Please App opened from this
       # repository's release-please branch for the target branch.
       - name: Pending release PRs
         id: release-prs
         env:
+          CONFIG_FILE: ${{ inputs.config-file }}
           RELEASE_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
           RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
           GH_TOKEN: ${{ github.token }}
@@ -248,18 +250,22 @@ jobs:
                   sys.exit(1)
           PY
 
-      # The release this run created, if any: its tag must be a plain release
-      # tag, which carries nothing Slack mrkdwn reads, and its commit the
-      # merge commit of a release PR the Pending release PRs step checked (a
-      # PR labelled after that check is not). The job's release_created and
-      # tag_name outputs come from this step. Its errors never print the tag.
+      # The release this run created, if any. Its tag and commit are read from
+      # the API by the check, not from Release Please's outputs, so a tag
+      # reaches no step's environment before it passes: the release must be
+      # the App's, its tag a plain release tag (nothing Slack mrkdwn reads)
+      # that points at the release's commit, and that commit the merge commit
+      # of a release PR. The job's release_created and tag_name outputs come
+      # from this step. Its errors never print the tag.
       - name: Created release
         id: created
         if: ${{ steps.release.outputs.release_created == 'true' }}
         env:
-          TAG: ${{ steps.release.outputs.tag_name }}
-          SHA: ${{ steps.release.outputs.sha }}
-          MERGE_COMMITS: ${{ steps.release-prs.outputs.merge_commits }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+          RELEASE_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           LC_ALL: C
         run: |
           . _meridian_release_checks/.github/scripts/release-pr-provenance.sh

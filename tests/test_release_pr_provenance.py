@@ -6,15 +6,18 @@ wherever. release-please-python.yml and release-please-vscode.yml therefore
 run two checks from .github/scripts/release-pr-provenance.sh, which they
 fetch from their own commit:
 
-- Pending release PRs, before Release Please: every such pull request must
-  be one the Release Please App opened into the target branch from this
-  repository's release-please--branches--<branch> branch, or the job fails
-  and nothing is released. The cases mirror the publish-tag path's
+- Pending release PRs, before Release Please: the release config must hold
+  one root package and the default label, and every merged pull request into
+  the target branch with that label must be one the Release Please App opened
+  from this repository's release-please--branches--<branch> branch, or the
+  job fails and nothing is released. The cases mirror the publish-tag path's
   (test_vscode_release_workflow.py), which uses the same is_release_pr.
-- Created release, after it: the release's tag must be a plain release tag
-  (nothing Slack mrkdwn reads) and its commit the merge commit of a pull
-  request the first check passed. The job's release_created and tag_name
-  outputs, and the Python workflow's approval ping, come only from this step.
+- Created release, after it: the check reads the release Release Please
+  created from the API by its id. The release must be the App's, its tag a
+  plain release tag (nothing Slack mrkdwn reads) that points at the
+  release's commit, and that commit the merge commit of a release PR. The
+  job's release_created and tag_name outputs, and the Python workflow's
+  approval ping, come only from this step.
 
 The steps are lifted from the YAML and run under bash with stand-ins for gh
 and curl on PATH. Run with `python3 -m pytest` from the repo root (needs
@@ -23,6 +26,7 @@ pytest, PyYAML and jq; `.github/workflows/tests.yml` does the same in CI).
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -53,25 +57,34 @@ BRANCH = "main"
 MERGE_SHA = "a" * 40
 OTHER_SHA = "b" * 40
 LABEL = "autorelease: pending"
-PULLS = f"pulls?state=closed&base={BRANCH}&sort=updated&direction=desc&per_page=100"
+CONFIG_FILE = ".release-please-config.json"
+RELEASE_ID = "4242"
+
 
 FAKE_GH = f'''#!{sys.executable}
-"""Stand-in for `gh api --paginate PATH --jq FILTER`. $FAKE_API maps a path under repos/$GH_REPO/ to a list
-of pages; FILTER is applied to each page with jq, as gh does. A path it doesn't hold fails like gh."""
+"""Stand-in for `gh api [--paginate] PATH --jq FILTER`. $FAKE_API maps a path under repos/$GH_REPO/ to its JSON
+body, or with --paginate to a list of pages; FILTER is applied with jq, to each page in turn. A page "FAIL" fails
+the call after the pages before it were printed. A path it doesn't hold fails like gh: the error JSON on stdout
+and a non-zero exit. Each call is logged to $FAKE_GH_LOG."""
 import json, os, subprocess, sys
 
 args = sys.argv[1:]
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
     log.write(json.dumps(args) + "\\n")
+paginate = args[1:2] == ["--paginate"]
+if paginate:
+    del args[1]
 repo = "repos/" + os.environ["GH_REPO"] + "/"
-if args[:2] != ["api", "--paginate"] or not args[2].startswith(repo) or args[3:4] != ["--jq"] or len(args) != 5:
-    sys.exit("unexpected gh call: " + " ".join(args))
-pages = json.loads(os.environ["FAKE_API"]).get(args[2][len(repo):])
-if pages is None:
+if args[:1] != ["api"] or not args[1].startswith(repo) or args[2:3] != ["--jq"] or len(args) != 4:
+    sys.exit("unexpected gh call: " + " ".join(sys.argv[1:]))
+body = json.loads(os.environ["FAKE_API"]).get(args[1][len(repo):])
+if body is None:
     print(json.dumps({{"message": "Not Found", "status": "404"}}))
     sys.exit("gh: Not Found (HTTP 404)")
-for page in pages:
-    r = subprocess.run(["jq", "-r", args[4]], input=json.dumps(page), text=True)
+for page in body if paginate else [body]:
+    if page == "FAIL":
+        sys.exit("gh: Bad Gateway (HTTP 502)")
+    r = subprocess.run(["jq", "-r", args[3]], input=json.dumps(page), text=True)
     if r.returncode:
         sys.exit(r.returncode)
 '''
@@ -124,8 +137,13 @@ class Run:
     gh_calls: list[list[str]]
     posted: str | None = None
 
+    @property
+    def log(self) -> str:
+        """Everything the step printed, on either stream."""
+        return self.result.stdout + self.result.stderr
 
-def workspace(tmp_path: Path) -> dict:
+
+def workspace(tmp_path: Path, api: dict) -> dict:
     """The job's workspace: the checks where the fetch step checks them out, stand-ins on PATH."""
     dest = tmp_path / CHECKS_DIR / CHECKS.relative_to(ROOT)
     dest.parent.mkdir(parents=True)
@@ -139,9 +157,15 @@ def workspace(tmp_path: Path) -> dict:
         (tmp_path / name).touch()
     return {
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        # A runner locale in which bash's [A-Za-z] ranges also match non-ASCII letters; the steps' LC_ALL wins.
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C",
         "GITHUB_OUTPUT": str(tmp_path / "output"),
         "FAKE_GH_LOG": str(tmp_path / "gh.log"),
         "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
+        "FAKE_API": json.dumps(api),
+        "RELEASE_AUTHOR": APP,
+        "GH_REPO": REPO,
     }
 
 
@@ -150,11 +174,15 @@ def collect(tmp_path: Path, result: subprocess.CompletedProcess) -> Run:
     return Run(result, read_outputs(tmp_path / "output"), [json.loads(line) for line in (tmp_path / "gh.log").read_text().splitlines()], log.read_text() if log.exists() else None)
 
 
-# --- Pending release PRs: before Release Please ---------------------------------------------------
+def refused(run: Run, error: str) -> None:
+    assert run.result.returncode == 1, run.log
+    assert f"::error::{error}" in run.result.stdout
+    assert run.outputs == {}
+    assert run.posted is None
 
 
-def pull(number: int = 250, *, branch: str = BRANCH, merged: bool = True, labels: tuple[str, ...] = (LABEL,), **fields) -> dict:
-    """A closed pull request as the REST pulls list returns it; by default the App's merged release PR."""
+def release_pr(number: int = 250, *, branch: str = BRANCH, merged: bool = True, labels: tuple[str, ...] = (LABEL,), **fields) -> dict:
+    """A pull request as the REST pulls lists return it; by default the App's merged release PR."""
     return {
         "number": number,
         "user": {"login": APP},
@@ -167,50 +195,52 @@ def pull(number: int = 250, *, branch: str = BRANCH, merged: bool = True, labels
     }
 
 
-def run_pending(tmp_path: Path, pages: list | None, *, kind: str = "python", branch: str = BRANCH) -> Run:
+def config(**fields) -> dict:
+    """The release config file as the contents API returns it: base64 with line breaks, as GitHub sends it."""
+    text = json.dumps({"release-type": "python", "packages": {".": {"include-component-in-tag": False}}, **fields})
+    encoded = base64.b64encode(text.encode()).decode()
+    return {"content": "\n".join(encoded[i : i + 60] for i in range(0, len(encoded), 60)) + "\n", "encoding": "base64"}
+
+
+# --- Pending release PRs: before Release Please ---------------------------------------------------
+
+
+def run_pending(tmp_path: Path, pages: list | None, *, kind: str = "python", branch: str = BRANCH, config_file: str = CONFIG_FILE, cfg: dict | None = None) -> Run:
     """Run the Pending release PRs step; `pages` are the pages of the closed pull requests into `branch` (None: the lookup fails)."""
-    path = f"pulls?state=closed&base={branch}&sort=updated&direction=desc&per_page=100"
-    env = {
-        **workspace(tmp_path),
-        "LANG": "en_US.UTF-8",
-        "LC_ALL": step(kind, PENDING)["env"]["LC_ALL"],
-        "RELEASE_BRANCH": branch,
-        "RELEASE_AUTHOR": APP,
-        "GH_REPO": REPO,
-        "FAKE_API": json.dumps({} if pages is None else {path: pages}),
-    }
+    api: dict = {f"contents/{config_file}?ref={branch}": config() if cfg is None else cfg}
+    if pages is not None:
+        api[f"pulls?state=closed&base={branch}&sort=updated&direction=desc&per_page=100"] = pages
+    env = {**workspace(tmp_path, api), "LC_ALL": step(kind, PENDING)["env"]["LC_ALL"], "RELEASE_BRANCH": branch, "CONFIG_FILE": config_file}
     return collect(tmp_path, run_bash(step(kind, PENDING)["run"], cwd=tmp_path, env=env))
 
 
-def refused(run: Run, error: str) -> None:
-    assert run.result.returncode == 1, run.result.stdout + run.result.stderr
-    assert f"::error::{error}" in run.result.stdout
-    assert run.outputs == {}
-
-
 @pytest.mark.parametrize("kind", ["python", "vscode"])
-def test_no_pending_pull_request_passes_with_no_merge_commits(tmp_path, kind):
+def test_no_pending_pull_request_passes(tmp_path, kind):
     # The usual run: a push to main while the release PR is still open.
-    run = run_pending(tmp_path, [[pull(12, labels=()), pull(13, merged=False)], []], kind=kind)
-    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
-    assert run.outputs == {"merge_commits": ""}
-    assert run.gh_calls == [["api", "--paginate", f"repos/{REPO}/{PULLS}", "--jq", run.gh_calls[0][4]]]
+    run = run_pending(tmp_path, [[release_pr(12, labels=()), release_pr(13, merged=False)], []], kind=kind)
+    assert run.result.returncode == 0, run.log
+    assert run.outputs == {}
+    assert [call[:3] for call in run.gh_calls] == [
+        ["api", f"repos/{REPO}/contents/{CONFIG_FILE}?ref={BRANCH}", "--jq"],
+        ["api", "--paginate", f"repos/{REPO}/pulls?state=closed&base={BRANCH}&sort=updated&direction=desc&per_page=100"],
+    ]
 
 
 @pytest.mark.parametrize("hotfix", [False, True], ids=["main", "hotfix"])
 @pytest.mark.parametrize("suffix", ["", "--components--inspect-scout", "--groups--python"], ids=["plain", "component", "group"])
-def test_the_apps_release_pr_passes_and_its_merge_commit_is_output(tmp_path, hotfix, suffix):
+def test_the_apps_release_pr_passes(tmp_path, hotfix, suffix):
     branch = "hotfix/1.4.x" if hotfix else BRANCH
-    pr = pull(branch=branch, head={"ref": f"release-please--branches--{branch}{suffix}", "repo": {"full_name": REPO}})
-    run = run_pending(tmp_path, [[pull(12, labels=(), branch=branch)], [pr]], branch=branch)
-    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
-    assert run.outputs == {"merge_commits": MERGE_SHA}
+    pr = release_pr(branch=branch, head={"ref": f"release-please--branches--{branch}{suffix}", "repo": {"full_name": REPO}})
+    run = run_pending(tmp_path, [[release_pr(12, labels=(), branch=branch)], [pr]], branch=branch)
+    assert run.result.returncode == 0, run.log
 
 
-def test_every_release_pr_found_is_output(tmp_path):
-    run = run_pending(tmp_path, [[pull(250), pull(251, merge_commit_sha=OTHER_SHA)]])
-    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
-    assert run.outputs == {"merge_commits": f"{MERGE_SHA} {OTHER_SHA}"}
+def test_the_label_is_matched_by_exact_name_among_others(tmp_path):
+    # Release Please needs all its labels on the pull request, by exact name.
+    run = run_pending(tmp_path, [[release_pr(77, labels=("autorelease: pending2",), user={"login": "someone"}), release_pr(78, labels=("autorelease:pending",), user={"login": "someone"})]])
+    assert run.result.returncode == 0, run.log
+    run = run_pending(tmp_path / "second", [[release_pr(77, labels=("documentation", LABEL), user={"login": "someone"})]])
+    refused(run, f"merged pull request #77 into {BRANCH} is labelled '{LABEL}'")
 
 
 NOT_RELEASE_PRS = {
@@ -225,40 +255,104 @@ NOT_RELEASE_PRS = {
     "feature-branch": {"head": {"ref": "feature/x", "repo": {"full_name": REPO}}},
     "other-base": {"base": {"ref": "other"}},
     "no-merge-commit": {"merge_commit_sha": None},
+    "malformed-merge-commit": {"merge_commit_sha": "A" * 40},
 }
 
 
 @pytest.mark.parametrize("kind", ["python", "vscode"])
 @pytest.mark.parametrize("fields", NOT_RELEASE_PRS.values(), ids=NOT_RELEASE_PRS.keys())
 def test_a_pending_pull_request_that_is_not_the_apps_release_pr_fails_the_job(tmp_path, kind, fields):
-    run = run_pending(tmp_path, [[pull(77, **fields)]], kind=kind)
-    refused(run, f"merged pull request #77 into {BRANCH} is labelled 'autorelease: pending' but is not a release PR the Release Please App opened")
+    run = run_pending(tmp_path, [[release_pr(77, **fields)]], kind=kind)
+    refused(run, f"merged pull request #77 into {BRANCH} is labelled '{LABEL}' but is not a release PR the Release Please App opened")
 
 
-def test_one_bad_pull_request_fails_the_job_even_beside_the_release_pr(tmp_path):
-    run = run_pending(tmp_path, [[pull(250)], [pull(77, user={"login": "someone"})]])
+@pytest.mark.parametrize("order", ["bad-first", "bad-last"])
+def test_one_bad_pull_request_fails_the_job_beside_the_release_pr(tmp_path, order):
+    bad = release_pr(77, user={"login": "someone"})
+    pages = [[bad], [release_pr(250)]] if order == "bad-first" else [[release_pr(250)], [bad]]
+    run = run_pending(tmp_path, pages)
     refused(run, f"merged pull request #77 into {BRANCH}")
-    assert "#250" not in run.result.stdout
+    assert "#250" not in run.log
 
 
-def test_a_failed_lookup_fails_the_job(tmp_path):
-    refused(run_pending(tmp_path, None), f"could not list the merged pull requests into {BRANCH}")
+def test_every_bad_pull_request_is_named_with_what_to_do(tmp_path):
+    run = run_pending(tmp_path, [[release_pr(77, user={"login": "someone"}), release_pr(250), release_pr(78, head={"ref": "feature/x", "repo": {"full_name": REPO}})]])
+    refused(run, f"merged pull request #77 into {BRANCH}")
+    assert f"::error::merged pull request #78 into {BRANCH}" in run.result.stdout
+    assert run.result.stdout.count("nothing is released until the label is removed from it") == 2
+
+
+@pytest.mark.parametrize("pages", [None, [[release_pr()], "FAIL"], [[release_pr(77, user={"login": "someone"})], "FAIL"]], ids=["no-page", "after-a-good-page", "after-a-bad-page"])
+def test_a_failed_lookup_fails_the_job(tmp_path, pages):
+    run = run_pending(tmp_path, pages)
+    refused(run, f"could not list the merged pull requests into {BRANCH}")
+    assert "#77" not in run.log
+
+
+def test_a_malformed_pull_request_number_is_refused_unprinted(tmp_path):
+    run = run_pending(tmp_path, [[release_pr("12x::notice::injected")]])
+    refused(run, f"could not read the merged pull requests into {BRANCH}")
+    assert "injected" not in run.log
 
 
 @pytest.mark.parametrize("branch", ["main#x", "main?x", "main&base=x", "-x", "../main", "a..b", "a b", "", "maín", "main\n::notice::injected"])
 def test_a_release_branch_that_is_not_a_plain_name_is_refused_unprinted(tmp_path, branch):
-    run = run_pending(tmp_path, [[pull()]], branch=branch)
+    run = run_pending(tmp_path, [[release_pr()]], branch=branch)
     refused(run, "the release branch must be a plain branch name")
     assert run.gh_calls == []
-    assert run.result.stdout.strip() == "::error::the release branch must be a plain branch name"
+    assert run.log.strip() == "::error::the release branch must be a plain branch name"
+
+
+@pytest.mark.parametrize("config_file", ["../x.json", "/etc/x.json", "a?ref=x", "a#x", "-x", "", "x\n::notice::injected"])
+def test_a_config_file_that_is_not_a_plain_path_is_refused_unprinted(tmp_path, config_file):
+    run = run_pending(tmp_path, [[release_pr()]], config_file=config_file)
+    refused(run, "the release config file must be a plain path in the repository")
+    assert run.gh_calls == []
+    assert "injected" not in run.log
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        config(label="release: ready"),
+        config(label=f"{LABEL},another"),
+        config(packages={".": {}, "packages/other": {}}),
+        config(packages={"packages/one": {}}),
+        config(packages={}),
+        {"content": base64.b64encode(b"not json").decode()},
+        {"message": "Not Found"},
+    ],
+    ids=["other-label", "extra-label", "two-packages", "one-package-not-at-root", "no-package", "not-json", "missing"],
+)
+def test_a_release_config_these_checks_do_not_cover_is_refused(tmp_path, cfg):
+    # The label check assumes Release Please's default label, and its outputs describe one root release.
+    run = run_pending(tmp_path, [[release_pr()]], cfg=cfg)
+    refused(run, "the release config must hold one package, at the root")
+    assert len(run.gh_calls) == 1
+
+
+def test_a_release_config_that_names_the_default_label_passes(tmp_path):
+    run = run_pending(tmp_path, [[release_pr()]], cfg=config(label=LABEL))
+    assert run.result.returncode == 0, run.log
 
 
 # --- Created release: after Release Please --------------------------------------------------------
 
 
-def run_created(tmp_path: Path, tag: str, *, sha: str = MERGE_SHA, merge_commits: str = MERGE_SHA, kind: str = "python") -> Run:
+def created_api(tag: str = "v0.7.2", *, author: str = APP, target: str = MERGE_SHA, tagged: str | None = MERGE_SHA, pulls: list | None = None) -> dict:
+    """The API answers for the Created release step; pass None, or another value, to break one."""
+    api: dict = {
+        f"releases/{RELEASE_ID}": {"id": int(RELEASE_ID), "author": {"login": author}, "target_commitish": target, "tag_name": tag, "draft": False},
+        f"commits/{target}/pulls?per_page=100": [release_pr(labels=("autorelease: tagged",))] if pulls is None else pulls,
+    }
+    if tagged is not None:
+        api[f"commits/refs/tags/{tag}"] = {"sha": tagged}
+    return api
+
+
+def run_created(tmp_path: Path, api: dict, *, kind: str = "python", release_id: str = RELEASE_ID) -> Run:
     """Run Created release and then, as the job would only if it passed, the Python approval ping with its tag output."""
-    env = {**workspace(tmp_path), "LANG": "en_US.UTF-8", "LC_ALL": step(kind, CREATED)["env"]["LC_ALL"], "TAG": tag, "SHA": sha, "MERGE_COMMITS": merge_commits}
+    env = {**workspace(tmp_path, api), "LC_ALL": step(kind, CREATED)["env"]["LC_ALL"], "RELEASE_ID": release_id, "RELEASE_BRANCH": BRANCH}
     result = run_bash(step(kind, CREATED)["run"], cwd=tmp_path, env=env)
     if result.returncode == 0 and kind == "python":
         notify = {
@@ -275,31 +369,47 @@ def run_created(tmp_path: Path, tag: str, *, sha: str = MERGE_SHA, merge_commits
 
 
 @pytest.mark.parametrize("kind", ["python", "vscode"])
-@pytest.mark.parametrize("tag", ["v0.7.2", "0.7.2", "inspect-scout-v0.7.2", "inspect.scout-0.7.2"])
-def test_a_plain_tag_on_a_checked_merge_commit_is_output(tmp_path, kind, tag):
-    run = run_created(tmp_path, tag, merge_commits=f"{OTHER_SHA} {MERGE_SHA}", kind=kind)
-    assert run.result.returncode == 0, run.result.stdout + run.result.stderr
-    assert run.outputs == {"release_created": "true", "tag_name": tag}
+@pytest.mark.parametrize("tag", ["v0.7.2", "0.7.2", "inspect-scout-v0.7.2"])
+def test_a_plain_tag_of_a_release_pr_merge_commit_is_output(tmp_path, kind, tag):
+    run = run_created(tmp_path, created_api(tag), kind=kind)
+    assert run.result.returncode == 0, run.log
+    assert run.outputs == {"release_created": "true", "tag_name": tag, "sha": MERGE_SHA}
     if kind == "python":
         assert f"*{REPO}* {tag} release created" in json.loads(run.posted)["text"]
 
 
+def test_a_release_pr_merged_after_the_check_ran_is_handed_on_once(tmp_path):
+    # The check before Release Please saw no pending PR; the release PR merged while this run went on, and this
+    # run released it (removing its pending label, so the merge's own run releases nothing). The release is checked
+    # on its own, so this run hands it on.
+    assert run_pending(tmp_path / "before", [[]]).result.returncode == 0
+    run = run_created(tmp_path / "after", created_api())
+    assert run.result.returncode == 0, run.log
+    assert run.outputs["release_created"] == "true"
+    assert json.loads(run.posted)["text"].count("v0.7.2") == 1
+
+
 # Tags that carry Slack mrkdwn (mentions, links, bold, italics, strike, code),
-# a workflow command on a second line, or a prerelease form no caller uses.
+# a second line, a prerelease (also one whose version could pass for a
+# component), or nothing. Each holds MARK, which must appear nowhere.
+MARK = "INJECTED"
 NOT_PLAIN_TAGS = [
-    "v1.2.3 <!channel>",
-    "<!here>-v1.2.3",
-    "<https://example.com|x>-v1.2.3",
-    "v1.2.3|x",
-    "*bold*-v1.2.3",
-    "a_b_-v1.2.3",
-    "~x~-v1.2.3",
-    "`x`-v1.2.3",
-    "&lt;-v1.2.3",
-    "@x-v1.2.3",
-    "v1.2.3\n::notice::injected",
-    "v1.2.3\n",
+    f"v1.2.3 <!channel>{MARK}",
+    f"<!here>{MARK}-v1.2.3",
+    f"<https://example.com|{MARK}>-v1.2.3",
+    f"v1.2.3|{MARK}",
+    f"*{MARK}*-v1.2.3",
+    f"a_{MARK}_-v1.2.3",
+    f"~{MARK}~-v1.2.3",
+    f"`{MARK}`-v1.2.3",
+    f"&lt;{MARK}-v1.2.3",
+    f"@{MARK}-v1.2.3",
+    f"v1.2.3\n::notice::{MARK}",
+    f"v1.2.3-rc.1{MARK}",
+    f"{MARK}.x-v1.2.3",
     "v1.2.3-rc.1",
+    "v1.2.3-2026.12.17",
+    "1.2.3-2026.12.17",
     "",
 ]
 
@@ -307,18 +417,41 @@ NOT_PLAIN_TAGS = [
 @pytest.mark.parametrize("kind", ["python", "vscode"])
 @pytest.mark.parametrize("tag", NOT_PLAIN_TAGS)
 def test_a_tag_that_is_not_plain_is_neither_output_posted_nor_printed(tmp_path, kind, tag):
-    run = run_created(tmp_path, tag, kind=kind)
+    run = run_created(tmp_path, created_api(tag), kind=kind)
     refused(run, "Release Please created a release whose tag is not a plain release tag such as v1.2.3")
-    assert run.posted is None
-    assert run.result.stdout.strip() == "::error::Release Please created a release whose tag is not a plain release tag such as v1.2.3"
+    assert run.log.strip() == "::error::Release Please created a release whose tag is not a plain release tag such as v1.2.3"
+    assert MARK not in run.log
+    # The tag was read from the API, never from the step's environment.
+    assert all(MARK not in v for v in step(kind, CREATED)["env"].values())
 
 
-@pytest.mark.parametrize("sha, merge_commits", [(OTHER_SHA, MERGE_SHA), (MERGE_SHA, ""), ("", ""), ("", MERGE_SHA), (MERGE_SHA[:39], MERGE_SHA), (MERGE_SHA[:20], MERGE_SHA)], ids=["unchecked", "none-checked", "no-sha", "no-sha-some-checked", "short", "prefix"])
-def test_a_release_of_a_commit_the_check_did_not_pass_is_not_output(tmp_path, sha, merge_commits):
-    # A pull request labelled between the check and Release Please's own lookup is released, but not handed on.
-    run = run_created(tmp_path, "v0.7.2", sha=sha, merge_commits=merge_commits)
-    refused(run, "Release Please released a commit that is not the merge commit of a release PR checked before it ran")
-    assert run.posted is None
+@pytest.mark.parametrize(
+    "api, error",
+    [
+        (created_api(tagged=OTHER_SHA), f"the tag of release {RELEASE_ID} does not point at {MERGE_SHA}"),
+        (created_api(tagged=None), f"the tag of release {RELEASE_ID} does not point at {MERGE_SHA}"),
+        (created_api(pulls=[]), f"release {RELEASE_ID} is of {MERGE_SHA}, which is not the merge commit of a release PR into {BRANCH}"),
+        (created_api(pulls=[release_pr(user={"login": "someone"})]), f"release {RELEASE_ID} is of {MERGE_SHA}, which is not the merge commit of a release PR"),
+        (created_api(pulls=[release_pr(head={"ref": f"release-please--branches--{BRANCH}", "repo": {"full_name": "someone/fork"}})]), f"release {RELEASE_ID} is of {MERGE_SHA}, which is not the merge commit"),
+        (created_api(pulls=[release_pr(merge_commit_sha=OTHER_SHA)]), f"release {RELEASE_ID} is of {MERGE_SHA}, which is not the merge commit"),
+        (created_api(author="someone"), f"release {RELEASE_ID} was not created by {APP} at a commit"),
+        (created_api(target="main"), f"release {RELEASE_ID} was not created by {APP} at a commit"),
+        ({}, f"could not read release {RELEASE_ID}"),
+    ],
+    ids=["tag-moved", "tag-missing", "no-pr", "pr-by-a-person", "pr-from-a-fork", "other-merge-commit", "release-by-hand", "branch-target", "no-release"],
+)
+def test_a_release_that_is_not_bound_to_a_release_pr_is_not_handed_on(tmp_path, api, error):
+    # GitHub keeps a tag that already exists when a release names it, so the tag is resolved, not trusted.
+    run = run_created(tmp_path, api)
+    refused(run, error)
+
+
+@pytest.mark.parametrize("release_id", ["", "abc", "1 2", "1\n::notice::INJECTED"])
+def test_a_release_id_that_is_not_a_number_is_refused_unprinted(tmp_path, release_id):
+    run = run_created(tmp_path, created_api(), release_id=release_id)
+    refused(run, "could not determine the release Release Please created")
+    assert run.gh_calls == []
+    assert "INJECTED" not in run.log
 
 
 # --- Wiring ----------------------------------------------------------------------------------------
@@ -340,12 +473,13 @@ def test_checks_come_from_this_workflows_own_commit(kind):
 
 
 @pytest.mark.parametrize("kind", ["python", "vscode"])
-def test_pending_release_prs_are_checked_before_release_please_on_its_target_branch(kind):
+def test_pending_release_prs_are_checked_before_release_please_with_its_inputs(kind):
     s = step(kind, PENDING)
     release = next(st for st in steps(kind) if st.get("id") == "release")
     assert s["id"] == "release-prs"
     assert "if" not in s and "continue-on-error" not in s
     assert s["env"] == {
+        "CONFIG_FILE": release["with"]["config-file"],
         "RELEASE_BRANCH": release["with"]["target-branch"],
         "RELEASE_AUTHOR": "${{ steps.app-token.outputs.app-slug }}[bot]",
         "GH_TOKEN": "${{ github.token }}",
@@ -360,21 +494,35 @@ def test_pending_release_prs_are_checked_before_release_please_on_its_target_bra
 
 
 def test_both_workflows_run_the_same_created_release_step_after_the_rename():
-    assert step("python", CREATED) == step("vscode", CREATED)
-    s = step("python", CREATED)
-    assert s["id"] == "created"
-    assert s["if"] == "${{ steps.release.outputs.release_created == 'true' }}"
-    assert "continue-on-error" not in s
-    assert s["env"] == {
-        "TAG": "${{ steps.release.outputs.tag_name }}",
-        "SHA": "${{ steps.release.outputs.sha }}",
-        "MERGE_COMMITS": "${{ steps.release-prs.outputs.merge_commits }}",
-        "LC_ALL": "C",
-    }
-    assert s["run"] == f"{SOURCE}\ncheck_created_release\n"
+    def without_branch(s: dict) -> dict:
+        return {**s, "env": {k: v for k, v in s["env"].items() if k != "RELEASE_BRANCH"}}
+
+    assert without_branch(step("python", CREATED)) == without_branch(step("vscode", CREATED))
     for kind in WORKFLOWS:
+        s = step(kind, CREATED)
+        release = next(st for st in steps(kind) if st.get("id") == "release")
+        assert s["id"] == "created"
+        assert s["if"] == "${{ steps.release.outputs.release_created == 'true' }}"
+        assert "continue-on-error" not in s
+        assert s["env"] == {
+            "RELEASE_ID": "${{ steps.release.outputs.id }}",
+            "RELEASE_BRANCH": release["with"]["target-branch"],
+            "RELEASE_AUTHOR": "${{ steps.app-token.outputs.app-slug }}[bot]",
+            "GH_TOKEN": "${{ github.token }}",
+            "GH_REPO": "${{ github.repository }}",
+            "LC_ALL": "C",
+        }
+        assert s["run"] == f"{SOURCE}\ncheck_created_release\n"
         order = names(kind)
         assert order.index(RENAME) + 1 == order.index("created"), kind
+
+
+@pytest.mark.parametrize("kind", ["python", "vscode"])
+def test_no_step_reads_release_pleases_tag_or_commit(kind):
+    # The runner prints a step's env before the step runs, so Release Please's own tag never enters one.
+    text = WORKFLOWS[kind].read_text()
+    assert "steps.release.outputs.tag_name" not in text
+    assert "steps.release.outputs.sha" not in text
 
 
 def test_python_outputs_and_ping_take_the_tag_from_the_checked_step():
@@ -390,10 +538,13 @@ def test_vscode_normal_run_outputs_come_from_the_checked_step():
     outputs = yaml.safe_load(WORKFLOWS["vscode"].read_text())["jobs"]["release-please"]["outputs"]
     assert outputs["release_created"] == "${{ steps.existing.outputs.release_created || steps.created.outputs.release_created }}"
     assert outputs["tag_name"] == "${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}"
+    commit = step("vscode", "Release commit")["env"]
+    assert commit["SHA"] == "${{ steps.existing.outputs.sha || steps.created.outputs.sha }}"
+    assert commit["TAG"] == step("vscode", NOTIFY)["env"]["TAG"] == "${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}"
 
 
 def test_publish_tag_uses_the_same_release_pr_check():
     run = step("vscode", "Existing release tag")["run"]
     assert SOURCE in run
-    assert "is_release_pr " in run and "$RELEASE_PR_FIELDS" in run
+    assert 'pr="$(release_pr_of_commit "$sha")" || true' in run
     assert 'prefix="release-please--branches--' not in run

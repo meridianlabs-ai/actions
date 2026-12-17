@@ -1679,8 +1679,8 @@ def test_build_checks_out_the_commit_release_please_tagged_not_the_triggering_co
     assert s["id"] == "commit"
     assert s["if"] == "${{ steps.release.outputs.release_created == 'true' || steps.existing.outputs.release_created == 'true' }}"
     assert s["env"] == {
-        "SHA": "${{ steps.existing.outputs.sha || steps.release.outputs.sha }}",
-        "TAG": "${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}",
+        "SHA": "${{ steps.existing.outputs.sha || steps.created.outputs.sha }}",
+        "TAG": "${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}",
         "GH_TOKEN": "${{ github.token }}",
         "GH_REPO": "${{ github.repository }}",
         "RUN_SHA": "${{ github.sha }}",
@@ -1786,7 +1786,7 @@ def test_approval_ping_runs_for_publish_tag_and_never_blocks_the_release():
         assert s["if"] == "${{ steps.release.outputs.release_created == 'true' || steps.existing.outputs.release_created == 'true' }}"
         assert s["continue-on-error"] is True
     env = release_please_step(NOTIFY)["env"]
-    assert env["TAG"] == "${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}"
+    assert env["TAG"] == "${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}"
     assert env["SHA"] == "${{ steps.commit.outputs.sha }}"
     assert env["BRANCH"] == "${{ steps.branch.outputs.name }}"
     assert "--max-time" in release_please_step(NOTIFY)["run"]
