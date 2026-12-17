@@ -34,8 +34,8 @@ name: Inspect SWE Nightly Tests
 #
 # The provider keys are secrets of the `provider-api-keys` environment and
 # the Slack token and channel of the `slack-bot` environment, which only
-# `main` may use, so on any other branch GitHub fails nightly-tests and
-# report before they start.
+# `main` may use. On another branch a dispatch still resolves the ref first,
+# and GitHub blocks nightly-tests and report if they would run.
 
 "on":
   schedule:

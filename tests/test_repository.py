@@ -10,8 +10,10 @@ that a paths filter skips.
 
 The provider API keys and the Slack bot token are secrets of environments
 that only `main` may use, so a run on another branch cannot read them. Every
-job that references one declares the environment that holds it, and the
-table below pins each such job.
+job that reads one declares the environment that holds it, and the table
+below pins each such job and each job that names one of those environments.
+Reads are found in expressions, by property or literal index and in any
+case; a read the test cannot name is refused.
 
 Dependabot leaves the self-pins alone (they are re-pinned by hand) and puts
 every other action update, `astral-sh/setup-uv` included, in the weekly group
@@ -27,6 +29,7 @@ import json
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 GITHUB = Path(__file__).resolve().parents[1] / ".github"
@@ -105,27 +108,167 @@ def test_dependabot_skips_self_pins_and_groups_every_other_action():
     assert actions["groups"]["github-actions"] == {"patterns": ["*"]}
 
 
-def main_only_secrets(value):
-    """The main-only secret names that a workflow fragment references, by environment."""
-    names = set(re.findall(r"secrets\.([A-Za-z0-9_]+)", json.dumps(value)))
-    found = {env: {n for n in names if pattern.fullmatch(n)} for env, pattern in MAIN_ONLY_SECRETS.items()}
-    return {env: found_names for env, found_names in found.items() if found_names}
+EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+# In an expression: a string literal (skipped), or a use of the `secrets`
+# context, by property (`secrets.NAME`) or by literal index (`secrets['NAME']`).
+# Context and secret names are case-insensitive.
+SECRETS_USE = re.compile(
+    r"'(?:[^']|'')*'"
+    r"|(?<![\w.-])secrets\b(?:\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*)|\s*\[\s*'((?:[^']|'')*)'\s*\])?",
+    re.I,
+)
+
+
+def expressions(value, key=None):
+    """Every expression in a workflow fragment: `${{ }}` in strings, and `if` values."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from expressions(v, k)
+    elif isinstance(value, list):
+        for v in value:
+            yield from expressions(v)
+    elif isinstance(value, str):
+        found = EXPRESSION.findall(value)
+        yield from found
+        if key == "if" and not found:
+            yield value
+
+
+def secret_names(value):
+    """The secret names a workflow fragment reads, upper-cased.
+
+    Raises ValueError for a read whose name the test cannot see
+    (`secrets[expr]`, `toJSON(secrets)`), so it cannot slip past the check.
+    """
+    names = set()
+    for expr in expressions(value):
+        for m in SECRETS_USE.finditer(expr):
+            if m.group(0).startswith("'"):
+                continue
+            name = m.group(1) or m.group(2)
+            if not name:
+                raise ValueError(f"secrets read without a literal name: {expr.strip()!r}")
+            names.add(name.replace("''", "'").upper())
+    return names
+
+
+def main_only_envs(names):
+    """The main-only environments whose secrets are among `names`."""
+    return {env for env, pattern in MAIN_ONLY_SECRETS.items() if any(pattern.fullmatch(n) for n in names)}
+
+
+def environment_name(job):
+    env = job.get("environment")
+    return str(env.get("name") if isinstance(env, dict) else env or "").lower() or None
+
+
+def check_main_only_secrets(workflows):
+    """(readers, gated, problems) for the workflows in a directory.
+
+    readers: (file, job) -> declared environment, for each job that reads a
+    main-only secret. gated: the same for each job that names a main-only
+    environment. problems: what breaks the rule, one line each.
+    """
+    readers, gated, problems = {}, {}, []
+    for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+        doc = yaml.safe_load(path.read_text())
+        # Outside a job (workflow-level `env`, for one) no environment applies.
+        outside = {str(key): value for key, value in doc.items() if key != "jobs"}
+        try:
+            if main_only_envs(secret_names(outside)):
+                problems.append(f"{path.name}: a main-only secret outside a job")
+        except ValueError as e:
+            problems.append(f"{path.name}: {e}")
+        for name, job in (doc.get("jobs") or {}).items():
+            where = f"{path.name} {name}"
+            if job.get("secrets") == "inherit":
+                problems.append(f"{where}: `secrets: inherit` hands over every secret; name them")
+            declared = job.get("environment")
+            if environment_name(job) in MAIN_ONLY_SECRETS:
+                gated[(path.name, name)] = declared
+            try:
+                envs = main_only_envs(secret_names(job))
+            except ValueError as e:
+                problems.append(f"{where}: {e}")
+                continue
+            if not envs:
+                continue
+            readers[(path.name, name)] = declared
+            # A job has one environment, so it reads the secrets of one,
+            # named as a plain string.
+            if len(envs) > 1 or declared not in envs:
+                problems.append(f"{where}: reads secrets of {sorted(envs)}, declares environment {declared!r}")
+    return readers, gated, problems
 
 
 def test_every_job_that_reads_a_main_only_secret_declares_its_environment():
-    seen = {}
-    for path in sorted((GITHUB / "workflows").glob("*.yml")):
-        doc = yaml.safe_load(path.read_text())
-        # Outside a job (workflow-level `env`, for one) no environment applies.
-        outside = {key: value for key, value in doc.items() if key != "jobs"}
-        assert not main_only_secrets(outside), f"{path.name}: a main-only secret outside a job"
-        for name, job in doc.get("jobs", {}).items():
-            envs = main_only_secrets(job)
-            if not envs:
-                continue
-            # A job has one environment, so it reads the secrets of one.
-            assert list(envs) == [job.get("environment")], (
-                f"{path.name} {name}: reads {envs}, declares environment {job.get('environment')!r}"
-            )
-            seen[(path.name, name)] = job["environment"]
-    assert seen == MAIN_ONLY_JOBS
+    readers, gated, problems = check_main_only_secrets(GITHUB / "workflows")
+    assert problems == []
+    assert readers == MAIN_ONLY_JOBS
+    # No other job names these environments.
+    assert gated == MAIN_ONLY_JOBS
+
+
+def write_workflow(directory, filename, job, **top):
+    directory.mkdir(exist_ok=True)
+    doc = {"name": "w", "on": "workflow_dispatch", **top, "jobs": {"j": {"runs-on": "ubuntu-latest", **job}}}
+    (directory / filename).write_text(yaml.safe_dump(doc))
+    return directory
+
+
+@pytest.mark.parametrize("filename", ["w.yml", "w.yaml"])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "${{ secrets.OPENAI_API_KEY }}",
+        "${{ secrets['OPENAI_API_KEY'] }}",
+        "${{ SECRETS.openai_api_key }}",
+        "${{ secrets [ 'Openai_Api_Key' ] }}",
+    ],
+)
+def test_a_job_that_reads_a_provider_key_without_its_environment_is_caught(tmp_path, filename, reference):
+    job = {"steps": [{"run": "true", "env": {"KEY": reference}}]}
+    directory = write_workflow(tmp_path / "workflows", filename, job)
+    readers, _, problems = check_main_only_secrets(directory)
+    assert readers == {(filename, "j"): None}
+    assert problems == [f"{filename} j: reads secrets of ['provider-api-keys'], declares environment None"]
+    # In its environment, the same job passes.
+    write_workflow(directory, filename, {**job, "environment": "provider-api-keys"})
+    assert check_main_only_secrets(directory)[2] == []
+
+
+def test_a_job_that_reads_the_slack_token_in_the_provider_environment_is_caught(tmp_path):
+    job = {"environment": "provider-api-keys", "steps": [{"uses": "x/y@v1", "with": {"token": "${{ secrets.SLACK_BOT_TOKEN }}"}}]}
+    _, _, problems = check_main_only_secrets(write_workflow(tmp_path / "workflows", "w.yml", job))
+    assert problems == ["w.yml j: reads secrets of ['slack-bot'], declares environment 'provider-api-keys'"]
+
+
+def test_secret_names_in_plain_text_or_string_literals_are_not_reads(tmp_path):
+    job = {"steps": [{"run": "echo secrets.OPENAI_API_KEY", "env": {"X": "${{ format('secrets.OPENAI_API_KEY') }}"}}]}
+    readers, gated, problems = check_main_only_secrets(write_workflow(tmp_path / "workflows", "w.yml", job))
+    assert (readers, gated, problems) == ({}, {}, [])
+
+
+def test_a_main_only_secret_outside_a_job_is_caught(tmp_path):
+    directory = write_workflow(tmp_path / "workflows", "w.yml", {"steps": [{"run": "true"}]}, env={"K": "${{ secrets.OPENAI_API_KEY }}"})
+    assert check_main_only_secrets(directory)[2] == ["w.yml: a main-only secret outside a job"]
+
+
+@pytest.mark.parametrize("expression", ["${{ toJSON(secrets) }}", "${{ secrets[format('{0}_API_KEY', 'OPENAI')] }}"])
+def test_a_secrets_read_without_a_literal_name_is_refused(tmp_path, expression):
+    job = {"steps": [{"run": "true", "env": {"ALL": expression}}]}
+    [problem] = check_main_only_secrets(write_workflow(tmp_path / "workflows", "w.yml", job))[2]
+    assert problem.startswith("w.yml j: secrets read without a literal name:")
+
+
+def test_secrets_inherit_is_refused(tmp_path):
+    job = {"uses": "./.github/workflows/other.yml", "secrets": "inherit"}
+    directory = write_workflow(tmp_path / "workflows", "w.yml", job)
+    assert check_main_only_secrets(directory)[2] == ["w.yml j: `secrets: inherit` hands over every secret; name them"]
+
+
+@pytest.mark.parametrize("environment", ["slack-bot", "Slack-Bot", {"name": "slack-bot"}])
+def test_a_job_that_names_a_main_only_environment_is_seen(tmp_path, environment):
+    job = {"environment": environment, "steps": [{"run": "true"}]}
+    _, gated, _ = check_main_only_secrets(write_workflow(tmp_path / "workflows", "w.yml", job))
+    assert gated == {("w.yml", "j"): environment}

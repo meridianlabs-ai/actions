@@ -238,16 +238,18 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   attempt took.
 - The provider API keys are secrets of the `provider-api-keys`
   environment, and the Slack bot token and channel IDs are secrets of the
-  `slack-bot` environment. Only `main` may use either environment, and
-  neither set is a repository or organization secret, so a run on any other
+  `slack-bot` environment. Where only `main` may use either environment
+  and neither set is also a repository or organization secret (all
+  repository settings), a run on any other
   branch cannot read them, whatever workflow that branch carries: GitHub
-  fails a job that names either environment there before it starts. Every
+  blocks a job that names either environment there. Every
   job here that references one of these secrets declares the environment
   that holds it (`tests/test_repository.py`). The jobs that run third-party
   code with the keys, `slow-tests` and `nightly-tests`, are in the
-  environment without the Slack token. The branch policies and where the
-  secrets live are repository settings, so a repository admin can widen
-  them.
+  environment without the Slack token; the Slack jobs pass the token to the
+  pinned `slackapi/slack-github-action` and hold no provider key. A
+  repository admin can widen the branch policies or add the secrets back
+  at repository level.
 - The docs link check declares a read-only job token, persists no
   credential into its checkout and uses no Actions cache. Its `check` job,
   which runs lychee over pages fetched from the live docs sites, holds only

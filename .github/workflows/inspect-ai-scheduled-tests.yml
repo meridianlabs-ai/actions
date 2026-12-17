@@ -44,8 +44,9 @@
 #
 # The provider keys are secrets of the `provider-api-keys` environment and
 # the Slack token and channel of the `slack-bot` environment, which only
-# `main` may use. slow-tests, report and test-slack-access declare them, so
-# on any other branch GitHub fails those jobs before they start.
+# `main` may use. slow-tests, report and test-slack-access declare them. On
+# another branch the inputs and the commit check still decide which jobs
+# run, and GitHub blocks any of those three that would run.
 #
 # tests/test_scheduled_workflows.py checks the permissions, checkout and
 # cache contract and runs the scripts below.
@@ -56,9 +57,10 @@ name: Inspect AI Scheduled Tests
     # Every 2 hours; check-commit skips the tests if inspect_ai main has no commit since the last successful run
     - cron: "0 */2 * * *"
   # A push to main that changes this workflow file runs the suite at once,
-  # rather than at the next schedule. Only main gets the keys, so a push to
-  # another branch runs nothing. A dispatch on another branch runs
-  # check-commit and static-analysis, and the jobs that need the secrets fail.
+  # rather than at the next schedule. Only main may use the secrets'
+  # environments, so a push to another branch runs nothing. On a dispatch
+  # there, the inputs and the commit check still decide which jobs run, and
+  # GitHub blocks any that needs those environments.
   push:
     branches:
       - main

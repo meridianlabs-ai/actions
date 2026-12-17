@@ -28,9 +28,9 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
 
 Only runs on `main` get the provider keys and the Slack token: they are
 secrets of the `provider-api-keys` and `slack-bot` environments, which only
-`main` may use. A dispatch on another branch runs `check-commit` and
-`static-analysis`, and GitHub fails `slow-tests`, `report` and
-`test-slack-access` before they start.
+`main` may use. On other branches, the inputs and the commit check still
+decide which jobs run. GitHub blocks any of `slow-tests`, `report` and
+`test-slack-access` that would run.
 
 A run can skip the tests when its commit was already tested. The workflow
 file is the source for the exact skip, report and artifact conditions.
