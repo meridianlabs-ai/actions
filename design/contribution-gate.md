@@ -49,7 +49,8 @@ found by scanning.
 `policy/CONTRIBUTING.md` gains, from inspect_ai's CONTRIBUTING.md:
 
 - The gate's behavior: a PR with no accepted issue is closed automatically
-  with a comment, and reopening it after the issue is accepted passes. The
+  with a comment. Reopen once a linked issue is accepted and no linked issue
+  is deferred or maintainer-only. The gate will check the PR again. The
   words "may be closed" go.
 - The draft rule (don't open a draft before the issue is accepted) and the
   stale rule (60 days, then 7).
@@ -113,10 +114,15 @@ What differs from inspect_ai's copy:
   those PRs alone; a maintainer handles them. A PR retargeted to the
   default branch is gated then.
 - **A dry run writes one thing.** It applies `gate-dry-run` to a PR it
-  would close. In both modes the gate reads the PR again before each write,
-  including between its comment and the close, and leaves it alone if it
-  was closed, made a draft, pushed to, edited, retargeted or endorsed since
-  the run began.
+  would close.
+- **The gate decides again before every write**, in both modes, including
+  between its comment and the close. It fetches the linked issues and their
+  labels afresh, in the repository and in any named one, and reads the PR
+  again. It writes nothing if the verdict is no longer the same (a
+  maintainer accepted the issue meanwhile, which starts no run of its own),
+  if the recheck is incomplete, or if the PR was closed, made a draft,
+  pushed to, edited, retargeted or endorsed, or no longer targets the
+  default branch.
 - **Settings are inputs.** `dry-run`, `policy-start` (the date the rule
   starts in that repository, checked to be a real UTC date and time),
   `docs-globs` (which files count as docs for
@@ -184,7 +190,7 @@ here by hand.
 
 A composite action around `actions/stale` with inspect_ai's settings: PRs
 only, never issues; drafts exempt; warn at 60 days, close 7 days later. The
-one input is `start-date`, so PRs opened before the rule are left to be
+one input is `start-date`, so PRs opened at or before it are left to be
 handled by hand. The action stops unless it is a real UTC date and time,
 because `actions/stale` reads an empty one as no cutoff. The caller runs it
 daily.
@@ -228,6 +234,11 @@ Two conditions on those PRs:
   holds every addition from that repository's trial, or adds them to the
   repository's own `.github/qualified.yml`. Changing `dry-run` alone could
   close that contributor's PR on their next push.
+- **Every caller's pin keeps moving.** Later additions to the shared list
+  reach a repository only through its pin. Fifteen of the sixteen
+  repositories have weekly Dependabot updates for GitHub Actions;
+  inspect-skills has no Dependabot configuration, so its first rollout PR
+  adds one (`github-actions`, weekly).
 
 - **First:** inspect_petri, inspect_scout, ts-mono, inspect_swe,
   inspect_flow, inspect_ranges, petri_bloom, inspect_harbor.
