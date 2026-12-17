@@ -113,8 +113,8 @@ defines the claim only for jobs that call a reusable workflow, which
 neither job does; that GitHub sets it to the job's own workflow file and
 ref, as above, is observed, not documented. Minting fails closed whenever
 the running workflow file differs from the trusted path, so renaming or
-moving either file changes its trust first, and a run of the old path
-fails until the rename lands.
+moving either file changes its trust first. After the move, start a
+fresh run: a re-run that uses the old workflow path still fails.
 
 ### The minting script
 
@@ -248,26 +248,29 @@ action change with the code, as listed in rollout step 2.
   (decision: Ransom, 2026-12-17, from the PR review), in this order:
   1. **Name.** The owners choose the new environment name and, before
      aws-config creates any trust for it, confirm that no affected
-     revision, a revision of `main` from before the fix, can select it on
-     a run or a re-run (a re-run keeps its original commit). GitHub allows
+     revision, any revision without the fix, can select it on a run or a
+     re-run (a re-run keeps its original commit). GitHub allows
      expressions in an environment name, so both jobs keep a literal
-     name. The exclusion must hold until the rename lands; if the owners
-     cannot establish it, they stop before provisioning.
+     name. The exclusion must hold for as long as the replacement role
+     trusts that environment; if the owners cannot establish it, they
+     stop before provisioning.
   2. **Provision.** As in rollout step 1, but with no rollback key: the
      new App key is imported into the new KMS key and its fingerprint
      verified, the new role's trust pins `sub` to the new name, the new
      key's policy names only the new role, and the new environment admits
      only `main` and holds the App ID and the two ARN variables.
-  3. **Rename.** The commit on `main` that first names the new
-     environment carries the fix to the workflow and the scripts it
-     checks out, or comes after it: both jobs run hourly and on dispatch
-     at the latest commit of `main`, so a rename landing before the fix
-     would let an affected revision sign. The rename updates every
+  3. **Rename.** The first revision of `main` that names the new
+     environment contains the fix to the workflow and the scripts it
+     checks out, even if the fix landed earlier: both jobs run hourly and
+     on dispatch at the latest commit of `main`, so a revision naming the
+     new environment without the fix would let affected code sign. The rename updates every
      reference to the environment in the workflow, its tests and the
      repository's documentation, this design included.
   4. **Resume.** The owners lift the installation's suspension, never
-     less than one hour after containment deleted the last key the App
-     held before the temporary key was generated, and a dispatch on
+     less than one hour after the last deletion of an App key that could
+     have signed: containment's deletion of the keys the App held before
+     the temporary key was generated, or the deletion of an abandoned
+     restore's replacement key, which may have minted tokens. A dispatch on
      `main` must mint and succeed as in rollout step 2. Then the old
      role, the old environment and the temporary App key are deleted, so
      the App holds one key, as after rollout step 3. The old KMS key stays
@@ -275,8 +278,9 @@ action change with the code, as listed in rollout step 2.
 
   If restoring is abandoned at any point, the replacement KMS key is
   disabled, the replacement App key is deleted (the temporary key keeps
-  the App's one required key), and the installation stays suspended or
-  is suspended again.
+  the App's one required key), every recoverable copy of it and its
+  import files is destroyed, and the installation stays suspended or is
+  suspended again.
 - **What outlives a cutoff.** Disabling the KMS key stops new signatures,
   but not what was already issued. An App JWT already signed stays valid
   until its own `exp`, which GitHub accepts at most ten minutes ahead
