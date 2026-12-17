@@ -27,7 +27,6 @@ Run with `python3 -m pytest` from the repo root (needs pytest and PyYAML;
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -49,8 +48,16 @@ MAIN_ONLY_TEXT = {
     "provider-api-keys": re.compile(r"_api_key", re.I),
     "slack-bot": re.compile(r"slack_bot_token|slack_channel_id", re.I),
 }
-# Reads of the secrets context that a text match cannot see.
-REFUSED_TEXT = re.compile(r"tojson\(\s*secrets\s*\)|secrets\s*\[\s*(?!')|secrets\W+inherit", re.I)
+# Reads of the secrets context that a text match cannot see: the whole
+# context serialized (spaces and grouping allowed), an index that is not one
+# complete quoted name, the object filter, and `secrets: inherit`.
+REFUSED_TEXT = re.compile(
+    r"tojson[\s(]*secrets\s*\)"
+    r"|secrets\s*\[(?!\s*'[^']*'\s*\])"
+    r"|secrets\s*\.\s*\*"
+    r"|secrets\W+inherit",
+    re.I,
+)
 # Every job that reads one of them, and the environment it declares.
 MAIN_ONLY_JOBS = {
     ("docs-link-check.yml", "report"): "slack-bot",
@@ -113,6 +120,15 @@ def test_dependabot_skips_self_pins_and_groups_every_other_action():
     assert actions["groups"]["github-actions"] == {"patterns": ["*"]}
 
 
+def as_text(value):
+    """A workflow fragment's keys and values as text, line breaks and tabs kept."""
+    if isinstance(value, dict):
+        return "\n".join(f"{key}\n{as_text(item)}" for key, item in value.items())
+    if isinstance(value, list):
+        return "\n".join(as_text(item) for item in value)
+    return str(value)
+
+
 def check_main_only_secrets(workflows, table):
     """What breaks the main-only rule in the workflows of a directory, one line each.
 
@@ -123,11 +139,15 @@ def check_main_only_secrets(workflows, table):
         # BaseLoader keeps every key a string, so job ids such as `on` and
         # `yes` stay distinct jobs rather than one boolean key.
         doc = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-        outside = json.dumps({key: value for key, value in doc.items() if key != "jobs"})
+        # Outside the jobs (workflow-level `env`, for one) no environment
+        # applies, and the jobs inherit those values.
+        outside = as_text({key: value for key, value in doc.items() if key != "jobs"})
         if any(pattern.search(outside) for pattern in MAIN_ONLY_TEXT.values()):
             problems.append(f"{path.name}: a main-only secret outside a job")
+        if REFUSED_TEXT.search(outside):
+            problems.append(f"{path.name}: reads secrets outside a job in a way the check cannot see")
         for name, job in (doc.get("jobs") or {}).items():
-            key, where, text = (path.name, name), f"{path.name} {name}", json.dumps(job)
+            key, where, text = (path.name, name), f"{path.name} {name}", as_text(job)
             if REFUSED_TEXT.search(text):
                 problems.append(f"{where}: reads secrets in a way the check cannot see; name each one")
             declared = job.get("environment")
@@ -151,10 +171,10 @@ def test_every_job_that_reads_a_main_only_secret_declares_its_environment():
     assert check_main_only_secrets(GITHUB / "workflows", MAIN_ONLY_JOBS) == []
 
 
-def write_workflow(tmp_path, filename, jobs):
+def write_workflow(tmp_path, filename, jobs, top=""):
     directory = tmp_path / "workflows"
     directory.mkdir(exist_ok=True)
-    (directory / filename).write_text("name: w\non: workflow_dispatch\njobs:\n" + jobs)
+    (directory / filename).write_text("name: w\non: workflow_dispatch\n" + top + "jobs:\n" + jobs)
     return directory
 
 
@@ -173,17 +193,38 @@ def test_a_reader_without_its_environment_is_caught(tmp_path, filename):
 
 def test_a_reader_in_the_wrong_environment_is_caught(tmp_path):
     jobs = "  j:\n    runs-on: ubuntu-latest\n    environment: provider-api-keys\n    steps:\n      - uses: x/y@v1\n        with:\n          token: ${{ secrets.SLACK_BOT_TOKEN }}\n"
-    problems = check_main_only_secrets(write_workflow(tmp_path, "w.yml", jobs), {("w.yml", "j"): "provider-api-keys"})
-    assert problems == ["w.yml j: reads ['slack-bot'], table says 'provider-api-keys', declares 'provider-api-keys'"]
+    problems = check_main_only_secrets(write_workflow(tmp_path, "w.yml", jobs), {("w.yml", "j"): "slack-bot"})
+    assert problems == ["w.yml j: reads ['slack-bot'], table says 'slack-bot', declares 'provider-api-keys'"]
 
 
-@pytest.mark.parametrize(
-    "line",
-    ["      - run: echo '${{ toJSON(secrets) }}'\n", "      - run: echo '${{ secrets[inputs.name] }}'\n", "    secrets: inherit\n"],
-)
-def test_a_read_the_text_match_cannot_see_is_refused(tmp_path, line):
-    job = "  j:\n    runs-on: ubuntu-latest\n" + ("    steps:\n" + line if line.startswith("      ") else line)
-    assert check_main_only_secrets(write_workflow(tmp_path, "w.yml", job), {}) == [
+# Each form as a block-scalar value: the whole context serialized with
+# spaces, grouping and line breaks; an index whose quoted first operand is not
+# the whole index; the object filter.
+REFUSED_VALUES = [
+    "toJSON (\n  ( secrets )\n)",
+    "secrets['A' || inputs.name]",
+    "secrets.*",
+]
+
+
+@pytest.mark.parametrize("value", REFUSED_VALUES)
+@pytest.mark.parametrize("scope", ["job", "workflow"])
+def test_a_read_the_text_match_cannot_see_is_refused(tmp_path, value, scope):
+    block = "|\n" + "".join(f"{{indent}}{line}\n" for line in f"${{{{ {value} }}}}".splitlines())
+    if scope == "job":
+        jobs = "  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"$V\"\n        env:\n          V: " + block.format(indent="            ")
+        expected = "w.yml j: reads secrets in a way the check cannot see; name each one"
+        directory = write_workflow(tmp_path, "w.yml", jobs)
+    else:
+        top = "env:\n  V: " + block.format(indent="    ")
+        expected = "w.yml: reads secrets outside a job in a way the check cannot see"
+        directory = write_workflow(tmp_path, "w.yml", "  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: 'true'\n", top)
+    assert check_main_only_secrets(directory, {}) == [expected]
+
+
+def test_secrets_inherit_is_refused(tmp_path):
+    jobs = "  j:\n    uses: ./.github/workflows/other.yml\n    secrets: inherit\n"
+    assert check_main_only_secrets(write_workflow(tmp_path, "w.yml", jobs), {}) == [
         "w.yml j: reads secrets in a way the check cannot see; name each one"
     ]
 
