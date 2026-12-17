@@ -319,6 +319,14 @@ longer depends on the event's payload at all. It is separate from this
 design so that the first version can be tried in dry run as it is, and it
 lands before any repository sets `dry-run: "false"`.
 
+The daily run can find PRs the trial never labelled: one that passed when
+it was opened and whose issue then lost `accepted` starts no run and
+carries no label. So the daily run is itself tried first. Each repository
+has one successful daily run in dry run, and the list it labels is read,
+before the PR that enables closing is merged; anyone that review adds to a
+qualified list is in the enabling PR, like the additions from the trial
+week.
+
 ## Not in this design
 
 - **inspect_ai.** It keeps its own gate. Two copies drift: inspect_ai added
