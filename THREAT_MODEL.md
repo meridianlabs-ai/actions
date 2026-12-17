@@ -140,12 +140,16 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `release-please--branches--<branch>` branch (the check `publish-tag` uses
   for its commit). The pinned Release Please action has no input that names
   the pull requests to release, so a release it creates anyway is checked
-  after it runs: it is handed on only when it is the App's, its tag is a
-  plain release tag that points at the release's commit (GitHub keeps a tag
-  that already exists), and that commit is the merge commit of such a pull
-  request. Otherwise the job withholds `release_created`, `tag_name` and the
-  approval ping. The tag is read from the API, so no step's environment
-  holds it before that check. The outputs gate only the callers' jobs that
+  after it runs: it is handed on only when it is the run's one release, of
+  the root package, published, immutable and the App's, its tag is a plain
+  release tag that points at the release's commit (GitHub keeps a tag that
+  already exists), and that commit is the merge commit of the release PR
+  Release Please names, which must be such a pull request. Otherwise the job
+  withholds `release_created`, `tag_name`, the Python workflow's `html_url`
+  and `body`, and the approval ping. The tag is read from the API, so no
+  step's environment holds it before that check, and the check never prints
+  a rejected tag; Release Please's own messages and step debug logs, which
+  run before it, are outside that. The outputs gate only the callers' jobs that
   read them: a caller workflow that publishes on the `release` event rather
   than from these outputs is outside that gate until it moves to them. The
   release PR was reviewed only as far as the target branch's rules require
@@ -290,12 +294,15 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   merged pull request into the target branch labelled `autorelease: pending`
   was opened by the Release Please App from this repository's release
   branch. They output `release_created` and `tag_name` for a release Release
-  Please creates only when the release is the App's, its tag is a plain
+  Please creates only when it is the run's one release, of the root package,
+  published, immutable and the App's, its tag is a plain
   release tag (an optional component prefix that starts with a letter and
   holds no period, an optional `v` and `X.Y.Z`, in letters, digits, periods
   and hyphens only) that points at the release's commit, and that commit is
-  the merge commit of such a pull request. The Python workflow's approval
-  ping names only that checked tag, and no check prints a tag that failed it.
+  the merge commit of the release PR Release Please names, which must be
+  such a pull request. The Python workflow's `html_url` and `body` are empty
+  otherwise, its approval ping names only that checked tag, and the check
+  never prints a rejected tag.
   A caller that publishes on the `release` event rather than from these
   outputs is not covered by the second check.
 - The VS Code release workflow's `build` job, which runs the calling repo's

@@ -222,10 +222,14 @@ jobs:
       # `autorelease: pending`, whoever opened it. Fail before it runs unless
       # its config has one root package and the default label, and each such
       # PR is a release PR the Release Please App opened from this
-      # repository's release-please branch for the target branch.
+      # repository's release-please branch for the target branch. An empty
+      # ref makes actions/checkout fetch the default branch, so the step first
+      # requires the checks' checkout to be the workflow's own commit; the
+      # later steps that source them run only after this one passed.
       - name: Pending release PRs
         id: release-prs
         env:
+          CHECKS_SHA: ${{ job.workflow_sha }}
           CONFIG_FILE: ${{ inputs.config-file }}
           RELEASE_BRANCH: ${{ steps.branch.outputs.name }}
           RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
@@ -234,6 +238,11 @@ jobs:
           # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
           LC_ALL: C
         run: |
+          head="$(git -C _meridian_release_checks rev-parse HEAD)"
+          if [ -z "$CHECKS_SHA" ] || [ "$head" != "$CHECKS_SHA" ]; then
+            echo "::error::checked out $head, not the workflow commit '$CHECKS_SHA'"
+            exit 1
+          fi
           . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
           check_pending_release_prs
 
@@ -357,18 +366,23 @@ jobs:
                   sys.exit(1)
           PY
 
-      # The release this run created, if any. Its tag and commit are read from
-      # the API by the check, not from Release Please's outputs, so a tag
-      # reaches no step's environment before it passes: the release must be
-      # the App's, its tag a plain release tag (nothing Slack mrkdwn reads)
-      # that points at the release's commit, and that commit the merge commit
-      # of a release PR. The job's release_created and tag_name outputs come
-      # from this step. Its errors never print the tag.
+      # The releases this run created, if any. Release Please picks the PRs
+      # it releases itself, so this checks what it created: one release, of
+      # the root package. Its tag and commit are read from the API by the
+      # check, not from Release Please's outputs, so a tag reaches no step's
+      # environment before it passes: the release must be published,
+      # immutable and the App's, its tag a plain release tag (nothing Slack
+      # mrkdwn reads) that points at the release's commit, and that commit the
+      # merge commit of the release PR Release Please released. The job's
+      # release_created and tag_name outputs come from this step. The check
+      # never prints a rejected tag.
       - name: Created release
         id: created
-        if: ${{ steps.release.outputs.release_created == 'true' }}
+        if: ${{ steps.release.outputs.releases_created == 'true' }}
         env:
+          PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
           RELEASE_ID: ${{ steps.release.outputs.id }}
+          RELEASE_PR: ${{ steps.release.outputs.prNumber }}
           RELEASE_BRANCH: ${{ steps.branch.outputs.name }}
           RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
           GH_TOKEN: ${{ github.token }}

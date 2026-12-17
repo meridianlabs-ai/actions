@@ -1261,7 +1261,8 @@ REPO = "meridianlabs-ai/inspect_vscode"
 FAKE_GH = f'''#!{sys.executable}
 """Stand-in for gh in the Existing release tag and Release commit steps. It serves the JSON of their API reads from
 $FAKE_API (a JSON object keyed by path under repos/$GH_REPO/) and applies the step's --jq filter with
-jq. On a path it doesn't hold it fails like gh: the error JSON on stdout and a non-zero exit. Each call is logged to $FAKE_GH_LOG."""
+jq. A body {{"FAIL_AFTER": body}} prints body and then fails. On a path it doesn't hold it fails like gh: the error JSON on
+stdout and a non-zero exit. Each call is logged to $FAKE_GH_LOG."""
 import json, os, subprocess, sys
 
 args = sys.argv[1:]
@@ -1274,7 +1275,9 @@ body = json.loads(os.environ["FAKE_API"]).get(args[1][len(repo):])
 if body is None:
     print(json.dumps({{"message": "Not Found", "status": "404"}}))
     sys.exit("gh: Not Found (HTTP 404)")
-sys.exit(subprocess.run(["jq", "-r", args[3]], input=json.dumps(body), text=True).returncode)
+fail_after = isinstance(body, dict) and "FAIL_AFTER" in body
+returncode = subprocess.run(["jq", "-r", args[3]], input=json.dumps(body["FAIL_AFTER"] if fail_after else body), text=True).returncode
+sys.exit("gh: Bad Gateway (HTTP 502)" if fail_after else returncode)
 '''
 
 
@@ -1631,8 +1634,11 @@ def test_publish_tag_accepts_the_release_pr_among_others_for_the_commit(tmp_path
     assert run.result.returncode == 0, run.result.stdout + run.result.stderr
 
 
-def test_a_failed_pull_request_lookup_is_refused(tmp_path):
+@pytest.mark.parametrize("fails_after_printing", [False, True], ids=["nothing-printed", "release-pr-printed"])
+def test_a_failed_pull_request_lookup_is_refused(tmp_path, fails_after_printing):
     paths = {k: v for k, v in api().items() if "/pulls" not in k}
+    if fails_after_printing:
+        paths[f"commits/{TAG_SHA}/pulls?per_page=100"] = {"FAIL_AFTER": [release_pr()]}
     refused(run_existing(tmp_path, TAG, paths), f"publish-tag '{TAG}' points at {TAG_SHA}, which is not the merge commit of a Release Please PR into {BRANCH}")
 
 
