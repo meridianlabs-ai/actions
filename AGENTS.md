@@ -29,6 +29,7 @@ where the script calls them (`tests/test_scheduled_workflows.py`,
 `tests/test_build_python_dist_workflow.py` the shared build job's permissions and steps,
 `tests/test_dependabot_merge.py` the Dependabot merge job's script and workflow,
 `tests/test_inspect_ai_fork_sync.py` the fork sync's workflow and its push,
+`tests/test_pr_gate.py` the contribution gate's script and action,
 `tests/test_app_token_minting.py` that no workflow hardcodes the machine account's identity, and
 `tests/test_repository.py` checks that every App token step names its
 permissions and that `tests.yml` runs on every pull request).

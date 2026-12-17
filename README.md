@@ -52,14 +52,18 @@ description of these rules for all the Inspect repositories.
 
 ## Accepted-issue rule
 
-Shared labels for the accepted-issue rule, and the shared contribution policy
-text (accepted-issue and tests-run rules). Pin
-both actions by the full commit SHA with a version or branch comment;
-Dependabot bumps the pin. `tests/test_accepted_issue_rule.py` tests their
+Shared labels for the accepted-issue rule, the shared contribution policy
+text (accepted-issue, what-we-accept and tests-run rules), the gate that
+closes a pull request that breaks the rule, and the stale-PR closer.
+[design/contribution-gate.md](design/contribution-gate.md) has the design and
+the rollout. Pin
+the actions by the full commit SHA with a version or branch comment;
+Dependabot bumps the pin. `tests/test_accepted_issue_rule.py` and
+`tests/test_pr_gate.py` test their
 scripts. Caller examples are in each `action.yml` header comment.
 
-- **`labels.json`** — the labels of the rule (`accepted`, `deferred`), with
-  color and description.
+- **`labels.json`** — the labels of the rule (`accepted`, `deferred`,
+  `qualified`, `gate-dry-run`, `stale`), with color and description.
 - **`sync-labels/`** — composite action: create each label in `labels.json`
   in the calling repo, or update its color and description. It never deletes
   or renames a label. The job needs `issues: write`. Run it on a schedule, by
@@ -67,9 +71,26 @@ scripts. Caller examples are in each `action.yml` header comment.
 - **`policy/`** — the shared text of `CONTRIBUTING.md` and `AGENTS.md`. A
   repo's copy of the text sits between the `BEGIN` and `END` shared text
   markers in its own file. Change the text here, not in the repo.
+  `policy/ISSUE_TEMPLATE.md` is the issue template a repo copies to its
+  `.github/`; no check compares it.
 - **`policy-text-check/`** — composite action: a CI check that fails when the
   text between the markers in the repo's `CONTRIBUTING.md` or `AGENTS.md`
   differs from `policy/`, or when a file or its markers are missing.
+- **`pr-gate/`** — composite action: on `pull_request_target`, pass a pull
+  request whose author is an organization member, a collaborator or on the
+  qualified list, that carries the `qualified` label, that is a trivial docs
+  fix, or that closes an issue labeled `accepted`; comment on and close any
+  other, and any that closes a `deferred` issue. `dry-run` (the default)
+  only labels what it would close. `policy-start` is required: pull requests
+  opened before it are never touched. The calling workflow checks out its
+  base branch only and runs nothing from the pull request.
+- **`qualified.yml`** — the qualified list every caller of `pr-gate` shares,
+  as numeric account ids. A repo adds its own in `.github/qualified.yml`. A
+  change here reaches a caller when its pin moves; until then a maintainer
+  can apply the `qualified` label to a pull request.
+- **`stale-prs/`** — composite action: warn on a non-draft pull request
+  after 60 days without activity and close it 7 days later, for pull
+  requests opened on or after `start-date`. It never touches issues.
 
 ## Workflows
 

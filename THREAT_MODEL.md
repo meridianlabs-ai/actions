@@ -208,6 +208,22 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   actions, and vsce, ovsx and their locked dependencies. That code runs
   with the job's OIDC token, so where the App is installed it could obtain
   the App's token.
+- **A pull request the gate judges is untrusted, and the gate runs none of
+  it.** `pr-gate/` runs in a caller's `pull_request_target` workflow, so its
+  job token can write to the caller's pull requests and issues while the
+  pull request comes from anyone. The action executes only `pr_gate.py`
+  from the commit the caller pinned. The caller's workflow checks out its
+  base branch, never the pull request's head, and only to read
+  `.github/qualified.yml`. The script reads API metadata: the changed
+  files' names and line counts, labels, and the linked issues' labels and
+  repositories. The pull request's title and body never reach a shell, and
+  the author, number and dates arrive through `env:`. A label counts only
+  from the caller's own repository or one the caller names in
+  `accepted-issue-repos`, because whoever can label there can pass or close
+  a pull request here. What the gate can do with its token is comment,
+  label and close; it cannot merge or push. `qualified.yml` here is trusted
+  as `main` is: a change to it is a reviewed pull request, and reaches a
+  caller only when its pin moves.
 - **Upstream `main` is trusted.** The scheduled suites run upstream
   `inspect_ai` and `inspect_swe` code unpinned with the provider keys the
   tests need; Meridian maintains those repositories, so a compromise there

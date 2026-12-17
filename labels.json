@@ -8,5 +8,20 @@
     "name": "deferred",
     "color": "d93f0b",
     "description": "Potential for future prioritization"
+  },
+  {
+    "name": "qualified",
+    "color": "1D76DB",
+    "description": "PRs: author is qualified, or a maintainer vouches for this PR"
+  },
+  {
+    "name": "gate-dry-run",
+    "color": "FBCA04",
+    "description": "PRs: the gate would have closed this (dry run)"
+  },
+  {
+    "name": "stale",
+    "color": "C5DEF5",
+    "description": "PRs: inactive for 60 days; closed after 7 more"
   }
 ]

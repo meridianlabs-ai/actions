@@ -1,0 +1,53 @@
+name: Stale PRs
+description: >-
+  Warn on a non-draft pull request after 60 days without activity and close it
+  7 days later. Issues are never touched. See design/contribution-gate.md.
+
+# Usage (.github/workflows/pr-stale.yml in the calling repo):
+#   on:
+#     schedule:
+#       - cron: "17 4 * * *"
+#     workflow_dispatch:
+#   permissions: {}
+#   jobs:
+#     stale:
+#       runs-on: ubuntu-latest
+#       permissions:
+#         pull-requests: write
+#         issues: write
+#       steps:
+#         - uses: meridianlabs-ai/actions/stale-prs@<full commit SHA> # main
+#           with:
+#             start-date: "2027-01-05T00:00:00Z"
+
+inputs:
+  start-date:
+    description: >-
+      PRs created before this are never marked stale. ISO 8601 UTC: the day
+      the calling repo adopts the rule, so its older PRs are handled by hand.
+    required: true
+  github-token:
+    description: "Token with pull-requests: write and issues: write on the calling repo."
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+      with:
+        repo-token: ${{ inputs.github-token }}
+        days-before-issue-stale: -1
+        days-before-issue-close: -1
+        start-date: ${{ inputs.start-date }}
+        days-before-pr-stale: 60
+        days-before-pr-close: 7
+        stale-pr-label: stale
+        exempt-draft-pr: true
+        stale-pr-message: >-
+          This PR has been inactive for 60 days. It will be closed in 7 days
+          unless there's new activity — a comment or a push resets the clock.
+          If you're waiting on a review from us, say so and we'll take a look.
+        close-pr-message: >-
+          Closing due to inactivity per our contribution policy. If you pick it back up, comment here or open
+          a fresh PR referencing this one and we're happy to reopen.
+        operations-per-run: 200
