@@ -224,16 +224,14 @@ action change with the code, as listed in rollout step 2.
     revocation in force until those sessions would have expired.
     Disabling the KMS key as well stops every signature as soon as it
     takes effect, but never replaces suspending the trust.
-  - Retire every App key that may be exposed, at once and ahead of any
-    rollback: the KMS-backed key where misuse of the signing access is
-    suspected, and, while the rollout keeps one, the rollback key whose
-    environment secret the affected job could read, deleting that secret
-    too. GitHub requires an App to keep at least one key, so where none
-    would remain the owner first generates a temporary key and discards
-    its PEM unused, then deletes the affected key as soon as GitHub lists
-    the temporary key. GitHub then accepts no JWT signed with a retired
-    key. The temporary key is deleted on restoring (see "Restoring
-    signing").
+  - Retire every key the affected App holds, at once and ahead of any
+    rollback: the KMS-backed key and, while the rollout keeps one, the
+    rollback key, deleting its environment secret too. GitHub requires an
+    App to keep at least one key, so the owner first generates a
+    temporary key and discards its PEM unused, then deletes the App's
+    other keys as soon as GitHub lists it. GitHub then accepts no JWT
+    signed with a retired key, and no one can sign with the temporary
+    key. It is deleted on restoring (see "Restoring signing").
   - Have an owner of `meridianlabs-ai`, the organization both Apps are
     installed on, suspend each affected installation at once in the
     organization's GitHub settings, while responders revoke each exposed
@@ -245,13 +243,9 @@ action change with the code, as listed in rollout step 2.
 - **Restoring signing.** Trust, signing and the installation stay
   suspended until the owners decide to restore them (decision: Ransom,
   2026-12-16), and never before all of these hold:
-  - No unrevoked installation token that may have been exposed can still
-    be valid. A token lasts one hour from its creation, so the hold lasts
-    at least one hour after the last moment such a token could have been
-    minted: where signing was at risk, never earlier than the retirement
-    of the last affected App key, and longer wherever the owners cannot
-    rule out a later exchange. While they cannot bound that moment, the
-    hold stays.
+  - One hour has passed since the last of those keys was deleted. With
+    no key left that anyone can sign with, no new token can be issued,
+    and an installation token lasts one hour from its creation.
   - No run can sign with affected code. The cause is fixed on `main`, in
     the workflow and the scripts it checks out; no attempt of an affected
     revision is queued or running; and each earlier run of an affected
