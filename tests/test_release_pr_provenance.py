@@ -143,8 +143,8 @@ def names(kind: str) -> list[str]:
 
 
 def run_bash(script: str, *, cwd: Path, env: dict) -> subprocess.CompletedProcess:
-    # GitHub runs `run:` scripts with `bash --noprofile --norc -eo pipefail`.
-    return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=cwd, env={**os.environ, **env}, text=True, capture_output=True, check=False)
+    # A step that names no shell, as these don't, runs under `bash -e`: without pipefail.
+    return subprocess.run(["bash", "-e", "-c", script], cwd=cwd, env={**os.environ, **env}, text=True, capture_output=True, check=False)
 
 
 def read_outputs(path: Path) -> dict[str, str]:
@@ -467,8 +467,11 @@ def created_api(tag: str = "v0.7.2", *, author: str = APP, target: str = MERGE_S
     return api
 
 
-def run_created(tmp_path: Path, api: dict, *, kind: str = "python", release_id: str = RELEASE_ID, release_pr_number: str = str(RELEASE_PR), paths_released: str = '["."]', branch: str = BRANCH) -> Run:
-    """Run Created release and then, as the job would only if it passed, the Python approval ping with its tag output."""
+def run_created(tmp_path: Path, api: dict, *, kind: str = "python", release_id: str = RELEASE_ID, release_pr_number: str = str(RELEASE_PR), paths_released: str = '["."]', branch: str = BRANCH, od: str | None = None) -> Run:
+    """Run Created release and then, as the job would only if it passed, the Python approval ping with its tag output.
+
+    `od`, if given, is the body of a stand-in for od on PATH.
+    """
     env = {
         **workspace(tmp_path, api),
         "LC_ALL": step(kind, CREATED)["env"]["LC_ALL"],
@@ -477,6 +480,9 @@ def run_created(tmp_path: Path, api: dict, *, kind: str = "python", release_id: 
         "RELEASE_PR": release_pr_number,
         "RELEASE_BRANCH": branch,
     }
+    if od is not None:
+        (tmp_path / "bin" / "od").write_text(od)
+        (tmp_path / "bin" / "od").chmod(0o755)
     result = run_bash(step(kind, CREATED)["run"], cwd=tmp_path, env=env)
     ping = None
     if result.returncode == 0 and kind == "python":
@@ -492,6 +498,18 @@ def run_created(tmp_path: Path, api: dict, *, kind: str = "python", release_id: 
         ping = run_bash(step("python", NOTIFY)["run"], cwd=tmp_path, env=notify)
         assert ping.returncode == 0, ping.stdout + ping.stderr
     return collect(tmp_path, result, ping)
+
+
+def test_notes_holding_a_nul_are_refused(tmp_path):
+    run = run_created(tmp_path, created_api(body="before\u0000after"))
+    refused(run, f"the notes of release {RELEASE_ID} hold a NUL character, which a step output cannot carry")
+
+
+@pytest.mark.parametrize("od", ["#!/bin/sh\nexit 1\n", "#!/bin/sh\necho ' 0a 1b'\n", "#!/bin/sh\necho ' 0a 1b'\nexit 1\n"], ids=["fails", "short", "short-then-fails"])
+def test_a_failed_delimiter_read_writes_no_outputs(tmp_path, od):
+    # Without pipefail, a pipeline's last command decides its status; the delimiter must still be whole.
+    run = run_created(tmp_path, created_api(), od=od)
+    refused(run, f"could not make a delimiter for the notes of release {RELEASE_ID}")
 
 
 @pytest.mark.parametrize("notes", ["notes\n\n", "-n", "-e", "", "\n"], ids=["trailing-blank-lines", "dash-n", "dash-e", "empty", "one-line-break"])

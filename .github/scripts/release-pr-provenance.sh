@@ -171,11 +171,12 @@ check_created_release() {
     echo "::error::could not determine the release Release Please created"
     return 1
   fi
-  local release draft immutable author sha url notes tag tagged merged=0 delimiter
+  local release draft immutable author sha url notes tag tagged merged=0 random delimiter
   # The trailing | marks the end of the tag, so a tag that ends in a line
   # break is not shortened by the command substitution. The notes come in
-  # base64, so they hold no space or line break.
-  if ! release="$(gh_read api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.draft) \(.immutable) \(.author.login) \(.target_commitish) \(.html_url) \(.body // "" | @base64) \(.tag_name)|"')" \
+  # base64, so they hold no space or line break; notes holding a NUL, which
+  # a shell variable cannot carry, come as "-".
+  if ! release="$(gh_read api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.draft) \(.immutable) \(.author.login) \(.target_commitish) \(.html_url) \(.body // "" | if any(explode[]; . == 0) then "-" else @base64 end) \(.tag_name)|"')" \
       || [[ "$release" != *"|" ]]; then
     echo "::error::could not read release $RELEASE_ID"
     return 1
@@ -225,6 +226,10 @@ check_created_release() {
     echo "::error::release $RELEASE_ID is of $sha, which is not the merge commit of release PR #$RELEASE_PR into $RELEASE_BRANCH"
     return 1
   fi
+  if [ "$notes" = "-" ]; then
+    echo "::error::the notes of release $RELEASE_ID hold a NUL character, which a step output cannot carry"
+    return 1
+  fi
   # The x keeps the notes' trailing line breaks from the command substitution.
   if ! notes="$(base64 -d <<< "$notes" && echo x)"; then
     echo "::error::could not read the notes of release $RELEASE_ID"
@@ -232,7 +237,12 @@ check_created_release() {
   fi
   notes="${notes%x}"
   # The notes are any text, so they end at a random delimiter.
-  delimiter="EOF_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  random="$(od -An -N16 -tx1 /dev/urandom)" || random=""
+  delimiter="EOF_${random//[$' \n']/}"
+  if ! [[ "$delimiter" =~ ^EOF_[0-9a-f]{32}$ ]]; then
+    echo "::error::could not make a delimiter for the notes of release $RELEASE_ID"
+    return 1
+  fi
   {
     echo "release_created<<EOF"; echo "true"; echo "EOF"
     echo "tag_name<<EOF"; echo "$tag"; echo "EOF"

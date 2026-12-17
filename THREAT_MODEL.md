@@ -153,11 +153,13 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   rerunning the normal workflow will not return that release. For Python
   jobs that depend on these outputs, a maintainer publishes that version by
   hand; a separate workflow that publishes on the release event has its own
-  run to check first. For VS Code, the release workflow dispatched from the
-  default branch with `publish-tag` publishes it after the same checks. The tag is read from the API, so no
-  step's environment holds it before that check, and the check never prints
-  a rejected tag; Release Please's own messages and step debug logs, which
-  run before it, are outside that. The outputs gate only the callers' jobs that
+  run to check first. For VS Code, dispatch the release workflow from the
+  default branch with `publish-tag`. The existing-tag check described above
+  validates the supplied tag and requires a qualifying release PR for its
+  commit. On a normal run, the created-release check verifies the specific
+  PR Release Please reports. It reads the tag from the API before passing it
+  to later steps and never prints a rejected tag. Release Please's messages
+  and step debug logs are outside that guarantee. The outputs gate only the callers' jobs that
   read them: a caller workflow that publishes on the `release` event rather
   than from these outputs is outside that gate until it moves to them. The
   release PR was reviewed only as far as the target branch's rules require
