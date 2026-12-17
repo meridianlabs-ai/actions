@@ -73,9 +73,13 @@ trivial docs fix, or a linked issue is `accepted`. `good first issue` counts
 as `accepted`, as in inspect_ai, both for the repository's own issues and
 for those of a repository named in `accepted-issue-repos`: it is a label a
 maintainer applies to invite a fix, and the shared text says so. Qualified
-PRs pass; for all others, a linked `deferred` issue takes precedence over an
-accepted issue or a trivial docs fix. PRs opened before the repository's
-start date are never touched.
+PRs pass; for all others, a linked `deferred` issue, then a linked
+`maintainer-only` issue, takes precedence over an accepted issue or a
+trivial docs fix. `maintainer-only` is the veto inspect_ai added on
+2026-12-17 (inspect_ai#7240) for work the project wants but has reserved
+for a maintainer; it counts for the repository's own issues and for those of
+a named repository, and the shared text carries the rule. PRs opened before
+the repository's start date are never touched.
 
 What differs from inspect_ai's copy:
 
@@ -88,7 +92,20 @@ What differs from inspect_ai's copy:
   a public repository. The lookup fails closed: if it errors, the job fails
   and nothing is written. The organization's base permission is none, so a
   member with no access to a repository is not team there; they are on the
-  shared list or get the `qualified` label.
+  shared list or get the `qualified` label. The lookup uses the author's
+  login as it is now, not the one in the event, and stops the run if the
+  answer is for a different account id: a login can pass to someone else
+  after a rename.
+- **`qualified` is applied only by a maintainer.** inspect_ai's gate labels
+  every qualified-tier pass as a review-priority marker. Here the label
+  passes a PR by itself from then on, so a label the gate applied would
+  keep exempting an author whose access or listing had ended, which defeats
+  the live lookup. The gate never applies it. If a priority marker is
+  wanted later, it gets a label of its own that exempts nothing.
+- **A partial answer decides nothing.** If a PR links more issues, or an
+  issue carries more labels, than one page of 100, the run stops without
+  writing: an unread `accepted` or `deferred` could change the verdict
+  either way.
 - **Only the default branch is gated.** GitHub ignores closing keywords on
   a PR into any other branch, so `Fixes #NNN` on an accepted issue would
   look unlinked and a valid PR would be closed (contributors have targeted
@@ -96,10 +113,10 @@ What differs from inspect_ai's copy:
   those PRs alone; a maintainer handles them. A PR retargeted to the
   default branch is gated then.
 - **A dry run writes one thing.** It applies `gate-dry-run` to a PR it
-  would close, and does not apply `qualified` to a PR it passes: that label
-  passes a PR by itself from then on. In both modes the gate reads the PR
-  again before any write and leaves it alone if it was closed, made a draft,
-  pushed to, edited, retargeted or endorsed since the run began.
+  would close. In both modes the gate reads the PR again before each write,
+  including between its comment and the close, and leaves it alone if it
+  was closed, made a draft, pushed to, edited, retargeted or endorsed since
+  the run began.
 - **Settings are inputs.** `dry-run`, `policy-start` (the date the rule
   starts in that repository, checked to be a real UTC date and time),
   `docs-globs` (which files count as docs for
@@ -174,7 +191,8 @@ daily.
 
 ### Labels (`labels.json`)
 
-Adds `qualified`, `gate-dry-run` and `stale`, so `sync-labels` creates them.
+Adds `maintainer-only`, `qualified`, `gate-dry-run` and `stale`, so
+`sync-labels` creates them.
 
 ### Issues
 
@@ -195,11 +213,15 @@ among them is added to a qualified list. A second PR then sets
 
 Two conditions on those PRs:
 
-- **The trial week starts when the labels exist.** `sync-labels` reads
-  `labels.json` from its own pinned commit, so the first PR moves the
-  `sync-labels` pin as well as the policy check's, and the week is counted
-  from the day `gate-dry-run`, `qualified` and `stale` are confirmed to
-  exist in the repository.
+- **The trial is seven days in which the gate can judge PRs.**
+  `policy-start` is the day the first PR merges, never a later date: PRs
+  opened before it are exempt, so a trial that ended at `policy-start` would
+  have judged nothing. `sync-labels` reads `labels.json` from its own pinned
+  commit, so the first PR moves the `sync-labels` pin as well as the policy
+  check's. The seven days are counted from the latest of three moments: the
+  workflow running in dry run on the default branch, the labels
+  (`gate-dry-run`, `qualified`, `maintainer-only`, `stale`) confirmed to
+  exist in the repository, and `policy-start`.
 - **The enabling PR carries the additions.** A person added to the shared
   list reaches a repository only when its gate pin moves. The PR that sets
   `dry-run: "false"` therefore also moves the gate pin to a commit that
