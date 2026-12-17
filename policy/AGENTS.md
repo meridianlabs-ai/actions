@@ -17,11 +17,13 @@ Devin, and similar) preparing contributions. Human contributors: see
    the checks in "Filing issues" below, file an issue and stop; open the PR
    only after a maintainer accepts the issue.
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?
-   The project has decided not to prioritize it. Do not open a PR against it
-   (it will be closed). If you have new evidence or demand,
-   comment on the issue and stop. The same applies to an issue labeled
-   `maintainer-only`: the project wants the work but a maintainer will do it,
-   so do not open a PR against it.
+   The project has decided not to prioritize it. Do not open a PR against it.
+   If you have new evidence or demand, comment on the issue and stop. The same applies to an issue
+   labeled `maintainer-only`: the project wants the work but a maintainer
+   will do it, so do not open a PR against it. The gate passes PRs from
+   qualified contributors and PRs a maintainer labels `qualified`. For other
+   PRs, a linked `deferred` or `maintainer-only` issue overrides acceptance
+   and the trivial docs exception.
 3. **Duplicate check.** Search open PRs (and the linked issue's existing
    PRs) for work addressing the same problem. If a PR already exists, do not
    open a competing one — review it or comment there instead. If you believe

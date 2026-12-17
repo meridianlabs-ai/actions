@@ -38,9 +38,10 @@ Vetoes (checks 1-3 still pass — a human vouching for the PR outranks):
     of checks 4-5 — the project wants the work but has reserved it for a
     maintainer. `deferred` is checked first when an issue carries both.
 Otherwise: comment + close (DRY_RUN: apply the `gate-dry-run` label only).
-Before any write, in either mode, the gate reads the PR again and leaves it
-alone if it was closed, made a draft, pushed to, edited or retargeted since
-the run began.
+Before every write, in either mode, the gate decides again from fresh linked
+issues and labels and reads the PR again. It leaves the PR alone if the
+verdict is no longer the same (an issue was accepted meanwhile), or the PR
+was closed, made a draft, pushed to, edited or retargeted since the run began.
 The gate re-runs when a PR is pushed to or its description is edited, so a
 PR that passed can be closed later. The explanatory comment is posted on
 every close except a reopen that fails again, which is closed again without
@@ -472,16 +473,31 @@ def pr_changed(before: dict, after: dict) -> bool:
     )
 
 
-def still_as_decided(before: dict, repo: str, pr_number: int) -> bool:
-    """Read the PR again; False if this run's verdict no longer applies to it.
+def still_as_decided(
+    before: dict, verdict: Verdict, repo: str, pr_number: int, author_id: int
+) -> bool:
+    """Decide again; False if this run's verdict no longer applies to the PR.
 
-    Called before every write. A push, description edit or retarget during
-    this run starts a run of its own after this one, which decides; this run
-    may have mixed old and new inputs. The PR may also have been closed or
-    made a draft, and a maintainer may have applied `qualified`.
+    Called before every write. A maintainer may have accepted the linked
+    issue, in this repository or a named one, or applied `qualified`, since
+    the run decided; then the reason to close no longer holds. A push,
+    description edit or retarget during this run starts a run of its own
+    after this one, which decides; this run may have mixed old and new
+    inputs. The PR may also have been closed or made a draft. A recheck that
+    cannot be completed raises, and nothing more is written.
     """
+    now = decide(fetch_ctx(repo, pr_number, before["user"]["login"], author_id))
+    if now != verdict:
+        print(
+            f"now {now.verdict} ({now.tier}), not what this run decided — leaving it alone"
+        )
+        return False
     after = live_pr(repo, pr_number)
-    if pr_changed(before, after) or not is_open_and_ready(after):
+    if (
+        pr_changed(before, after)
+        or not is_open_and_ready(after)
+        or not targets_default_branch(after)
+    ):
         print("PR changed, closed or became a draft during this run — leaving it alone")
         return False
     if has_label(after, "qualified"):
@@ -552,7 +568,7 @@ def main() -> int:
 
     # A queued run can start after the PR was closed; `already_commented`
     # above took time too.
-    if not still_as_decided(before, repo, pr_number):
+    if not still_as_decided(before, v, repo, pr_number, author_id):
         return 0
 
     if dry_run:
@@ -576,7 +592,7 @@ def main() -> int:
         gh("api", f"repos/{repo}/issues/{pr_number}/comments", "-f", f"body={body}")
     # Posting the comment took time: a maintainer may have endorsed the PR, or
     # its author changed it, meanwhile.
-    if not still_as_decided(before, repo, pr_number):
+    if not still_as_decided(before, v, repo, pr_number, author_id):
         return 0
     gh(
         "api",

@@ -659,7 +659,7 @@ def test_gate_looks_up_the_authors_login_as_it_is_now(monkeypatch):
     monkeypatch.setattr(pr_gate, "gh", fake.gh)
     gate_env(monkeypatch, make_ctx(author="old-name"), "opened", "true")
     assert pr_gate.main() == 0
-    assert seen == ["new-name"]
+    assert set(seen) == {"new-name"}  # the first decision and the recheck
 
 
 def test_live_pr_by_another_account_stops_the_run(monkeypatch):
@@ -854,11 +854,12 @@ def live(
     labels=(),
     login=None,
     user_id=None,
+    default_branch="main",
 ):
     """The PR as GET /pulls/N returns it, with some of the fork metadata."""
     return {
         "head": {"sha": sha, "repo": {"pushed_at": fork_pushed_at}},
-        "base": {"ref": base, "repo": {"default_branch": "main"}},
+        "base": {"ref": base, "repo": {"default_branch": default_branch}},
         "state": state,
         "draft": draft,
         "body": body,
@@ -871,8 +872,12 @@ def live(
 class FakeGitHub:
     """Stands in for the gate's `gh`/`gh_json` calls and records what it is told."""
 
-    def __init__(self, ctx, comments, prs=(None,)):
+    def __init__(self, ctx, comments, prs=(None,), later_ctxs=()):
         self.ctx = ctx
+        # what the linked issues and labels look like on later reads; the
+        # last one repeats, and an exception is raised instead of returned
+        self.later_ctxs = list(later_ctxs)
+        self.ctx_reads = 0
         self.comments = comments
         # successive answers for the live PR; the last one repeats
         self.prs = [pr or live(HEAD_SHA) for pr in prs]
@@ -885,7 +890,13 @@ class FakeGitHub:
 
     def fetch_ctx(self, repo, pr_number, author, author_id):
         assert repo == self.ctx["repo"]
-        return self.ctx
+        self.ctx_reads += 1
+        if self.ctx_reads == 1 or not self.later_ctxs:
+            return self.ctx
+        answer = self.later_ctxs[min(self.ctx_reads - 2, len(self.later_ctxs) - 1)]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
     def gh_json(self, *args):
         if args[0].endswith("/pulls/42"):
@@ -917,8 +928,9 @@ def run_gate(
     dry_run="false",
     prs=(None,),
     action="opened",
+    later_ctxs=(),
 ):
-    fake = FakeGitHub(ctx, list(comments), prs)
+    fake = FakeGitHub(ctx, list(comments), prs, later_ctxs)
     monkeypatch.setattr(pr_gate, "fetch_ctx", fake.fetch_ctx)
     monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
     monkeypatch.setattr(pr_gate, "gh", fake.gh)
@@ -1078,8 +1090,9 @@ BOTH_MODES = pytest.mark.parametrize("dry_run", ["true", "false"])
         live(HEAD_SHA, body="Fixes #2"),
         live(HEAD_SHA, base="release"),
         live(HEAD_SHA, labels=("Qualified",)),
+        live(HEAD_SHA, default_branch="next"),
     ],
-    ids=["closed", "draft", "head", "body", "base", "endorsed"],
+    ids=["closed", "draft", "head", "body", "base", "endorsed", "default-branch"],
 )
 def test_a_pr_that_changed_during_the_run_gets_no_write(monkeypatch, dry_run, now):
     fake = run_gate(monkeypatch, make_ctx(), dry_run=dry_run, prs=(live(HEAD_SHA), now))
@@ -1194,6 +1207,7 @@ CHANGES = {
     "body": live(HEAD_SHA, body="Fixes #2"),
     "base": live(HEAD_SHA, base="release"),
     "endorsed": live(HEAD_SHA, labels=("qualified",)),
+    "default-branch": live(HEAD_SHA, default_branch="next"),
 }
 
 
@@ -1205,10 +1219,44 @@ def test_a_change_while_the_comment_was_posted_prevents_the_close(monkeypatch, n
     assert not fake.closed
 
 
+@BOTH_MODES
+def test_issue_accepted_before_the_first_write_prevents_it(monkeypatch, dry_run):
+    accepted = make_ctx(linked_issues=[issue(["accepted"])])
+    fake = run_gate(monkeypatch, make_ctx(), dry_run=dry_run, later_ctxs=[accepted])
+    assert fake.calls == []
+
+
+def test_issue_accepted_while_the_comment_was_posted_prevents_the_close(monkeypatch):
+    # e.g. an inspect_ai issue a ts-mono PR links, labelled in those seconds
+    monkeypatch.setattr(pr_gate, "ACCEPTED_ISSUE_REPOS", {"otherorg/core"})
+    accepted = make_ctx(linked_issues=[issue(["accepted"], repo="otherorg/core")])
+    fake = run_gate(monkeypatch, make_ctx(), later_ctxs=[make_ctx(), accepted])
+    assert len(fake.posted_comments) == 1
+    assert not fake.closed
+
+
+def test_a_different_reason_to_close_prevents_the_write(monkeypatch):
+    # The comment this run would post explains the wrong thing.
+    deferred = make_ctx(linked_issues=[issue(["deferred"])])
+    fake = run_gate(monkeypatch, make_ctx(), later_ctxs=[deferred])
+    assert fake.calls == []
+
+
+def test_an_incomplete_recheck_stops_before_the_close(monkeypatch):
+    fake = FakeGitHub(make_ctx(), [], later_ctxs=[make_ctx(), SystemExit("more")])
+    monkeypatch.setattr(pr_gate, "fetch_ctx", fake.fetch_ctx)
+    monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
+    monkeypatch.setattr(pr_gate, "gh", fake.gh)
+    gate_env(monkeypatch, make_ctx(), "opened", "false")
+    with pytest.raises(SystemExit):
+        pr_gate.main()
+    assert not fake.closed
+
+
 def test_an_unchanged_pr_is_read_again_just_before_it_is_closed(monkeypatch):
     fake = run_gate(monkeypatch, make_ctx())
     assert fake.closed
-    assert fake.live_reads == 3
+    assert fake.live_reads == 3 and fake.ctx_reads == 3
 
 
 # --- only pull requests into the default branch ---
@@ -1435,12 +1483,22 @@ def test_policy_states_the_stale_timing_the_action_uses():
 
 def test_policy_states_the_order_the_gate_decides_in():
     order = (
-        "Qualified PRs pass. For all others, a deferred issue, then a "
-        "maintainer-only issue, takes precedence over an accepted issue or a "
-        "trivial docs fix."
+        "The gate passes PRs from qualified contributors and PRs a maintainer "
+        "labels `qualified`. For other PRs, a linked `deferred` or "
+        "`maintainer-only` issue overrides acceptance and the trivial docs "
+        "exception."
     )
-    for path in (POLICY / "CONTRIBUTING.md", REPO / "README.md"):
+    for path in (POLICY / "CONTRIBUTING.md", POLICY / "AGENTS.md", REPO / "README.md"):
         assert order in " ".join(path.read_text().split()), path.name
+    # A maintainer's own PR against such an issue is not closed.
+    assert "it will be closed" not in (POLICY / "AGENTS.md").read_text()
+
+
+def test_readme_states_the_stale_cutoff_as_the_pinned_action_applies_it():
+    # actions/stale skips a PR created exactly at start-date (strict compare).
+    readme = " ".join((REPO / "README.md").read_text().split())
+    assert "requests opened after `start-date`" in readme
+    assert "on or after" not in readme
 
 
 def test_policy_says_what_else_counts_as_accepted_and_where_the_gate_applies():

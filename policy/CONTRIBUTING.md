@@ -47,10 +47,10 @@ Issues labeled `maintainer-only` are work we want done but have reserved for
 a maintainer, usually because it touches a design or an area we need to own
 directly. Use cases and evidence are still welcome as comments on the issue.
 
-Qualified PRs pass. For all others, a deferred issue, then a maintainer-only
-issue, takes precedence over an accepted issue or a trivial docs fix. A PR
-that links one is closed automatically, even when it also links an accepted
-issue.
+The gate passes PRs from qualified contributors and PRs a maintainer labels
+`qualified`. For other PRs, a linked `deferred` or `maintainer-only` issue
+overrides acceptance and the trivial docs exception. Such a PR is closed
+automatically, even when it also links an accepted issue.
 
 **Why:** like most open-source projects, we now receive a large volume of
 unrequested, often agent-generated PRs. Reviewing a PR is time-consuming;
