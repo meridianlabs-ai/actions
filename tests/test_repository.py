@@ -76,6 +76,23 @@ def header_example_secrets(text):
     return yaml.safe_load("\n".join(line[1:] for line in block))["secrets"]
 
 
+def reads_secrets(node):
+    """Whether an expression anywhere in `node` names the secrets context, in any case."""
+    if isinstance(node, dict):
+        return any(reads_secrets(k) or reads_secrets(v) for k, v in node.items())
+    if isinstance(node, list):
+        return any(reads_secrets(v) for v in node)
+    if isinstance(node, str):
+        return any("secrets" in part.split("}}", 1)[0].lower() for part in node.split("${{")[1:])
+    return False
+
+
+def test_reads_secrets_matches_any_spelling_but_not_plain_text():
+    for expr in ("${{ secrets.KEY }}", "${{ Secrets.KEY }}", "${{ SECRETS['KEY'] }}", "${{ toJSON(secrets) }}", "${{ secrets ['KEY'] }}"):
+        assert reads_secrets({"steps": [{"env": {"X": expr}}]}), expr
+    assert not reads_secrets({"steps": [{"name": "Read no secrets", "run": "echo secrets ${{ github.sha }}"}]})
+
+
 def test_release_key_is_read_only_in_the_release_please_environment():
     for name in RELEASE_WORKFLOWS:
         text = (GITHUB.parent / name).read_text()
@@ -86,14 +103,14 @@ def test_release_key_is_read_only_in_the_release_please_environment():
         assert job["steps"][0] is mint, name
         assert mint["with"]["app-id"] == "${{ secrets.RELEASE_PLEASE_APP_ID }}", name
         assert mint["with"]["private-key"] == "${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}", name
+        assert reads_secrets(job), name
         # The workflow-level env, which every job inherits, reads no secret.
-        assert "secrets" not in yaml.safe_dump(doc.get("env", {})), name
+        assert not reads_secrets(doc.get("env", {})), name
         # No other job names an environment, reads the secrets context or forwards secrets.
         for job_name, other in doc["jobs"].items():
             if job_name != "release-please":
-                dumped = yaml.safe_dump(other)
-                # Any mention of the secrets context: dotted, indexed, whole, or with spaces.
-                assert "environment" not in other and "secrets" not in dumped, (name, job_name)
+                assert "environment" not in other and "secrets" not in other, (name, job_name)
+                assert not reads_secrets(other), (name, job_name)
         call = doc.get("on", doc.get(True))["workflow_call"]
         assert {k: v["required"] for k, v in call["secrets"].items()} == RELEASE_SECRETS, name
         # The header's caller example passes each declared secret by name and nothing else.

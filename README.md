@@ -28,12 +28,14 @@ Both release-please workflows run their `release-please` job, the one that reads
 
 A release from any branch other than the release branch is refused by the environment until that branch is added to its deployment branches (a VS Code hotfix also needs a workflow change here); the release runbook covers hotfixes.
 
-Then retire the other copies, in this order:
+Then retire the other copies of the key, in this order:
 
 1. Move every other job that reads the key into a `release-please` environment of its own repository, limited to the release branch as above, in a change of its own. inspect_harbor's registry update job (`update-registry.yml`, `open-pr`) mints a token with this key.
-2. For each repository, once all its jobs read the key and the webhook from the environment: delete its repository copies of `RELEASE_PLEASE_APP_PRIVATE_KEY` and `SLACK_APPROVALS_WEBHOOK_URL`, and remove it from the repositories that can read the organization secrets of those names. Then start fresh runs and check that each still works on the environment's values alone: the release run's App token step, in inspect_harbor the registry update's token step on a run that has an update to open, and in the four repositories that use this workflow's ping, the ping arriving.
+2. For each repository, once all its jobs that read the key take it from the environment: delete its repository copy of `RELEASE_PLEASE_APP_PRIVATE_KEY` and remove it from the repositories that can read the organization secret of that name. Then start fresh runs and check that each token step works on the environment's key alone: the release run's, and in inspect_harbor the registry update's, on a run that has an update to open.
 3. Once every repository passes, delete the organization secret `RELEASE_PLEASE_APP_PRIVATE_KEY`.
 4. Rotate the key: generate a new private key in the App's settings and put it in every environment that holds the key. Start a fresh run in each repository and check that its token step succeeds with the new key, then delete the old key from the App and check the next fresh run's token step in every repository again. Tokens already issued can remain valid until revoked or until they expire one hour after issuance.
+
+The webhook is retired separately, and only where nothing else needs it. In inspect_flow, inspect_harbor, inspect_sandboxes and inspect_vscode, which use this workflow's approval ping, check that the ping arrives with the environment's webhook. Then remove that repository's copy of `SLACK_APPROVALS_WEBHOOK_URL`, or its access to the organization secret, only if no other job in it reads that secret. Publish workflows that post their own ping keep theirs.
 
 Minimal caller examples are in each workflow's header comment.
 

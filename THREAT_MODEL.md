@@ -151,9 +151,12 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   release branch. Once no repository or organization copy of the key
   remains, a newly queued run of a workflow on any other branch, or of one
   that calls an older pin of these workflows, gets no key (GitHub reads
-  repository and organization secrets when a run is queued). Any workflow on the release branch can still
-  read it, so changes to that branch's workflow files are inside the trust
-  boundary. The migration ends with the other copies removed and the key
+  repository and organization secrets when a run is queued). Any workflow
+  on the release branch can still read it, so changes to that branch's
+  workflow files are inside the trust boundary. So are the administrators of
+  every repository whose environment holds the key: any of them can widen
+  its deployment branches, and the key works on every repository the App is
+  installed on. The migration ends with the other copies removed and the key
   rotated, the old key deleted from the App (README.md). Tokens already
   issued can remain valid until revoked or until they expire one hour after
   issuance. A release, tag, branch or PR made by the App does not show
