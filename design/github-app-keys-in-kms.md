@@ -81,8 +81,7 @@ Non-goals:
 
 ### What aws-config provides, per job
 
-In one AWS account whose admins are a separate group from GitHub's org and
-repository admins, aws-config provides once the account's GitHub OIDC
+In one AWS account, aws-config provides once the account's GitHub OIDC
 provider, for issuer `https://token.actions.githubusercontent.com` with
 audience `sts.amazonaws.com`, which both roles trust. Then for each of
 `dependabot-merger` and `inspect-ai-fork-sync`:
@@ -206,8 +205,8 @@ action change with the code, as listed in rollout step 2.
   trust also pins `job_workflow_ref`. That pin admits any run of the file
   on `main`, a re-run of an earlier KMS-enabled run included, since a
   re-run keeps its original commit and ref. AWS admins of the account can also
-  sign, by changing the key policy or the role, and they are a separate
-  group from GitHub admins.
+  sign, by changing the key policy or the role, and are trusted as the
+  organization's owners are, who can add a key to the App.
 - **Trust conditions fail closed.** AWS rejects a token whose `sub` or
   `job_workflow_ref` differs from the configured value, so a change to the
   repository's OIDC subject template or to the claim's format stops
@@ -250,9 +249,9 @@ action change with the code, as listed in rollout step 2.
     by GitHub, a new KMS key, a fresh role and a newly named environment
     that no earlier run used (decision: Ransom, 2026-12-17, from the PR
     review). The old KMS key stays disabled; the new role's trust pins
-    `sub` to the new name, and the new key's policy names only the new
-    role. The replacements meet the same custody, trust and branch
-    requirements as the rollout's: the new KMS key's public key matches
+    `sub` to the new name, and the new key's policy grants `kms:Sign`
+    only to the new role and keeps key administration. The replacements
+    meet the same custody, trust and branch requirements as the rollout's: the new KMS key's public key matches
     the new App key's fingerprint, and no recoverable copy of that key
     exists outside KMS. The new environment holds the job's App ID and
     the new role and key ARNs, as under "The jobs". Renaming the
@@ -271,7 +270,8 @@ action change with the code, as listed in rollout step 2.
     signed, from containment or from a failed or abandoned restore, has
     been deleted for at least an hour and every superseded KMS key stays
     disabled. A failed or abandoned restore keeps the suspension, or
-    reinstates it at once.
+    reinstates it at once, and if its signer may have been exposed,
+    Containment applies to it at once.
 - **What outlives a cutoff.** Disabling the KMS key stops new signatures,
   but not what was already issued. An App JWT already signed stays valid
   until its own `exp`, which GitHub accepts at most ten minutes ahead
