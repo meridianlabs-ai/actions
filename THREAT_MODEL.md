@@ -149,13 +149,14 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   precedence over a repository or organization secret of the same name. The
   environment's deployment branch policy, a caller setting, admits only the
   release branch. Once no repository or organization copy of the key
-  remains, a workflow on any other branch, or one that calls an older pin of
-  these workflows, gets no key. Any workflow on the release branch can still
+  remains, a newly queued run of a workflow on any other branch, or of one
+  that calls an older pin of these workflows, gets no key (GitHub reads
+  repository and organization secrets when a run is queued). Any workflow on the release branch can still
   read it, so changes to that branch's workflow files are inside the trust
   boundary. The migration ends with the other copies removed and the key
-  rotated, the old key deleted from the App (README.md). Installation tokens
-  already minted with the old key stay valid until they expire, one hour
-  after minting. A release, tag, branch or PR made by the App does not show
+  rotated, the old key deleted from the App (README.md). Tokens already
+  issued can remain valid until revoked or until they expire one hour after
+  issuance. A release, tag, branch or PR made by the App does not show
   which workflow made it, before the migration or after. Checks that do not
   rest on the App's identity, such as a merge into a protected branch and
   its required review, are what bound what a release contains.
@@ -333,8 +334,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `release-please-vscode.yml`, the only job of either that reads the
   Release Please App key or the approvals webhook, names the
   `release-please` environment (`tests/test_repository.py`). That the key is
-  held only there, and that the environment admits only the release branch,
-  are settings of each calling repository.
+  held only in environments that admit only the release branch, there and
+  for any other job that reads it, is a setting of each calling repository.
 - The Dependabot merge job's App key is a secret of the
   `dependabot-merger` environment, which only `main` may use, and it is the
   job's only secret. A run on any other branch cannot read it

@@ -86,8 +86,8 @@ def test_release_key_is_read_only_in_the_release_please_environment():
         assert job["steps"][0] is mint, name
         assert mint["with"]["app-id"] == "${{ secrets.RELEASE_PLEASE_APP_ID }}", name
         assert mint["with"]["private-key"] == "${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}", name
-        webhook = [s for s in job["steps"] if "SLACK_APPROVALS_WEBHOOK_URL" in s.get("env", {})]
-        assert [s["env"]["SLACK_APPROVALS_WEBHOOK_URL"] for s in webhook] == ["${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}"], name
+        # The workflow-level env, which every job inherits, reads no secret.
+        assert "secrets" not in yaml.safe_dump(doc.get("env", {})), name
         # No other job names an environment, reads the secrets context or forwards secrets.
         for job_name, other in doc["jobs"].items():
             if job_name != "release-please":

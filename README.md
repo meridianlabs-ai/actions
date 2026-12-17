@@ -21,17 +21,19 @@ After Release Please runs, both release-please workflows rename its hard-coded `
 
 Both release-please workflows run their `release-please` job, the one that reads the App key, in the caller's `release-please` environment. Set up each calling repository this way:
 
-1. Create the `release-please` environment. Under deployment branches choose "Selected branches and tags" and add only the release branch (the default branch). Add a maintenance branch only while it cuts a hotfix with `release-please-python.yml`, and remove it afterwards. A VS Code hotfix from another branch needs a workflow change here and that branch added to both the `release-please` and the publish environments. Add no required reviewers: the job runs on every push to the release branch.
+1. Create the `release-please` environment. Under deployment branches choose "Selected branches and tags" and add only the release branch (the default branch). Add no required reviewers: the job runs on every push to the release branch. Every environment that holds this key, in any repository, must be limited to the release branch this way before the key is added to it.
 2. Add `RELEASE_PLEASE_APP_PRIVATE_KEY` to the environment as an environment secret, and `SLACK_APPROVALS_WEBHOOK_URL` if the repository uses this workflow's approval ping. The App ID is not secret and can stay a repository or organization secret.
-3. Keep passing the secrets in the caller's `secrets:` block, by name or with `secrets: inherit`. GitHub gives the job the environment's value.
-4. Pin a commit of this repository that has the environment, on every branch that runs the release workflow, maintenance branches included. Check that the next release run shows a `release-please` deployment and that its App token step succeeds.
+3. Keep passing the secrets in the caller's `secrets:` block, by name or with `secrets: inherit`. GitHub gives the job the environment's value. A repository that posts its own approval ping from a publish workflow sets `approval-ping: false`, leaves `SLACK_APPROVALS_WEBHOOK_URL` out of this mapping, and gives its own ping a different secret name or an environment of its own.
+4. Pin a commit of this repository that has the environment, on every branch that runs the release workflow.
+
+A hotfix from a maintenance branch with `release-please-python.yml` needs that branch admitted to the environment. First give the branch the release branch's protections: the same required review for every change, workflow files included, and the same limits on who can create it or push to it. Then add it to the environment's deployment branches, cut the hotfix, and remove it from the environment afterwards. A VS Code hotfix from another branch also needs a workflow change here, and the branch added to both the `release-please` and the publish environments.
 
 Then retire the other copies, in this order:
 
-1. Move every other job that reads the key into an environment of its own repository first, and check that it still works. inspect_harbor's registry update job (`update-registry.yml`, `open-pr`) mints a token with this key.
-2. Once every caller and job reads the key from an environment, delete the organization secret `RELEASE_PLEASE_APP_PRIVATE_KEY` and any repository copies.
-3. Rotate the key: generate a new private key in the App's settings, put it only in the environments, and delete the old key from the App. Installation tokens minted with the old key stay valid until they expire, one hour after minting.
-4. For a caller that moved the webhook, check that the ping arrives with the webhook from the environment alone, then remove that repository's copy of `SLACK_APPROVALS_WEBHOOK_URL` or its access to the organization secret, unless another of its jobs still reads it (for example a `slack-approval-ping` step in a publish workflow).
+1. Move every other job that reads the key into a `release-please` environment of its own repository, limited to the release branch as above, in a change of its own. inspect_harbor's registry update job (`update-registry.yml`, `open-pr`) mints a token with this key.
+2. For each repository, once all its jobs read the key and the webhook from the environment: delete its repository copies of `RELEASE_PLEASE_APP_PRIVATE_KEY` and `SLACK_APPROVALS_WEBHOOK_URL`, and remove it from the repositories that can read the organization secrets of those names. Then start fresh runs and check that each still works on the environment's values alone: the release run's App token step, in inspect_harbor the registry update's token step on a run that has an update to open, and in the four repositories that use this workflow's ping, the ping arriving.
+3. Once every repository passes, delete the organization secret `RELEASE_PLEASE_APP_PRIVATE_KEY`.
+4. Rotate the key: generate a new private key in the App's settings and put it in every environment that holds the key. Start a fresh run in each repository and check that its token step succeeds with the new key, then delete the old key from the App. Tokens already issued can remain valid until revoked or until they expire one hour after issuance.
 
 Minimal caller examples are in each workflow's header comment.
 

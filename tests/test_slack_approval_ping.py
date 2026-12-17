@@ -126,6 +126,17 @@ def test_map_is_fetched_from_the_workflows_own_commit(kind):
 
 
 @pytest.mark.parametrize("kind", sorted(WORKFLOWS))
+def test_workflow_ping_reads_the_webhook_secret_and_skips_without_it(kind, tmp_path):
+    # The ping step is the one that binds the optional webhook, from the caller's release-please environment.
+    notify = release_please_step(kind, NOTIFY)
+    assert notify["env"]["SLACK_APPROVALS_WEBHOOK_URL"] == "${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}"
+    result, text = run_script(notify["run"], tmp_path, {"SLACK_APPROVALS_WEBHOOK_URL": "", "APPROVERS": "alice", "MAP_SHA": "a" * 40})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert text is None
+    assert "skipping Slack notification" in result.stdout
+
+
+@pytest.mark.parametrize("kind", sorted(WORKFLOWS))
 def test_workflow_ping_mentions_approvers_with_slack_ids(kind, tmp_path):
     text = ping_workflow(kind, tmp_path, {"alice": SLACK_ID, "bob": "W0987ZYX"}, "alice, bob carol")
     assert f"<@{SLACK_ID}> <@W0987ZYX>" in text
