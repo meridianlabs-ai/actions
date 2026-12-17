@@ -6,9 +6,12 @@ release-please-vscode.yml run the same step after it: rename the heading in
 the open release PR's body (the GitHub Release notes are taken from it when
 the PR is merged) and in the newest section of CHANGELOG.md on the release
 branch, leaving everything else byte-identical and changing nothing when the
-heading is absent or already renamed. The step is lifted from the YAML and
-run under bash with a stand-in for gh on PATH that keeps the PR, the branch
-and its CHANGELOG.md in a state file and records every call.
+heading is absent or already renamed. It writes only to a release PR the
+Release Please App opened whose branch the App alone has pushed to since its
+last force push or creation, by the branch's activity record. The step is
+lifted from the YAML and run under bash with a stand-in for gh on PATH that
+keeps the PR, the branch, its activity and its CHANGELOG.md in a state file
+and records every call.
 
 Run with `python3 -m pytest` from the repo root (needs pytest, PyYAML and jq;
 `.github/workflows/tests.yml` does the same in CI).
@@ -32,6 +35,9 @@ BRANCH = "release-please--branches--main"
 GENERATED = "### \u26a0 BREAKING CHANGES"
 RENAMED = "### Breaking Changes"
 HEAD = "c" * 40
+APP = "meridian-release-bot"
+APP_BOT = f"{APP}[bot]"
+PERSON = "octocat"
 
 
 def steps(workflow: Path) -> list[dict]:
@@ -64,6 +70,8 @@ def test_step_uses_the_app_token_and_release_pleases_target_branch():
         assert env["GH_TOKEN"] == "${{ steps.app-token.outputs.token }}" == release["with"]["token"]
         assert env["TARGET_BRANCH"] == release["with"]["target-branch"]
         assert env["REPO"] == "${{ github.repository }}"
+        # The App's bot account, as the VS Code workflow's Existing release tag step names it.
+        assert env["RELEASE_AUTHOR"] == "${{ steps.app-token.outputs.app-slug }}[bot]"
 
 
 def test_step_runs_every_time_and_never_fails_the_job():
@@ -80,7 +88,7 @@ def test_step_runs_every_time_and_never_fails_the_job():
 
 FAKE_GH = r'''#!/usr/bin/env python3
 """Stand-in for gh: the release PR and branch live in $FAKE_GH_DIR/state.json."""
-import base64, hashlib, json, os, pathlib, subprocess, sys
+import base64, hashlib, json, os, pathlib, subprocess, sys, urllib.parse
 
 args = sys.argv[1:]
 store = pathlib.Path(os.environ["FAKE_GH_DIR"])
@@ -123,7 +131,10 @@ elif args[:1] == ["api"] and value("--input"):
         (change,) = commit["fileChanges"]["additions"]
         assert change["path"] == "CHANGELOG.md"
         state["branches"][branch]["changelog"] = base64.b64decode(change["contents"]).decode("utf-8")
-        state["branches"][branch]["head"] = "%040x" % (len(state["commits"]) + 1)
+        new = "%040x" % (len(state["commits"]) + 1)
+        # GitHub records the commit as a push by the token's account, the App.
+        state["branches"][branch]["activity"].insert(0, {"activity_type": "push", "actor": {"login": os.environ["APP_BOT"]}, "before": commit["expectedHeadOid"], "after": new})
+        state["branches"][branch]["head"] = new
         state["commits"].append(commit)
     else:
         assert args[1:4] == ["-X", "PATCH", args[3]] and args[3].startswith(f"repos/{repo}/pulls/"), args
@@ -136,7 +147,13 @@ elif args[:1] == ["api"]:
     prefix = f"repos/{repo}/"
     assert path.startswith(prefix), args
     path = path[len(prefix):]
-    if path.startswith("branches/"):
+    if path == "activity":
+        params = urllib.parse.parse_qs(query)
+        assert params["per_page"] == ["100"], args
+        ref = params["ref"][0]
+        assert ref.startswith("refs/heads/"), args
+        data = json.dumps(state["branches"][ref[len("refs/heads/"):]]["activity"])
+    elif path.startswith("branches/"):
         data = json.dumps({"commit": {"sha": state["branches"][path[len("branches/"):]]["head"]}})
     elif path == "contents/CHANGELOG.md":
         assert value("-H") == "Accept: application/vnd.github.object", args
@@ -184,12 +201,24 @@ def body(heading: str, version: str = "0.4.50") -> str:
     )
 
 
-def pr(number: int = 7, heading: str = GENERATED, *, branch: str = BRANCH, base: str = "main", fork: bool = False) -> dict:
-    return {"number": number, "body": body(heading), "headRefName": branch, "baseRefName": base, "isCrossRepository": fork}
+APP_AUTHOR = {"id": "BOT_1", "is_bot": True, "login": f"app/{APP}", "name": ""}
+
+
+def pr(number: int = 7, heading: str = GENERATED, *, branch: str = BRANCH, base: str = "main", fork: bool = False, author: dict = APP_AUTHOR) -> dict:
+    return {"number": number, "body": body(heading), "headRefName": branch, "baseRefName": base, "isCrossRepository": fork, "author": author}
+
+
+def push(after: str, actor: str | None = APP_BOT, kind: str = "push", before: str = "a" * 40) -> dict:
+    """An entry of a branch's activity record, as GET /repos/{repo}/activity returns it."""
+    return {"activity_type": kind, "actor": {"login": actor, "type": "Bot" if actor == APP_BOT else "User"} if actor else None, "before": before, "after": after}
+
+
+# Release Please's own update of its branch: a force push of a fresh commit.
+RELEASE_PLEASE = [push(HEAD, kind="force_push")]
 
 
 class Run:
-    def __init__(self, tmp_path: Path, prs: list[dict], branches: dict[str, str | None], *, target: str = "main", fail_writes: bool = False):
+    def __init__(self, tmp_path: Path, prs: list[dict], branches: dict[str, str | None], *, target: str = "main", fail_writes: bool = False, activity: list[dict] = RELEASE_PLEASE, app_bot: str = APP_BOT):
         self.store = tmp_path / "gh"
         self.store.mkdir()
         bindir = tmp_path / "bin"
@@ -198,13 +227,13 @@ class Run:
         (bindir / "gh").chmod(0o755)
         state = {
             "prs": prs,
-            "branches": {name: {"head": HEAD, "changelog": text} for name, text in branches.items()},
+            "branches": {name: {"head": HEAD, "changelog": text, "activity": activity} for name, text in branches.items()},
             "commits": [],
             "patches": [],
             "fail_writes": fail_writes,
         }
         (self.store / "state.json").write_text(json.dumps(state))
-        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_GH_DIR": str(self.store), "GH_TOKEN": "token", "REPO": REPO, "TARGET_BRANCH": target}
+        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_GH_DIR": str(self.store), "GH_TOKEN": "token", "REPO": REPO, "TARGET_BRANCH": target, "RELEASE_AUTHOR": app_bot, "APP_BOT": APP_BOT}
         self.tmp_path = tmp_path
 
     def __call__(self) -> subprocess.CompletedProcess:
@@ -221,6 +250,9 @@ class Run:
 
     def writes(self) -> int:
         return len(self.state["commits"]) + len(self.state["patches"])
+
+    def write_calls(self) -> list[list[str]]:
+        return [c for c in self.calls() if "--input" in c]
 
 
 def ok(r: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
@@ -327,3 +359,60 @@ def test_large_changelog_round_trips(tmp_path):
     ok(run())
     assert run.state["branches"][BRANCH]["changelog"] == big.replace(GENERATED, RENAMED, 1)
 
+
+
+# --- Provenance ---------------------------------------------------------------------
+
+
+def test_branch_the_app_created_and_pushed_to_is_fixed(tmp_path):
+    # The record GitHub keeps for a new release branch: the App creates it at
+    # the target's head, pushes Release Please's commit, and an earlier run of
+    # this step pushed its own commit on top.
+    activity = [push(HEAD, before="e" * 40), push("e" * 40, before="d" * 40), push("d" * 40, kind="branch_creation", before="0" * 40)]
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=activity)
+    ok(run())
+    assert run.state["branches"][BRANCH]["changelog"] == changelog(RENAMED)
+    assert run.state["patches"] == [7]
+
+
+@pytest.mark.parametrize(
+    "activity",
+    [
+        [push(HEAD, PERSON, before="e" * 40), push("e" * 40, kind="force_push")],
+        [push(HEAD, before="e" * 40), push("e" * 40, PERSON, before="d" * 40), push("d" * 40, kind="force_push")],
+        [push(HEAD, PERSON, kind="force_push")],
+        [push(HEAD, PERSON, kind="force_push", before="e" * 40), push("e" * 40, PERSON, before=HEAD), push(HEAD, kind="force_push")],
+        [push(HEAD, None, before="e" * 40), push("e" * 40, kind="force_push")],
+        [push("e" * 40, kind="force_push")],
+        [push(HEAD, kind="pr_merge")],
+    ],
+    ids=["person-pushed-the-head", "person-pushed-under-the-app", "person-force-pushed", "person-reset-to-an-app-commit", "unknown-actor", "head-not-recorded", "other-activity"],
+)
+def test_branch_carrying_another_accounts_push_is_not_written(activity, tmp_path):
+    # The CHANGELOG.md has the generated heading and the PR is the App's, but
+    # the head is not on the branch by the App's pushes alone.
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=activity)
+    assert "Skipped #7:" in ok(run()).stdout
+    assert run.write_calls() == []
+    assert run.state["branches"][BRANCH]["changelog"] == changelog(GENERATED)
+    assert run.state["prs"][0]["body"] == body(GENERATED)
+
+
+@pytest.mark.parametrize(
+    "author",
+    [{"id": "U_1", "is_bot": False, "login": PERSON, "name": "Octo Cat"}, {"id": "BOT_2", "is_bot": True, "login": "app/other-bot", "name": ""}],
+    ids=["person", "other-app"],
+)
+def test_release_branch_pr_opened_by_anyone_else_is_not_eligible(author, tmp_path):
+    run = Run(tmp_path, [pr(author=author)], {BRANCH: changelog(GENERATED)})
+    assert "No open release PR on main" in ok(run()).stdout
+    assert [c[:2] for c in run.calls()] == [["pr", "list"]]
+
+
+def test_missing_app_identity_fails_before_any_call(tmp_path):
+    # The token step gave no app-slug, so the App's account is unknown.
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, app_bot="[bot]")
+    r = run()
+    assert r.returncode == 1
+    assert "::error::the Release Please App's bot account is not known" in r.stdout
+    assert run.calls() == []

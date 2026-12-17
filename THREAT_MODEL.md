@@ -262,6 +262,14 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   (`verbatim`), so plain words are shown as written and a bare URL is not
   made a link; callers must supply a trusted release URL for the
   separate full-release link, which is not converted.
+- The release workflows' "Rename the breaking changes heading" step writes
+  with the Release Please App's token only to an open release PR that the
+  App opened from this repository's release branch, and only when the
+  branch's activity record shows that the App made the push that produced
+  its head and every push back to the App's last creation or force push of
+  the branch. Commit authors and signatures are not used: they do not show
+  who pushed. Any other release PR is left as it is until Release Please
+  force-pushes its branch again (`tests/test_release_notes_heading.py`).
 - The VS Code release workflow's `build` job, which runs the calling repo's
   code and its dependencies and produces the `.vsix` the `publish` job
   ships, holds only the read-only job token, persists no credential into

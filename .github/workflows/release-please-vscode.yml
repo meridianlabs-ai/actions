@@ -226,18 +226,22 @@ jobs:
       # body, which becomes the GitHub Release notes when the PR is merged, and
       # in the newest section of CHANGELOG.md on its branch. Changes nothing
       # when the heading is absent or already renamed. The commit is made with
-      # the App token, so it starts the release PR's pull_request checks. A
-      # failure must not block a release, so the step continues on error; the
-      # next run renames what it missed.
+      # the App token, so it starts the release PR's pull_request checks. It
+      # writes only to a release PR the App opened whose branch only the App
+      # has pushed to since its last force push (Release Please's pushes and
+      # this step's), so it never commits on top of anyone else's work under
+      # the App's name. A failure must not block a release, so the step
+      # continues on error; the next run renames what it missed.
       - name: Rename the breaking changes heading
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
           REPO: ${{ github.repository }}
           TARGET_BRANCH: ${{ steps.branch.outputs.name }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, re, subprocess, sys, tempfile
+          import base64, json, os, re, subprocess, sys, tempfile, urllib.parse
 
           HEADING_RE = re.compile(r"^### \u26a0 BREAKING CHANGES(?=\r?$)", re.MULTILINE)
           HEADING = "### Breaking Changes"
@@ -270,11 +274,39 @@ jobs:
               return changelog[: starts[0]] + rename(changelog[starts[0] : end]) + changelog[end:]
 
 
-          def release_prs(repo, target):
-              """Open release PRs on `target` from this repository's Release Please branches."""
-              prs = json.loads(gh("pr", "list", "--repo", repo, "--base", target, "--state", "open", "--label", "autorelease: pending", "--limit", "100", "--json", "number,body,headRefName,isCrossRepository"))
+          def release_prs(repo, target, app):
+              """Open release PRs on `target` that the App opened from this repository's Release Please branches."""
+              prs = json.loads(gh("pr", "list", "--repo", repo, "--base", target, "--state", "open", "--label", "autorelease: pending", "--limit", "100", "--json", "number,body,headRefName,isCrossRepository,author"))
               branch = f"release-please--branches--{target}"
-              return [pr for pr in prs if not pr["isCrossRepository"] and (pr["headRefName"] == branch or pr["headRefName"].startswith(branch + "--components--"))]
+              # gh names a GitHub App's bot account app/<slug>; no user login contains a slash.
+              opened_by_app = lambda pr: pr["author"].get("is_bot") is True and pr["author"].get("login") == f"app/{app}"
+              return [pr for pr in prs if opened_by_app(pr) and not pr["isCrossRepository"] and (pr["headRefName"] == branch or pr["headRefName"].startswith(branch + "--components--"))]
+
+
+          def pushed_by_app(repo, branch, head, author):
+              """Whether `head` is on `branch` by the App's own pushes alone.
+
+              Walks the branch's activity record back from the push that produced `head`.
+              Every push on the way must be the App's, back to the App's creation of the
+              branch or its force push, which replaced the branch with commits the App
+              chose: Release Please force-pushes a fresh commit on the target branch, and
+              this step's createCommitOnBranch is a push on top of it. Commit authorship
+              cannot show this: a person can push a GitHub-signed commit credited to the App.
+              """
+              ref = urllib.parse.quote(f"refs/heads/{branch}", safe="/")
+              # Newest first. A walk that runs past these 100 entries fails.
+              activity = json.loads(gh("api", f"repos/{repo}/activity?ref={ref}&per_page=100"))
+              sha = head
+              for _ in activity:
+                  push = next((a for a in activity if a["after"] == sha), None)
+                  if push is None or (push.get("actor") or {}).get("login") != author:
+                      return False
+                  if push["activity_type"] in ("branch_creation", "force_push"):
+                      return True
+                  if push["activity_type"] != "push":
+                      return False
+                  sha = push["before"]
+              return False
 
 
           def read_changelog(repo, sha):
@@ -287,9 +319,12 @@ jobs:
               return base64.b64decode(gh("api", f"repos/{repo}/git/blobs/{blob}", "--jq", ".content")).decode("utf-8")
 
 
-          def fix(repo, pr):
+          def fix(repo, author, pr):
               branch = pr["headRefName"]
               head = gh("api", f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha").strip()
+              if not pushed_by_app(repo, branch, head, author):
+                  print(f"Skipped #{pr['number']}: its branch is not shown to be pushed only by the Release Please App")
+                  return
               changelog = read_changelog(repo, head)
               if changelog is None:
                   print(f"{branch} has no {CHANGELOG}")
@@ -309,12 +344,16 @@ jobs:
 
 
           def main():
-              repo, target = os.environ["REPO"], os.environ["TARGET_BRANCH"]
-              prs = release_prs(repo, target)
+              repo, target, author = os.environ["REPO"], os.environ["TARGET_BRANCH"], os.environ["RELEASE_AUTHOR"]
+              # The App's bot account, from the token step's app-slug output.
+              if not re.fullmatch(r"[a-z0-9][a-z0-9-]*\[bot\]", author):
+                  print("::error::the Release Please App's bot account is not known; the token step gave no app-slug")
+                  sys.exit(1)
+              prs = release_prs(repo, target, author.removesuffix("[bot]"))
               if not prs:
                   print(f"No open release PR on {target}")
               for pr in prs:
-                  fix(repo, pr)
+                  fix(repo, author, pr)
 
 
           if __name__ == "__main__":
