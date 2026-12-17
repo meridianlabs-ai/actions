@@ -250,7 +250,11 @@ action change with the code, as listed in rollout step 2.
     that no earlier run used (decision: Ransom, 2026-12-17, from the PR
     review). The old KMS key stays disabled; the new role's trust pins
     `sub` to the new name, and the new key's policy names only the new
-    role.
+    role. The replacements meet the same custody, trust and branch
+    requirements as the rollout's: the new KMS key's public key matches
+    the new App key's fingerprint, and no recoverable copy of that key
+    exists outside KMS. Renaming the environment updates its existing
+    name checks and documentation in the same change.
   - No affected revision, meaning any revision without the fix, can
     select the new environment name on a run or a re-run (a re-run keeps
     its original commit) for as long as the new role trusts it. GitHub
@@ -260,9 +264,10 @@ action change with the code, as listed in rollout step 2.
     the fix to the workflow and the scripts it checks out: both jobs run
     hourly and on dispatch at the latest commit of `main`.
   - The installation stays suspended until the owners decide to lift it,
-    never less than one hour after the last deletion of an App key that
-    could have signed, whether containment's or a failed or abandoned
-    restore's. A failed or abandoned restore keeps the suspension, or
+    and they lift it only once every superseded App key that could have
+    signed, from containment or from a failed or abandoned restore, has
+    been deleted for at least an hour and every superseded KMS key stays
+    disabled. A failed or abandoned restore keeps the suspension, or
     reinstates it at once.
 - **What outlives a cutoff.** Disabling the KMS key stops new signatures,
   but not what was already issued. An App JWT already signed stays valid
