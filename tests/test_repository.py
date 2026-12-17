@@ -2,7 +2,10 @@
 
 An App installation token gets every permission the App holds unless the
 step that mints it names fewer, so every mint step names its permissions.
-The release steps ask for the Meridian Release Bot's two write permissions.
+The release steps ask for the Meridian Release Bot's two write permissions,
+and only the job that names the caller's `release-please` environment reads
+its key: the environment's branch policy is what keeps the key on the release
+branch.
 
 `tests.yml` runs on every pull request, with no paths filter, so its `pytest`
 check can be a required check: GitHub leaves a required check pending on a PR
@@ -18,8 +21,10 @@ Run with `python3 -m pytest` from the repo root (needs pytest and PyYAML;
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 GITHUB = Path(__file__).resolve().parents[1] / ".github"
@@ -56,6 +61,23 @@ def test_release_tokens_ask_for_the_release_apps_permissions():
         if name in RELEASE_WORKFLOWS:
             scoped = {k: v for k, v in step["with"].items() if k.startswith("permission-")}
             assert scoped == {"permission-contents": "write", "permission-pull-requests": "write"}, name
+
+
+@pytest.mark.parametrize("name", RELEASE_WORKFLOWS)
+def test_release_key_is_read_only_in_the_release_please_environment(name):
+    text = (GITHUB.parent / name).read_text()
+    doc = yaml.safe_load(text)
+    assert doc["jobs"]["release-please"]["environment"] == "release-please"
+    for job_name, job in doc["jobs"].items():
+        if job_name != "release-please":
+            assert "environment" not in job and "secrets." not in yaml.safe_dump(job), job_name
+    secrets = doc.get("on", doc.get(True))["workflow_call"]["secrets"]
+    assert set(secrets) == {"RELEASE_PLEASE_APP_ID", "RELEASE_PLEASE_APP_PRIVATE_KEY", "SLACK_APPROVALS_WEBHOOK_URL"}
+    # The header's caller example passes each declared secret by name and nothing else.
+    header = text.split("\non:\n", 1)[0]
+    passed = re.findall(r"^#\s+(\w+): \$\{\{ secrets\.(\w+) \}\}$", header, re.M)
+    assert all(arg == source for arg, source in passed), passed
+    assert sorted(arg for arg, _ in passed) == sorted(secrets)
 
 
 def test_the_tests_workflow_runs_on_every_pull_request():

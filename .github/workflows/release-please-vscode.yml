@@ -76,6 +76,16 @@ name: Release Please — VS Code extension (reusable)
 # another branch needs this check widened in a PR here and the caller's
 # publish environment's deployment branch policy widened in its settings.
 #
+# The App key: the release-please job runs in the caller's `release-please`
+# environment, and that environment holds RELEASE_PLEASE_APP_PRIVATE_KEY (and
+# SLACK_APPROVALS_WEBHOOK_URL, if set) as environment secrets. Restrict the
+# environment's deployment branches to the default branch ("Selected branches
+# and tags") and give it no required reviewers, since it runs on every push.
+# Keep no repository or organization copy of the key: a workflow on any branch
+# can read those. The caller still passes the secrets by name; GitHub gives
+# this job the environment's value. The App ID is not secret and can stay a
+# repository or organization secret.
+#
 # Caller (in a consuming repo, .github/workflows/release.yml):
 #   name: Release
 #   on:
@@ -95,7 +105,8 @@ name: Release Please — VS Code extension (reusable)
 #       with:
 #         publish-tag: ${{ inputs.publish-tag }}
 #       # Name the secrets, not `secrets: inherit`, which would hand this
-#       # workflow every repository and organization secret.
+#       # workflow every repository and organization secret. The key and the
+#       # webhook come from the `release-please` environment.
 #       secrets:
 #         RELEASE_PLEASE_APP_ID: ${{ secrets.RELEASE_PLEASE_APP_ID }}
 #         RELEASE_PLEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
@@ -152,6 +163,9 @@ on:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    # The caller's environment, whose branch policy admits only the release
+    # branch, holds the App key; see the header.
+    environment: release-please
     permissions:
       contents: write
       pull-requests: write

@@ -121,8 +121,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   that branch from publishing. Immutability stops later edits to a release
   published while the setting is on, and the author check a release made by
   hand. Neither stops
-  a release made by a workflow that reads the App key, which is an org
-  secret, or a release published before the setting, edited and published
+  a release made by a workflow that reads the App key (see "The Release
+  Please App's key" below), or a release published before the setting, edited and published
   again. The merge-commit check is the bound for all of these: the commit
   must be the merge of a PR the App opened from its release branch, so it
   was the branch's head when a Release Please PR merged. That PR was reviewed only
@@ -137,6 +137,25 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 - **Release notes are contributor text.** The announce action reads notes
   assembled from merged commit subjects in the calling repo and treats them
   as untrusted when it builds Slack mrkdwn.
+- **The Release Please App's key belongs to the release branch.** The App
+  (the "Meridian Release Bot") is installed on many repositories, so
+  whoever holds its key can act as the App on each of them, with every
+  permission the App holds. The `release-please` job of both reusable release
+  workflows runs in the caller's `release-please` environment and reads the
+  key from it; that environment's deployment branch policy, a caller setting,
+  admits only the release branch, so a workflow on any other branch, or one
+  that calls an older pin of these workflows, gets no key. GitHub gives a job
+  in a reusable workflow the environment secrets of the caller's environment
+  that job names, and an environment secret takes precedence over a
+  repository or organization secret of the same name. Any workflow on the
+  release branch can still read the key, so changes to that branch's
+  workflow files are inside the trust boundary. While a repository or
+  organization copy of the key exists, and until the key is rotated after
+  that copy is removed, a workflow on any branch of any repository the copy
+  reaches can act as the App: then a release, tag, branch or PR made by the App proves
+  nothing about which workflow made it, and only checks that do not rest on
+  App authorship (a merge into a protected branch, its required review) bound
+  what a release contains.
 - **Dependabot's PRs are untrusted beyond the facts the merge job
   checks.** The Dependabot merge job (`dependabot-merge.yml`) acts on every
   repository the GitHub App `meridian-dependabot-merger` is installed on.
@@ -307,6 +326,12 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   control). The checks do not defend against parser
   differentials beyond those they reject by name, and the marketplaces
   parse the uploaded package with their own readers.
+- The `release-please` job of `release-please-python.yml` and
+  `release-please-vscode.yml`, the only job of either that reads the
+  Release Please App key or the approvals webhook, names the
+  `release-please` environment (`tests/test_repository.py`). That the key is
+  held only there, and that the environment admits only the release branch,
+  are settings of each calling repository.
 - The Dependabot merge job's App key is a secret of the
   `dependabot-merger` environment, which only `main` may use, and it is the
   job's only secret. A run on any other branch cannot read it

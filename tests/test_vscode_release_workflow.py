@@ -1064,7 +1064,8 @@ def test_publishing_happens_in_the_callers_job_not_in_the_reusable_workflow():
     assert set(doc["jobs"]) == {"release-please", "build"}
     for name, job in doc["jobs"].items():
         assert "id-token" not in job.get("permissions", {}), name
-        assert "environment" not in job, name
+        # Only release-please names an environment: the caller's, which holds the App key.
+        assert job.get("environment") == ("release-please" if name == "release-please" else None), name
     call = doc.get("on", doc.get(True))["workflow_call"]
     assert set(call["secrets"]) == {"RELEASE_PLEASE_APP_ID", "RELEASE_PLEASE_APP_PRIVATE_KEY", "SLACK_APPROVALS_WEBHOOK_URL"}
     assert call["outputs"] == {
