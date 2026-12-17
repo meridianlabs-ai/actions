@@ -361,6 +361,15 @@ def test_running_again_changes_nothing(tmp_path):
     assert run.writes() == 2
 
 
+def test_changelog_only_rename_commits_without_a_body_edit(tmp_path):
+    run = Run(tmp_path, [pr(heading=RENAMED)], {BRANCH: changelog(GENERATED)})
+    ok(run())
+    (commit,) = run.state["commits"]
+    assert commit["expectedHeadOid"] == HEAD
+    assert run.state["branches"][BRANCH]["changelog"] == changelog(RENAMED)
+    assert run.state["patches"] == []
+
+
 def test_release_without_breaking_changes_is_left_alone(tmp_path):
     run = Run(tmp_path, [pr(heading="### Bug Fixes")], {BRANCH: changelog("### Bug Fixes", "### Bug Fixes")})
     ok(run())
@@ -572,6 +581,14 @@ def test_body_only_rename_is_skipped_without_the_apps_pushes(activity, parents, 
     assert "Skipped #7:" in ok(run()).stdout
     assert run.write_calls() == []
     assert run.state["prs"][0]["body"] == body(GENERATED)
+
+
+def test_missing_changelog_with_a_body_edit_is_skipped_by_number_only(tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: None}, activity=[push(HEAD, PERSON, kind="force_push")])
+    out = ok(run()).stdout
+    assert "#7 has no CHANGELOG.md" in out and "Skipped #7:" in out
+    assert BRANCH not in out and PERSON not in out
+    assert run.write_calls() == []
 
 
 @pytest.mark.parametrize(

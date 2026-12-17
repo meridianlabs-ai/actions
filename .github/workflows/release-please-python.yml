@@ -240,7 +240,8 @@ jobs:
               head = branch_head(repo, branch)
               changelog = read_changelog(repo, head)
               if changelog is None:
-                  print(f"{branch} has no {CHANGELOG}")
+                  # The PR's number, not its branch: this runs before the provenance check.
+                  print(f"#{pr['number']} has no {CHANGELOG}")
               renamed = None if changelog is None else rename_newest_section(changelog)
               body = rename(pr["body"])
               if renamed == changelog and body == pr["body"]:
