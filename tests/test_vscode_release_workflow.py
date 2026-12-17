@@ -1319,7 +1319,18 @@ def api(tag: str = TAG, *, release: dict | None = None, sha: str = TAG_SHA, prot
     return paths
 
 
+RELEASE_CHECKS = ROOT / ".github" / "scripts" / "release-pr-provenance.sh"
+
+
+def fetch_release_checks(cwd: Path) -> None:
+    """Put the release PR checks where the Fetch release PR checks step checks them out."""
+    dest = cwd / "_meridian_release_checks" / RELEASE_CHECKS.relative_to(ROOT)
+    dest.parent.mkdir(parents=True)
+    shutil.copy(RELEASE_CHECKS, dest)
+
+
 def run_existing(tmp_path: Path, publish_tag: str, paths: dict | None = None, *, branch: str = BRANCH, release_created: str = "") -> ExistingRun:
+    fetch_release_checks(tmp_path)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "gh").write_text(FAKE_GH)
@@ -1361,8 +1372,8 @@ def test_existing_tag_step_runs_only_for_publish_tag_and_feeds_the_outputs():
     assert s["env"]["PUBLISH_TAG"] == "${{ inputs.publish-tag }}"
     assert s["env"]["RELEASE_AUTHOR"] == "${{ steps.app-token.outputs.app-slug }}[bot]"
     outputs = workflow()["jobs"]["release-please"]["outputs"]
-    assert outputs["release_created"] == "${{ steps.existing.outputs.release_created || steps.release.outputs.release_created }}"
-    assert outputs["tag_name"] == "${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}"
+    assert outputs["release_created"] == "${{ steps.existing.outputs.release_created || steps.created.outputs.release_created }}"
+    assert outputs["tag_name"] == "${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}"
     assert outputs["sha"] == "${{ steps.commit.outputs.sha }}"
     [checkout] = [s for s in workflow()["jobs"]["build"]["steps"] if s.get("uses", "").startswith("actions/checkout@")]
     assert checkout["with"]["ref"] == "${{ needs.release-please.outputs.sha }}"
@@ -1380,6 +1391,7 @@ GATE = "Release branch"
 
 
 def gate_env(tmp_path: Path, ref: str, default_branch: str, paths: dict) -> dict:
+    fetch_release_checks(tmp_path)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "gh").write_text(FAKE_GH)

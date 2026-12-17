@@ -156,8 +156,8 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      release_created: ${{ steps.existing.outputs.release_created || steps.release.outputs.release_created }}
-      tag_name: ${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}
+      release_created: ${{ steps.existing.outputs.release_created || steps.created.outputs.release_created }}
+      tag_name: ${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}
       sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -204,6 +204,36 @@ jobs:
           fi
           { echo "name<<END:"; echo "$RELEASE_BRANCH"; echo "END:"; } >> "$GITHUB_OUTPUT"
           echo "Release branch: $RELEASE_BRANCH"
+
+      # The release PR checks (.github/scripts/release-pr-provenance.sh), from
+      # this workflow's own commit, so a change on actions main reaches a
+      # caller only when its pin moves.
+      - name: Fetch release PR checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-pr-provenance.sh
+          sparse-checkout-cone-mode: false
+          path: _meridian_release_checks
+
+      # Release Please releases every merged PR into its target branch labelled
+      # `autorelease: pending`, whoever opened it. Fail before it runs unless
+      # each is a release PR the Release Please App opened from this
+      # repository's release-please branch for the target branch.
+      - name: Pending release PRs
+        id: release-prs
+        env:
+          RELEASE_BRANCH: ${{ steps.branch.outputs.name }}
+          RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
+          LC_ALL: C
+        run: |
+          . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
+          check_pending_release_prs
 
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
@@ -325,6 +355,23 @@ jobs:
                   sys.exit(1)
           PY
 
+      # The release this run created, if any: its tag must be a plain release
+      # tag, which carries nothing Slack mrkdwn reads, and its commit the
+      # merge commit of a release PR the Pending release PRs step checked (a
+      # PR labelled after that check is not). The job's release_created and
+      # tag_name outputs come from this step. Its errors never print the tag.
+      - name: Created release
+        id: created
+        if: ${{ steps.release.outputs.release_created == 'true' }}
+        env:
+          TAG: ${{ steps.release.outputs.tag_name }}
+          SHA: ${{ steps.release.outputs.sha }}
+          MERGE_COMMITS: ${{ steps.release-prs.outputs.merge_commits }}
+          LC_ALL: C
+        run: |
+          . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
+          check_created_release
+
       # publish-tag: hand an existing release tag to the build and the caller's
       # publish job. Anyone with contents: write can create or move a tag and
       # create a release, so neither proves a release. The step requires:
@@ -409,16 +456,15 @@ jobs:
           # history, or any reviewed commit, is on it too. The commit must be
           # the merge commit of a merged PR into the branch that the Release
           # Please App opened from this repository's
-          # release-please--branches--<branch> head (plain, --components-- or
-          # --groups--, the forms Release Please 17 names).
+          # release-please--branches--<branch> head (is_release_pr in
+          # .github/scripts/release-pr-provenance.sh).
+          . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
           pr=""
-          prefix="release-please--branches--$RELEASE_BRANCH"
           while read -r number author merge_sha base head_repo head_ref; do
-            if [ "$author" = "$RELEASE_AUTHOR" ] && [ "$merge_sha" = "$sha" ] && [ "$base" = "$RELEASE_BRANCH" ] && [ "$head_repo" = "$GH_REPO" ] \
-                && { [ "$head_ref" = "$prefix" ] || [[ "$head_ref" == "$prefix--components--"* || "$head_ref" == "$prefix--groups--"* ]]; }; then
+            if [ "$merge_sha" = "$sha" ] && is_release_pr "$author" "$base" "$head_repo" "$head_ref"; then
               pr="$number"
             fi
-          done < <(gh api "repos/$GH_REPO/commits/$sha/pulls?per_page=100" --jq '.[] | select(.merged_at != null) | "\(.number) \(.user.login) \(.merge_commit_sha) \(.base.ref) \(.head.repo.full_name // "-") \(.head.ref)"' || true)
+          done < <(gh api "repos/$GH_REPO/commits/$sha/pulls?per_page=100" --jq ".[] | select(.merged_at != null) | $RELEASE_PR_FIELDS" || true)
           if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
             echo "::error::publish-tag '$PUBLISH_TAG' points at $sha, which is not the merge commit of a Release Please PR into $RELEASE_BRANCH"
             exit 1
