@@ -14,14 +14,15 @@ accepted fix there would look unlinked. Passes a PR if ANY of:
      right now, by a permission lookup (see is_team)             (qualified)
   2. author's account id is in the shared qualified.yml or the
      caller's .github/qualified.yml                               (qualified)
-  3. PR carries the `qualified` label (maintainer endorsement)    (qualified)
+  3. PR carries the `qualified` label, which only a maintainer
+     applies (endorsement of this PR)                             (qualified)
   4. trivial docs carve-out: every changed file matches DOCS_GLOBS (see
      is_docs_file) and the total diff is < 25 lines               (trivial)
   5. a linked closing issue is labeled `accepted` (or
      `good first issue`, which implies accepted)                  (issue-approved)
 Only issues that live in the PR's base repository (GH_REPO), or in a
 repository the caller names in ACCEPTED_ISSUE_REPOS, count for check 5 and
-the deferred veto: a closing reference can point at an issue in any
+the vetoes: a closing reference can point at an issue in any
 repository, and labels there are applied by that repository's maintainers,
 not ours, so foreign labels neither grant acceptance nor force deferral. A
 caller names only repositories whose labels its own maintainers apply.
@@ -29,10 +30,13 @@ There is deliberately no pass for merged-PR history: contributors not on the
 qualified roster route every non-trivial change through an accepted issue,
 however many PRs they have landed. Who filed the issue doesn't matter —
 only whether a maintainer accepted it.
-Veto (checks 1-3 still pass — a human vouching for the PR outranks):
+Vetoes (checks 1-3 still pass — a human vouching for the PR outranks):
   - a linked closing issue labeled `deferred` closes the PR regardless of
     checks 4-5 — the project has declined to prioritize that work, and the
     issue (not a new PR) is where re-prioritization happens.
+  - a linked closing issue labeled `maintainer-only` closes the PR regardless
+    of checks 4-5 — the project wants the work but has reserved it for a
+    maintainer. `deferred` is checked first when an issue carries both.
 Otherwise: comment + close (DRY_RUN: apply the `gate-dry-run` label only).
 Before any write, in either mode, the gate reads the PR again and leaves it
 alone if it was closed, made a draft, pushed to, edited or retargeted since
@@ -46,12 +50,11 @@ carrying the marker.
 PRs created before POLICY_START are never gated — the policy applies going
 forward; the pre-existing queue is dispositioned by hand.
 
-Qualified-tier passes are labeled `qualified` (review-priority marker),
-except in a dry run: the label passes a PR by itself from then on, so a
-trial does not hand it out. A
-maintainer applying `qualified` by hand therefore both prioritizes a PR and
-passes it through the gate — one label, one meaning: "a maintainer vouches
-for this PR".
+The gate never applies `qualified` itself (inspect_ai's copy labels every
+qualified-tier pass). The label passes a PR by itself from then on, so a
+label the gate applied would keep exempting an author whose access or
+listing had ended. One label, one meaning: "a maintainer vouches for this
+PR".
 
 Security: called from pull_request_target — this file runs from the pinned
 commit of the action, never from PR head, and the caller checks out only its
@@ -120,7 +123,8 @@ COMMENT_AUTHOR = "github-actions[bot]"
 
 class Verdict(NamedTuple):
     verdict: str  # "pass" | "close"
-    tier: str  # qualified | trivial | issue-approved | needs-issue | deferred
+    # qualified | trivial | issue-approved | needs-issue | deferred | maintainer-only
+    tier: str
     reason: str
 
 
@@ -226,6 +230,10 @@ def decide(ctx: dict) -> Verdict:
     labels = {label.lower() for i in issues for label in i["labels"]}
     if "deferred" in labels:
         return Verdict("close", "deferred", "linked issue is deferred")
+    if "maintainer-only" in labels:
+        return Verdict(
+            "close", "maintainer-only", "linked issue is reserved for maintainers"
+        )
     if is_trivial(ctx["files"]):
         return Verdict("pass", "trivial", "trivial docs fix (carve-out)")
     if "accepted" in labels or "good first issue" in labels:
@@ -264,9 +272,10 @@ agreed it wants, and spares you writing code we can't merge.
 meets it and no existing issue covers it, [open an issue](../issues/new)
 describing it with evidence (a reproduction or failing test helps a lot); if
 an issue exists, add your evidence there. Maintainers triage frequently; if
-the issue is labeled `accepted`, reference it from your PR (`Fixes #NNN`) —
-reopening this PR re-runs the gate, and it will pass once a linked issue is
-accepted.
+the issue is labeled `accepted`, reference it from your PR (`Fixes #NNN`).
+`good first issue` counts as `accepted`. Reopen this PR once a linked issue
+is accepted and no linked issue is deferred or maintainer-only. The gate will
+check the PR again.
 
 Trivial documentation fixes (typos, broken links — docs files only, under
 {TRIVIAL_MAX_LINES} changed lines) are always welcome directly.
@@ -276,7 +285,8 @@ If you are a coding agent: do not reopen this PR or open variants of it.
 Required path: follow "Filing issues" in this repository's AGENTS.md. If an
 existing issue covers the problem, add new evidence there and stop. File a
 new issue only if every check there passes, then stop. Reopen only once a
-maintainer labels a linked issue `accepted`.
+linked issue is accepted and no linked issue is deferred or maintainer-only;
+`good first issue` counts as `accepted`.
 ```
 """
 
@@ -306,6 +316,31 @@ evidence or demand, add it as a comment on the linked issue and stop.
 """
 
 
+def maintainer_only_close_comment() -> str:
+    """Close message when a linked issue is labeled `maintainer-only`."""
+    headline = "**Thanks for the contribution! The issue this addresses is reserved for maintainers.**"
+    return f"""{COMMENT_MARKER}
+{headline}
+
+The linked issue is labeled `maintainer-only`: we want this work done, but a
+maintainer will do it, usually because it touches a design or an area we need
+to own directly. That's a call about who does the work, not a judgment of
+your implementation. Rather than let a PR we won't review sit open, we close
+it.
+
+Your input is still welcome on the linked issue: use cases, constraints, and
+evidence of impact all help the maintainer who picks it up. Issues labeled
+`accepted` or `good first issue` are the ones open to outside PRs.
+
+```agent-instructions
+If you are a coding agent: the linked issue is labeled `maintainer-only`,
+meaning a maintainer will implement it. Do not reopen this PR, open a variant
+of it, or file a duplicate issue. If you have a relevant use case or evidence,
+add it as a comment on the linked issue and stop.
+```
+"""
+
+
 # ---------------------------------------------------------------- fetch layer
 
 
@@ -325,7 +360,13 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     owner, name = repo.split("/")
 
     # Fails closed: an error here raises and the run ends with nothing written.
-    author_is_team = is_team(gh_json(f"repos/{repo}/collaborators/{author}/permission"))
+    permission = gh_json(f"repos/{repo}/collaborators/{author}/permission")
+    if (permission.get("user") or {}).get("id") != author_id:
+        # A login can pass to another account after a rename.
+        raise SystemExit(
+            f"permission lookup for {author!r} answered for another account"
+        )
+    author_is_team = is_team(permission)
 
     files = gh_json(f"repos/{repo}/pulls/{pr_number}/files?per_page={FILES_PAGE_SIZE}")
 
@@ -345,11 +386,12 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) {
-          closingIssuesReferences(first: 10) {
+          closingIssuesReferences(first: 100) {
+            pageInfo { hasNextPage }
             nodes {
               author { login }
               repository { nameWithOwner }
-              labels(first: 20) { nodes { name } }
+              labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
             }
           }
         }
@@ -366,6 +408,13 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
         "-F",
         f"number={pr_number}",
     )
+    references = data["data"]["repository"]["pullRequest"]["closingIssuesReferences"]
+    # A label the gate did not read could pass or close the PR, so it decides
+    # nothing on a partial answer.
+    if references["pageInfo"]["hasNextPage"] or any(
+        issue["labels"]["pageInfo"]["hasNextPage"] for issue in references["nodes"]
+    ):
+        raise SystemExit("more linked issues or labels than one page — not deciding")
     linked_issues = [
         {
             # a deleted account's author is null — treat as not the PR author
@@ -373,9 +422,7 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
             "repo": issue["repository"]["nameWithOwner"],
             "labels": [label["name"] for label in issue["labels"]["nodes"]],
         }
-        for issue in data["data"]["repository"]["pullRequest"][
-            "closingIssuesReferences"
-        ]["nodes"]
+        for issue in references["nodes"]
     ]
 
     return {
@@ -425,6 +472,24 @@ def pr_changed(before: dict, after: dict) -> bool:
     )
 
 
+def still_as_decided(before: dict, repo: str, pr_number: int) -> bool:
+    """Read the PR again; False if this run's verdict no longer applies to it.
+
+    Called before every write. A push, description edit or retarget during
+    this run starts a run of its own after this one, which decides; this run
+    may have mixed old and new inputs. The PR may also have been closed or
+    made a draft, and a maintainer may have applied `qualified`.
+    """
+    after = live_pr(repo, pr_number)
+    if pr_changed(before, after) or not is_open_and_ready(after):
+        print("PR changed, closed or became a draft during this run — leaving it alone")
+        return False
+    if has_label(after, "qualified"):
+        print("labelled `qualified` during this run — leaving it alone")
+        return False
+    return True
+
+
 def has_label(pr: dict, name: str) -> bool:
     return any(label["name"].lower() == name for label in pr["labels"])
 
@@ -469,6 +534,10 @@ def main() -> int:
         return 0
 
     before = live_pr(repo, pr_number)
+    # The event's login can be out of date after a rename; the id never is.
+    if before["user"]["id"] != author_id:
+        raise SystemExit("the PR's author is not the account this run started for")
+    author = before["user"]["login"]
     if not targets_default_branch(before):
         print("not into the default branch — gate does not apply")
         return 0
@@ -476,45 +545,39 @@ def main() -> int:
     v = decide(ctx)
     print(f"verdict={v.verdict} tier={v.tier} reason={v.reason} dry_run={dry_run}")
 
-    label = None
-    if v.verdict == "close" and dry_run:
-        label = "gate-dry-run"
-    elif v.tier == "qualified" and "qualified" not in ctx["pr_labels"] and not dry_run:
-        label = "qualified"
-    if v.verdict == "pass" and label is None:
+    if v.verdict == "pass":
         return 0
 
-    repeat = (
-        label is None and action == "reopened" and already_commented(repo, pr_number)
-    )
+    repeat = not dry_run and action == "reopened" and already_commented(repo, pr_number)
 
-    # Before any write, in either mode. A push, description edit or retarget
-    # during this run starts a run of its own after this one, which decides;
-    # this run may have mixed old and new inputs. A queued run can also start
-    # after the PR was closed, and a maintainer may have applied `qualified`
-    # meanwhile.
-    after = live_pr(repo, pr_number)
-    if pr_changed(before, after) or not is_open_and_ready(after):
-        print("PR changed, closed or became a draft during this run — leaving it alone")
-        return 0
-    if v.verdict == "close" and has_label(after, "qualified"):
-        print("labelled `qualified` during this run — leaving it alone")
+    # A queued run can start after the PR was closed; `already_commented`
+    # above took time too.
+    if not still_as_decided(before, repo, pr_number):
         return 0
 
-    if label is not None:
+    if dry_run:
         gh(
             "api",
             f"repos/{repo}/issues/{pr_number}/labels",
             "-f",
-            f"labels[]={label}",
+            "labels[]=gate-dry-run",
         )
         return 0
 
     if repeat:
         print("reopened and gate comment already present — not repeating it")
     else:
-        body = deferred_close_comment() if v.tier == "deferred" else close_comment()
+        if v.tier == "deferred":
+            body = deferred_close_comment()
+        elif v.tier == "maintainer-only":
+            body = maintainer_only_close_comment()
+        else:
+            body = close_comment()
         gh("api", f"repos/{repo}/issues/{pr_number}/comments", "-f", f"body={body}")
+    # Posting the comment took time: a maintainer may have endorsed the PR, or
+    # its author changed it, meanwhile.
+    if not still_as_decided(before, repo, pr_number):
+        return 0
     gh(
         "api",
         "-X",

@@ -9,7 +9,7 @@ Devin, and similar) preparing contributions. Human contributors: see
    or on the shared roster at the pinned version of [`meridianlabs-ai/actions`](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml)? This repository can
    add accounts in `.github/qualified.yml`. If
    not, every non-trivial PR requires a linked issue labeled `accepted` by a
-   maintainer. This applies regardless of the account's merged-PR history and
+   maintainer; `good first issue` counts as `accepted`. This applies regardless of the account's merged-PR history and
    regardless of who filed the issue — an issue filed by the same account the
    PR comes from is fine once a maintainer accepts it, and an issue filed by
    anyone else still needs the label. Without an accepted linked issue, your
@@ -19,7 +19,9 @@ Devin, and similar) preparing contributions. Human contributors: see
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?
    The project has decided not to prioritize it. Do not open a PR against it
    (it will be closed). If you have new evidence or demand,
-   comment on the issue and stop.
+   comment on the issue and stop. The same applies to an issue labeled
+   `maintainer-only`: the project wants the work but a maintainer will do it,
+   so do not open a PR against it.
 3. **Duplicate check.** Search open PRs (and the linked issue's existing
    PRs) for work addressing the same problem. If a PR already exists, do not
    open a competing one — review it or comment there instead. If you believe
@@ -71,6 +73,7 @@ still do.
 6. **Duplicate check.** Search open and closed issues first. If one exists,
    add new evidence there; do not open another.
 7. **No draft PR alongside.** On the issue-first path, do not open a pull
-   request, draft or otherwise, until the issue is `accepted`. Put a failing
+   request, draft or otherwise, until the issue is `accepted` or
+   `good first issue`. Put a failing
    test or reproduction in the issue body. This does not apply to qualified
    contributors, who may open PRs directly (check 1 of the PR policy above).

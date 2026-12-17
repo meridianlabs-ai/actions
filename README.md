@@ -63,7 +63,7 @@ Dependabot bumps the pin. `tests/test_accepted_issue_rule.py` and
 scripts. Caller examples are in each `action.yml` header comment.
 
 - **`labels.json`** — the labels of the rule (`accepted`, `deferred`,
-  `qualified`, `gate-dry-run`, `stale`), with color and description.
+  `maintainer-only`, `qualified`, `gate-dry-run`, `stale`), with color and description.
 - **`sync-labels/`** — composite action: create each label in `labels.json`
   in the calling repo, or update its color and description. It never deletes
   or renames a label. The job needs `issues: write`. Run it on a schedule, by
@@ -81,8 +81,9 @@ scripts. Caller examples are in each `action.yml` header comment.
   lookup, not the event's author association) or is on the qualified list,
   that carries the `qualified` label, that is a trivial docs fix, or that
   closes an issue labeled `accepted` or `good first issue`; comment on and
-  close any other. Qualified PRs pass. For all others, a deferred issue
-  takes precedence over an accepted issue or a trivial docs fix. Only pull
+  close any other. Qualified PRs pass. For all others, a deferred issue,
+  then a maintainer-only issue, takes precedence over an accepted issue or a
+  trivial docs fix. The gate never applies `qualified` itself. Only pull
   requests into the default branch are gated. `dry-run` (the default) only
   labels what it would close, with `gate-dry-run`, and writes nothing else. `policy-start` is required: pull requests
   opened before it are never touched. The calling workflow checks out its

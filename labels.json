@@ -10,9 +10,14 @@
     "description": "Potential for future prioritization"
   },
   {
+    "name": "maintainer-only",
+    "color": "5319E7",
+    "description": "Issues: wanted, but reserved for a maintainer"
+  },
+  {
     "name": "qualified",
     "color": "1D76DB",
-    "description": "PRs: author is qualified, or a maintainer vouches for this PR"
+    "description": "PRs: a maintainer vouches for this PR"
   },
   {
     "name": "gate-dry-run",

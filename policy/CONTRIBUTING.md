@@ -14,8 +14,9 @@ There are two paths:
   applies regardless of your contribution history here, and regardless of
   who filed the issue — what matters is that a maintainer has accepted it.
   PRs that aren't linked to an accepted issue are closed automatically, with
-  a comment explaining the way forward; if a linked issue is later accepted,
-  reopen the PR and it will pass.
+  a comment explaining the way forward. Reopen once a linked issue is
+  accepted and no linked issue is deferred or maintainer-only. The gate will
+  check the PR again.
   **Exception:** trivial documentation fixes (typos, broken links — docs
   files only, under 25 changed lines) are always welcome directly. The gate
   checks a PR again whenever it is pushed to or edited. It checks PRs into
@@ -39,11 +40,17 @@ any opt-in suites (slow, API-key, Docker) that cover it, name them, and give
 their results. A PR without that statement is not ready for review.
 
 Issues a maintainer has labeled `deferred` are decisions not to prioritize
-that work right now. Qualified PRs pass. For all others, a deferred issue
-takes precedence over an accepted issue or a trivial docs fix. A PR that
-links one is closed automatically, even when it also links an accepted
-issue. Comment on the deferred issue with new evidence or demand if you
-think it should be revisited.
+that work right now. Comment on a deferred issue with new evidence or
+demand if you think it should be revisited.
+
+Issues labeled `maintainer-only` are work we want done but have reserved for
+a maintainer, usually because it touches a design or an area we need to own
+directly. Use cases and evidence are still welcome as comments on the issue.
+
+Qualified PRs pass. For all others, a deferred issue, then a maintainer-only
+issue, takes precedence over an accepted issue or a trivial docs fix. A PR
+that links one is closed automatically, even when it also links an accepted
+issue.
 
 **Why:** like most open-source projects, we now receive a large volume of
 unrequested, often agent-generated PRs. Reviewing a PR is time-consuming;

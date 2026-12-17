@@ -6,6 +6,7 @@ enforcement layers run against a fake `gh` that records the calls.
 """
 
 import importlib.util
+import json
 import pathlib
 import re
 import subprocess
@@ -26,6 +27,7 @@ spec.loader.exec_module(pr_gate)
 
 LOCAL_REPO = "meridianlabs-ai/some_repo"
 FOREIGN_REPO = "someone-else/their-fork"
+POLICY = REPO / "policy"
 ACTION = yaml.safe_load((REPO / "pr-gate" / "action.yml").read_text())
 
 
@@ -524,6 +526,32 @@ def test_close_comment_sends_readers_to_the_checks_before_filing(monkeypatch):
     assert "only if" in agent
 
 
+def test_close_comment_and_policy_agree_on_what_reopening_needs():
+    body = " ".join(pr_gate.close_comment().split())
+    human, _, agent = body.partition("```agent-instructions")
+    reopen = (
+        "once a linked issue is accepted and no linked issue is deferred or "
+        "maintainer-only"
+    )
+    alias = "`good first issue` counts as `accepted`"
+    for text in (human, agent):
+        assert reopen in text and alias in text
+        assert "it will pass" not in text
+    assert "The gate will check the PR again" in human
+    contributing = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
+    assert reopen in contributing and "it will pass" not in contributing
+    agents = " ".join((POLICY / "AGENTS.md").read_text().split())
+    check = agents[
+        agents.index("**Accepted-issue check.**") : agents.index("**Deferred check.**")
+    ]
+    assert alias in check
+    drafts = agents[
+        agents.index("draft or otherwise") - 400 : agents.index("draft or otherwise")
+        + 200
+    ]
+    assert "`accepted` or `good first issue`" in drafts
+
+
 def test_deferred_close_comment_is_distinct_and_marked():
     body = pr_gate.deferred_close_comment()
     assert pr_gate.COMMENT_MARKER in body
@@ -551,13 +579,16 @@ def test_pr_created_at_policy_start_is_not_grandfathered():
 # --- fetch layer: linked issues carry their repository ---
 
 
-def permission(level):
+def permission(level, user_id=999999):
     """GET /collaborators/{user}/permission, cut down to what the gate reads."""
     rank = ["pull", "triage", "push", "maintain", "admin"]
     held = {"none": -1, "read": 0, "triage": 1, "write": 2, "maintain": 3, "admin": 4}
     return {
         "permission": level,
-        "user": {"permissions": {k: i <= held[level] for i, k in enumerate(rank)}},
+        "user": {
+            "id": user_id,
+            "permissions": {k: i <= held[level] for i, k in enumerate(rank)},
+        },
     }
 
 
@@ -577,7 +608,9 @@ def test_team_is_whoever_holds_triage_or_more_right_now(level, team):
     assert pr_gate.is_team(permission(level)) is team
 
 
-@pytest.mark.parametrize("answer", [{}, {"user": None}, {"user": {"permissions": None}}])
+@pytest.mark.parametrize(
+    "answer", [{}, {"user": None}, {"user": {"permissions": None}}]
+)
 def test_an_answer_without_permissions_is_not_team(answer):
     assert pr_gate.is_team(answer) is False
 
@@ -593,9 +626,51 @@ def test_fetch_ctx_asks_for_the_authors_current_permission(monkeypatch, tmp_path
         return no_issues(*args)
 
     monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
-    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 1)
+    ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
     assert f"repos/{LOCAL_REPO}/collaborators/somebody/permission" in asked
     assert ctx["author_is_team"] is True
+
+
+def test_permission_answer_for_another_account_stops_the_run(monkeypatch, tmp_path):
+    # An old login can be taken by someone else after a rename.
+    monkeypatch.chdir(tmp_path)
+
+    def fake_gh_json(*args):
+        if args[0].endswith("/permission"):
+            return permission("write", user_id=31337)
+        return no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
+    with pytest.raises(SystemExit, match="account"):
+        pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
+
+
+def test_gate_looks_up_the_authors_login_as_it_is_now(monkeypatch):
+    # The event still carries the login from before a rename.
+    fake = FakeGitHub(make_ctx(), [], (live(HEAD_SHA, login="new-name"),))
+    seen = []
+
+    def fetch_ctx(repo, pr_number, author, author_id):
+        seen.append(author)
+        return fake.ctx
+
+    monkeypatch.setattr(pr_gate, "fetch_ctx", fetch_ctx)
+    monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
+    monkeypatch.setattr(pr_gate, "gh", fake.gh)
+    gate_env(monkeypatch, make_ctx(author="old-name"), "opened", "true")
+    assert pr_gate.main() == 0
+    assert seen == ["new-name"]
+
+
+def test_live_pr_by_another_account_stops_the_run(monkeypatch):
+    fake = FakeGitHub(make_ctx(), [], (live(HEAD_SHA, user_id=31337),))
+    monkeypatch.setattr(pr_gate, "fetch_ctx", pytest.fail)
+    monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
+    monkeypatch.setattr(pr_gate, "gh", fake.gh)
+    gate_env(monkeypatch, make_ctx(), "opened", "false")
+    with pytest.raises(SystemExit, match="account"):
+        pr_gate.main()
+    assert fake.calls == []
 
 
 def test_a_failed_permission_lookup_stops_the_run_without_a_write(monkeypatch):
@@ -621,12 +696,54 @@ def test_the_event_s_author_association_is_not_read():
     assert "author_association" not in (REPO / "pr-gate" / "action.yml").read_text()
 
 
-def graphql_response(nodes):
-    return {
-        "data": {
-            "repository": {"pullRequest": {"closingIssuesReferences": {"nodes": nodes}}}
-        }
+def graphql_response(nodes, more_issues=False, more_labels=False):
+    for node in nodes:
+        node["labels"].setdefault("pageInfo", {"hasNextPage": more_labels})
+    refs = {"nodes": nodes, "pageInfo": {"hasNextPage": more_issues}}
+    return {"data": {"repository": {"pullRequest": {"closingIssuesReferences": refs}}}}
+
+
+@pytest.mark.parametrize(
+    "more", [{"more_issues": True}, {"more_labels": True}], ids=["issues", "labels"]
+)
+def test_linked_issues_or_labels_beyond_one_page_stop_the_run(
+    monkeypatch, tmp_path, more
+):
+    # An `accepted` or a `deferred` the gate did not read could change the
+    # verdict either way, so it decides nothing.
+    monkeypatch.chdir(tmp_path)
+    node = {
+        "author": None,
+        "repository": {"nameWithOwner": LOCAL_REPO},
+        "labels": {"nodes": [{"name": "bug"}]},
     }
+
+    def fake_gh_json(*args):
+        if args[0] == "graphql":
+            return graphql_response([node], **more)
+        return no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
+    with pytest.raises(SystemExit, match="more"):
+        pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
+
+
+def test_linked_issue_labels_are_read_a_full_page_at_a_time(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    queries = []
+
+    def fake_gh_json(*args):
+        if args[0] == "graphql":
+            queries.append(args[2])
+        return no_issues(*args)
+
+    monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
+    pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
+    (query,) = queries
+    assert (
+        "labels(first: 100)" in query and "closingIssuesReferences(first: 100)" in query
+    )
+    assert query.count("hasNextPage") == 2
 
 
 def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
@@ -684,7 +801,7 @@ def test_fetch_ctx_lists_one_page_of_files(
             return [{"filename": "docs/index.qmd", "additions": 1, "deletions": 0}]
         if args[0].endswith("/labels"):
             return []
-        return graphql_response([])
+        return no_issues(*args)
 
     monkeypatch.setattr(pr_gate, "gh_json", fake_gh_json)
     pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
@@ -735,6 +852,8 @@ def live(
     base="main",
     fork_pushed_at="2026-11-23T10:00:00Z",
     labels=(),
+    login=None,
+    user_id=None,
 ):
     """The PR as GET /pulls/N returns it, with some of the fork metadata."""
     return {
@@ -744,6 +863,8 @@ def live(
         "draft": draft,
         "body": body,
         "labels": [{"name": name} for name in labels],
+        # None: FakeGitHub fills in the author the run was started for
+        "user": {"login": login, "id": user_id},
     }
 
 
@@ -755,7 +876,12 @@ class FakeGitHub:
         self.comments = comments
         # successive answers for the live PR; the last one repeats
         self.prs = [pr or live(HEAD_SHA) for pr in prs]
+        for pr in self.prs:
+            user = pr["user"] = dict(pr["user"])
+            user["login"] = user["login"] or ctx["author"]
+            user["id"] = user["id"] or ctx["author_id"]
         self.calls: list[tuple[str, ...]] = []
+        self.live_reads = 0
 
     def fetch_ctx(self, repo, pr_number, author, author_id):
         assert repo == self.ctx["repo"]
@@ -763,6 +889,7 @@ class FakeGitHub:
 
     def gh_json(self, *args):
         if args[0].endswith("/pulls/42"):
+            self.live_reads += 1
             return self.prs.pop(0) if len(self.prs) > 1 else self.prs[0]
         assert args[0].endswith("/comments"), args
         return self.comments
@@ -938,18 +1065,6 @@ def test_pass_verdict_does_not_close(monkeypatch):
     assert fake.labels_added == []
 
 
-def test_qualified_pass_labels_without_closing(monkeypatch):
-    fake = run_gate(monkeypatch, make_ctx(author_is_team=True))
-    assert fake.labels_added == ["labels[]=qualified"]
-    assert not fake.closed
-
-
-def test_dry_run_does_not_label_a_qualified_pass(monkeypatch):
-    # `qualified` passes a PR by itself later; a trial run must not hand it out.
-    fake = run_gate(monkeypatch, make_ctx(author_is_team=True), dry_run="true")
-    assert fake.calls == []
-
-
 BOTH_MODES = pytest.mark.parametrize("dry_run", ["true", "false"])
 
 
@@ -967,19 +1082,133 @@ BOTH_MODES = pytest.mark.parametrize("dry_run", ["true", "false"])
     ids=["closed", "draft", "head", "body", "base", "endorsed"],
 )
 def test_a_pr_that_changed_during_the_run_gets_no_write(monkeypatch, dry_run, now):
-    fake = run_gate(
-        monkeypatch, make_ctx(), dry_run=dry_run, prs=(live(HEAD_SHA), now)
-    )
+    fake = run_gate(monkeypatch, make_ctx(), dry_run=dry_run, prs=(live(HEAD_SHA), now))
     assert fake.calls == []
 
 
 @BOTH_MODES
-def test_qualified_label_is_not_added_to_a_pr_that_changed(monkeypatch, dry_run):
-    ctx = make_ctx(author_is_team=True)
-    fake = run_gate(
-        monkeypatch, ctx, dry_run=dry_run, prs=(live(HEAD_SHA), live("b" * 40))
-    )
+@pytest.mark.parametrize(
+    "who", [{"author_is_team": True}, {"author_id": 111222}], ids=["team", "listed"]
+)
+def test_a_qualified_pass_writes_nothing(monkeypatch, dry_run, who):
+    # `qualified` passes a PR by itself from then on, so the gate never
+    # applies it: someone whose access or listing ends is checked again on
+    # their next push. Only a maintainer applies the label.
+    fake = run_gate(monkeypatch, make_ctx(**who), dry_run=dry_run)
     assert fake.calls == []
+
+
+# --- maintainer-only veto: a linked issue reserved for maintainers closes
+# the PR for everyone below the qualified tier ---
+
+
+def test_maintainer_only_linked_issue_closes():
+    v = pr_gate.decide(make_ctx(linked_issues=[issue(["maintainer-only"])]))
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+@pytest.mark.parametrize("other", ["accepted", "good first issue"])
+def test_maintainer_only_overrides_acceptance_on_the_same_issue(other):
+    v = pr_gate.decide(make_ctx(linked_issues=[issue([other, "maintainer-only"])]))
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_maintainer_only_overrides_a_second_accepted_issue():
+    linked = [issue(["maintainer-only"]), issue(["accepted"])]
+    v = pr_gate.decide(make_ctx(linked_issues=linked))
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_maintainer_only_overrides_trivial_carveout():
+    v = pr_gate.decide(
+        make_ctx(
+            files=[{"filename": "README.md", "additions": 2, "deletions": 0}],
+            linked_issues=[issue(["maintainer-only"])],
+        )
+    )
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_maintainer_only_label_is_case_insensitive():
+    v = pr_gate.decide(make_ctx(linked_issues=[issue(["Maintainer-Only"])]))
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_deferred_is_reported_ahead_of_maintainer_only():
+    v = pr_gate.decide(make_ctx(linked_issues=[issue(["maintainer-only", "deferred"])]))
+    assert v.verdict == "close" and v.tier == "deferred"
+
+
+@pytest.mark.parametrize(
+    "who",
+    [{"author_is_team": True}, {"author_id": 111222}, {"pr_labels": ["qualified"]}],
+    ids=["team", "listed", "endorsed"],
+)
+def test_qualified_pr_passes_despite_maintainer_only(who):
+    v = pr_gate.decide(make_ctx(linked_issues=[issue(["maintainer-only"])], **who))
+    assert v.verdict == "pass" and v.tier == "qualified"
+
+
+def test_foreign_maintainer_only_issue_does_not_veto():
+    v = pr_gate.decide(
+        make_ctx(linked_issues=[issue(["maintainer-only"], repo=FOREIGN_REPO)])
+    )
+    assert v.verdict == "close" and v.tier == "needs-issue"
+
+
+def test_maintainer_only_in_a_named_repository_vetoes(monkeypatch):
+    monkeypatch.setattr(pr_gate, "ACCEPTED_ISSUE_REPOS", {"otherorg/core"})
+    linked = [issue(["maintainer-only"], repo="otherorg/core"), issue(["accepted"])]
+    v = pr_gate.decide(make_ctx(linked_issues=linked))
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_maintainer_only_close_comment_is_distinct_and_marked():
+    body = pr_gate.maintainer_only_close_comment()
+    assert pr_gate.COMMENT_MARKER in body
+    assert "maintainer-only" in body
+    assert body != pr_gate.close_comment()
+    assert body != pr_gate.deferred_close_comment()
+
+
+def test_maintainer_only_close_uses_maintainer_only_comment(monkeypatch):
+    fake = run_gate(monkeypatch, make_ctx(linked_issues=[issue(["maintainer-only"])]))
+    assert len(fake.posted_comments) == 1
+    assert (
+        fake.posted_comments[0][-1] == f"body={pr_gate.maintainer_only_close_comment()}"
+    )
+    assert fake.closed
+
+
+def test_maintainer_only_is_in_the_shared_text_and_the_labels():
+    for name in ("CONTRIBUTING.md", "AGENTS.md"):
+        assert "`maintainer-only`" in (POLICY / name).read_text(), name
+    labels = json.loads((REPO / "labels.json").read_text())
+    assert "maintainer-only" in {label["name"] for label in labels}
+
+
+CHANGES = {
+    "closed": live(HEAD_SHA, state="closed"),
+    "draft": live(HEAD_SHA, draft=True),
+    "head": live("b" * 40),
+    "body": live(HEAD_SHA, body="Fixes #2"),
+    "base": live(HEAD_SHA, base="release"),
+    "endorsed": live(HEAD_SHA, labels=("qualified",)),
+}
+
+
+@pytest.mark.parametrize("now", CHANGES.values(), ids=CHANGES.keys())
+def test_a_change_while_the_comment_was_posted_prevents_the_close(monkeypatch, now):
+    # The PR is read a third time, after the comment and just before closing.
+    fake = run_gate(monkeypatch, make_ctx(), prs=(live(HEAD_SHA), live(HEAD_SHA), now))
+    assert len(fake.posted_comments) == 1
+    assert not fake.closed
+
+
+def test_an_unchanged_pr_is_read_again_just_before_it_is_closed(monkeypatch):
+    fake = run_gate(monkeypatch, make_ctx())
+    assert fake.closed
+    assert fake.live_reads == 3
 
 
 # --- only pull requests into the default branch ---
@@ -1037,10 +1266,16 @@ def test_queued_run_leaves_a_pr_that_is_no_longer_open_and_ready(monkeypatch, no
 # --- settings a repository passes in ---
 
 
-def no_issues(*args):
-    if args[0].endswith("/permission"):
-        return permission("read")
-    return graphql_response([]) if args[0] == "graphql" else []
+def answers(user_id=999999):
+    def gh_json(*args):
+        if args[0].endswith("/permission"):
+            return permission("read", user_id)
+        return graphql_response([]) if args[0] == "graphql" else []
+
+    return gh_json
+
+
+no_issues = answers()
 
 
 def test_issue_in_a_named_repository_counts_as_local(monkeypatch):
@@ -1060,7 +1295,7 @@ def test_shared_and_local_qualified_lists_are_merged(monkeypatch, tmp_path, sett
     (tmp_path / ".github").mkdir()
     (tmp_path / ".github" / "qualified.yml").write_text("users:\n  - 111222\n")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_gate, "gh_json", no_issues)
+    monkeypatch.setattr(pr_gate, "gh_json", answers(555))
     ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 555)
     assert ctx["qualified_users"] == {555, 111222}
     assert pr_gate.decide(ctx).tier == "qualified"
@@ -1071,7 +1306,7 @@ def test_repository_without_its_own_list_uses_the_shared_one(
 ):
     settings.write_text("users:\n  - 555\n")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pr_gate, "gh_json", no_issues)
+    monkeypatch.setattr(pr_gate, "gh_json", answers(1))
     ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 1)
     assert ctx["qualified_users"] == {555}
 
@@ -1183,8 +1418,6 @@ def test_stale_action_goes_ahead_on_a_real_utc_start_date():
 
 # --- the policy text matches what the gate and the stale closer do ---
 
-POLICY = REPO / "policy"
-
 
 def test_policy_names_the_shared_roster_not_only_a_local_file():
     for name in ("CONTRIBUTING.md", "AGENTS.md"):
@@ -1202,8 +1435,9 @@ def test_policy_states_the_stale_timing_the_action_uses():
 
 def test_policy_states_the_order_the_gate_decides_in():
     order = (
-        "Qualified PRs pass. For all others, a deferred issue takes precedence "
-        "over an accepted issue or a trivial docs fix."
+        "Qualified PRs pass. For all others, a deferred issue, then a "
+        "maintainer-only issue, takes precedence over an accepted issue or a "
+        "trivial docs fix."
     )
     for path in (POLICY / "CONTRIBUTING.md", REPO / "README.md"):
         assert order in " ".join(path.read_text().split()), path.name
