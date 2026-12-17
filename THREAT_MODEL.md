@@ -259,7 +259,7 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   `actions/deploy-pages`.
 - The release workflows' "Rename the breaking changes heading" step writes
   with the Release Please App's token only to an open release PR that the
-  App opened from this repository's release branch, and only when the
+  App opened from the calling repository's release branch, and only when the
   branch's activity record shows that the head and every commit the PR adds
   over the target came from the App's own pushes, back to its last force
   push or creation of the branch. Commit authors and signatures are not

@@ -366,6 +366,9 @@ def test_release_without_breaking_changes_is_left_alone(tmp_path):
     ok(run())
     assert run.writes() == 0
     assert run.state["branches"][BRANCH]["changelog"] == changelog("### Bug Fixes", "### Bug Fixes")
+    # With nothing to rename, the provenance check makes no request and does not wait.
+    assert not [c for c in run.calls() if c[0] == "api" and (c[1].startswith(f"repos/{REPO}/activity") or c[1].startswith(f"repos/{REPO}/compare/") or c[1] == f"repos/{REPO}/branches/main")]
+    assert run.sleeps() == []
 
 
 @pytest.mark.parametrize("line", [f"{GENERATED} (extra)", f"#{GENERATED}", f" {GENERATED}", "### \u26a0\ufe0f BREAKING CHANGES", "### BREAKING CHANGES", f"* mentions {GENERATED} inline"])
@@ -558,9 +561,14 @@ def test_branch_carrying_another_accounts_push_is_not_written(activity, tmp_path
     assert run.state["prs"][0]["body"] == body(GENERATED)
 
 
-def test_body_only_rename_is_skipped_without_the_apps_pushes(tmp_path):
+@pytest.mark.parametrize(
+    "activity, parents",
+    [([push(HEAD, "other-bot[bot]", kind="force_push")], None), (RELEASE_PLEASE, {HEAD: [E], E: [BASE]})],
+    ids=["other-bots-push", "added-commit-the-app-did-not-push"],
+)
+def test_body_only_rename_is_skipped_without_the_apps_pushes(activity, parents, tmp_path):
     # CHANGELOG.md is already renamed, so the body edit is the only write the check guards.
-    run = Run(tmp_path, [pr()], {BRANCH: changelog(RENAMED)}, activity=[push(HEAD, "other-bot[bot]", kind="force_push")])
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(RENAMED)}, activity=activity, parents=parents)
     assert "Skipped #7:" in ok(run()).stdout
     assert run.write_calls() == []
     assert run.state["prs"][0]["body"] == body(GENERATED)

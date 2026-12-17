@@ -238,6 +238,13 @@ jobs:
           def fix(repo, target, author, pr):
               branch = pr["headRefName"]
               head = branch_head(repo, branch)
+              changelog = read_changelog(repo, head)
+              if changelog is None:
+                  print(f"{branch} has no {CHANGELOG}")
+              renamed = None if changelog is None else rename_newest_section(changelog)
+              body = rename(pr["body"])
+              if renamed == changelog and body == pr["body"]:
+                  return
               # The head and every commit the PR adds over the target must come from the App's pushes.
               # The writes below rely on this one check: the step does not read the PR or the
               # target again, because GitHub offers no condition on either for a write.
@@ -246,10 +253,7 @@ jobs:
               if not added or head not in added or not added <= pushed:
                   print(f"Skipped #{pr['number']}: its commits are not shown to come from the Release Please App's pushes")
                   return
-              changelog = read_changelog(repo, head)
-              if changelog is None:
-                  print(f"{branch} has no {CHANGELOG}")
-              elif (renamed := rename_newest_section(changelog)) != changelog:
+              if renamed != changelog:
                   commit = {
                       "branch": {"repositoryNameWithOwner": repo, "branchName": branch},
                       # A push after the head was read fails the commit instead of being overwritten.
@@ -259,7 +263,7 @@ jobs:
                   }
                   gh("api", "graphql", payload={"query": CREATE_COMMIT, "variables": {"input": commit}})
                   print(f"Renamed the heading in {CHANGELOG} on {branch}")
-              if (body := rename(pr["body"])) != pr["body"]:
+              if body != pr["body"]:
                   gh("api", "-X", "PATCH", f"repos/{repo}/pulls/{pr['number']}", payload={"body": body})
                   print(f"Renamed the heading in the body of #{pr['number']}")
 
