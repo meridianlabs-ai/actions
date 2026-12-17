@@ -279,7 +279,14 @@ jobs:
               if not prs:
                   print(f"No open release PR on {target}")
               for pr in prs:
-                  fix(repo, target, author, pr)
+                  try:
+                      fix(repo, target, author, pr)
+                  except subprocess.CalledProcessError as e:
+                      if "--input" in e.cmd:
+                          raise
+                      # A lookup before the check: its URL and GitHub's message can name an unverified branch.
+                      print(f"::error::#{pr['number']}: a GitHub {e.cmd[2].split('?')[0].split('/')[3]} lookup failed")
+                      sys.exit(1)
 
 
           if __name__ == "__main__":

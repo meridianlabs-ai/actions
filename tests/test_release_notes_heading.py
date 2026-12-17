@@ -164,6 +164,9 @@ elif args[:1] == ["api"]:
     assert url.path.startswith(prefix), args
     raw, query = url.path[len(prefix):], url.query
     path = urllib.parse.unquote(raw)
+    if path == "activity" and state.get("fail_activity"):
+        # GitHub's message can echo the request, ref included.
+        fail(f"gh: Service Unavailable (HTTP 503) for {args[1]}")
     if path == "activity":
         params = urllib.parse.parse_qs(query)
         assert params["per_page"] == ["100"], args
@@ -271,6 +274,7 @@ class Run:
         *,
         target: str = "main",
         fail_writes: bool = False,
+        fail_activity: bool = False,
         activity: list[dict] = RELEASE_PLEASE,
         app_bot: str = APP_BOT,
         parents: dict[str, list[str]] | None = None,
@@ -296,6 +300,7 @@ class Run:
             "commits": [],
             "patches": [],
             "fail_writes": fail_writes,
+            "fail_activity": fail_activity,
             # The PR body edit fails once, after the commit has been made.
             "fail_patch": fail_patch,
         }
@@ -450,6 +455,16 @@ def test_failed_write_fails_the_step_with_an_error_annotation(tmp_path):
     assert run.state["prs"][0]["body"] == body(GENERATED)
 
 
+def test_failed_lookup_names_the_pr_by_number_only(tmp_path):
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, fail_activity=True)
+    r = run()
+    assert r.returncode == 1
+    assert "::error::#7: a GitHub activity lookup failed" in r.stdout
+    # Neither the raw nor the encoded ref, nor GitHub's message.
+    assert "release-please" not in r.stdout + r.stderr and "HTTP 503" not in r.stdout + r.stderr
+    assert run.write_calls() == []
+
+
 def test_large_changelog_round_trips(tmp_path):
     # Over 1 MB the contents API returns no content, so the step reads the blob.
     big = changelog(GENERATED) + "".join(f"## 0.0.{i} (2020-01-01)\n\n- note \u00e9 {i}\n\n" for i in range(40000))
@@ -581,6 +596,14 @@ def test_body_only_rename_is_skipped_without_the_apps_pushes(activity, parents, 
     assert "Skipped #7:" in ok(run()).stdout
     assert run.write_calls() == []
     assert run.state["prs"][0]["body"] == body(GENERATED)
+
+
+def test_changelog_only_rename_is_skipped_when_the_retry_shows_another_accounts_push(tmp_path):
+    # The second read shows the head, pushed by a person: the SHA alone is not enough.
+    run = Run(tmp_path, [pr(heading=RENAMED)], {BRANCH: changelog(GENERATED)}, stale_activity=[], activity=[push(HEAD, PERSON, kind="force_push")])
+    assert "Skipped #7:" in ok(run()).stdout
+    assert activity_reads(run) == 2 and run.sleeps() == [5]
+    assert run.write_calls() == []
 
 
 def test_missing_changelog_with_a_body_edit_is_skipped_by_number_only(tmp_path):
