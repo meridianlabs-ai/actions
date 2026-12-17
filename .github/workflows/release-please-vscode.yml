@@ -284,8 +284,8 @@ jobs:
 
 
           def quoted(name):
-              """A branch or ref name for a REST path or query, with reserved characters such as # and % encoded."""
-              return urllib.parse.quote(name, safe="/")
+              """A branch or ref name as one REST path segment or query value: every reserved character, / too, encoded."""
+              return urllib.parse.quote(name, safe="")
 
 
           def branch_head(repo, branch):

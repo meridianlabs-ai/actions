@@ -160,10 +160,10 @@ elif args[:1] == ["api"] and value("--input"):
         data = "{}"
 elif args[:1] == ["api"]:
     url = urllib.parse.urlsplit(args[1])
-    path, query = urllib.parse.unquote(url.path), url.query
     prefix = f"repos/{repo}/"
-    assert path.startswith(prefix), args
-    path = path[len(prefix):]
+    assert url.path.startswith(prefix), args
+    raw, query = url.path[len(prefix):], url.query
+    path = urllib.parse.unquote(raw)
     if path == "activity":
         params = urllib.parse.parse_qs(query)
         assert params["per_page"] == ["100"], args
@@ -172,8 +172,12 @@ elif args[:1] == ["api"]:
         branch = state["branches"][ref[len("refs/heads/"):]]
         # GitHub had not yet recorded the newest push at the first read, when the test says so.
         data = json.dumps(branch.pop("stale_activity") if "stale_activity" in branch else branch["activity"])
-    elif path.startswith("branches/"):
-        name = path[len("branches/"):]
+    elif raw.startswith("branches/"):
+        name = raw[len("branches/"):]
+        if "/" in name:
+            # GitHub reads a raw slash as another path segment (branches/x/protection is another route).
+            fail("gh: Not Found (HTTP 404)")
+        name = urllib.parse.unquote(name)
         if name in state["branches"]:
             data = json.dumps({"commit": {"sha": state["branches"][name]["head"]}})
         elif name in state["targets"]:
@@ -246,6 +250,18 @@ def push(after: str, actor: str | None = APP_BOT, kind: str = "push", before: st
 RELEASE_PLEASE = [push(HEAD, kind="force_push")]
 
 
+SLEEP_STUB = """import os, time
+
+
+def sleep(seconds):
+    with open(os.environ["FAKE_SLEEP_LOG"], "a") as log:
+        log.write(f"{seconds}\\n")
+
+
+time.sleep = sleep
+"""
+
+
 class Run:
     def __init__(
         self,
@@ -287,7 +303,13 @@ class Run:
             for b in state["branches"].values():
                 b["stale_activity"] = stale_activity
         (self.store / "state.json").write_text(json.dumps(state))
-        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_GH_DIR": str(self.store), "GH_TOKEN": "token", "REPO": REPO, "TARGET_BRANCH": target, "RELEASE_AUTHOR": app_bot}
+        # time.sleep only records its argument, so the step's wait for GitHub's activity record costs no time.
+        site = tmp_path / "site"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(SLEEP_STUB)
+        self.sleep_log = tmp_path / "sleeps.log"
+        pythonpath = os.pathsep.join(filter(None, [str(site), os.environ.get("PYTHONPATH")]))
+        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}", "PYTHONPATH": pythonpath, "FAKE_SLEEP_LOG": str(self.sleep_log), "FAKE_GH_DIR": str(self.store), "GH_TOKEN": "token", "REPO": REPO, "TARGET_BRANCH": target, "RELEASE_AUTHOR": app_bot}
         self.tmp_path = tmp_path
 
     def __call__(self) -> subprocess.CompletedProcess:
@@ -301,6 +323,9 @@ class Run:
     def calls(self) -> list[list[str]]:
         log = self.store / "calls.log"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def sleeps(self) -> list[float]:
+        return [float(s) for s in self.sleep_log.read_text().split()] if self.sleep_log.exists() else []
 
     def writes(self) -> int:
         return len(self.state["commits"]) + len(self.state["patches"])
@@ -325,6 +350,8 @@ def test_heading_is_renamed_in_the_body_and_the_newest_changelog_section(tmp_pat
     assert commit["expectedHeadOid"] == HEAD
     assert commit["message"]["headline"].startswith("chore: ")
     assert state["patches"] == [7]
+    # The activity record already showed the head: one read, no wait.
+    assert activity_reads(run) == 1 and run.sleeps() == []
 
 
 def test_running_again_changes_nothing(tmp_path):
@@ -388,6 +415,9 @@ def test_component_release_branch_and_hotfix_target_are_handled(tmp_path):
     component = f"release-please--branches--{target}--components--inspect+ai"
     run = Run(tmp_path, [pr(9, branch=component, base=target)], {component: changelog(GENERATED)}, target=target)
     ok(run())
+    # Each name is one path segment, its slash sent as %2F.
+    lookups = [c[1] for c in run.calls() if c[0] == "api" and c[1].startswith(f"repos/{REPO}/branches/")]
+    assert len(lookups) == 2 and all("%2F" in c and "/" not in c[len(f"repos/{REPO}/branches/"):] for c in lookups)
     assert run.state["branches"][component]["changelog"] == changelog(RENAMED)
     assert run.state["patches"] == [9]
 
@@ -470,13 +500,13 @@ def test_push_recorded_after_the_first_read_is_waited_for(stale, tmp_path):
     run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, stale_activity=stale)
     ok(run())
     assert renamed_both(run)
-    assert activity_reads(run) == 2
+    assert activity_reads(run) == 2 and run.sleeps() == [5]
 
 
 def test_push_never_recorded_is_skipped_after_the_second_read(tmp_path):
     run = Run(tmp_path, [pr()], {BRANCH: changelog(GENERATED)}, activity=[])
     assert "Skipped #7:" in ok(run()).stdout
-    assert activity_reads(run) == 2
+    assert activity_reads(run) == 2 and run.sleeps() == [5]
     assert run.write_calls() == []
 
 
@@ -497,6 +527,7 @@ def test_push_never_recorded_is_skipped_after_the_second_read(tmp_path):
         [push(HEAD, before=BASE), push(BASE, PERSON, kind="branch_creation", before="0" * 40)],
         # The App's pushes alone, with no force push or creation to anchor them.
         [push(HEAD, before=BASE)],
+        [push(HEAD, "other-bot[bot]", kind="force_push")],
     ],
     ids=[
         "person-pushed-the-head",
@@ -511,6 +542,7 @@ def test_push_never_recorded_is_skipped_after_the_second_read(tmp_path):
         "branch-created-at-the-head",
         "person-created-the-branch",
         "app-pushes-without-an-anchor",
+        "other-bot-force-pushed",
     ],
 )
 def test_branch_carrying_another_accounts_push_is_not_written(activity, tmp_path):
@@ -523,6 +555,14 @@ def test_branch_carrying_another_accounts_push_is_not_written(activity, tmp_path
     assert BRANCH not in out and PERSON not in out
     assert run.write_calls() == []
     assert run.state["branches"][BRANCH]["changelog"] == changelog(GENERATED)
+    assert run.state["prs"][0]["body"] == body(GENERATED)
+
+
+def test_body_only_rename_is_skipped_without_the_apps_pushes(tmp_path):
+    # CHANGELOG.md is already renamed, so the body edit is the only write the check guards.
+    run = Run(tmp_path, [pr()], {BRANCH: changelog(RENAMED)}, activity=[push(HEAD, "other-bot[bot]", kind="force_push")])
+    assert "Skipped #7:" in ok(run()).stdout
+    assert run.write_calls() == []
     assert run.state["prs"][0]["body"] == body(GENERATED)
 
 
