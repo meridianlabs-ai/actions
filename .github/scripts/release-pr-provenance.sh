@@ -246,14 +246,16 @@ check_created_release() {
       return 1
     fi
   fi
+  # The runner reads the outputs even from a failed step, so the flag comes
+  # last: a write cut short never says the release was handed on.
   {
-    echo "release_created<<EOF"; echo "true"; echo "EOF"
-    echo "tag_name<<EOF"; echo "$tag"; echo "EOF"
-    echo "sha<<EOF"; echo "$sha"; echo "EOF"
-    echo "html_url<<EOF"; echo "$url"; echo "EOF"
     if [ "${1:-}" = "notes" ]; then
       echo "body<<$delimiter"; printf '%s\n' "$notes"; echo "$delimiter"
     fi
+    echo "sha<<EOF"; echo "$sha"; echo "EOF"
+    echo "html_url<<EOF"; echo "$url"; echo "EOF"
+    echo "tag_name<<EOF"; echo "$tag"; echo "EOF"
+    echo "release_created<<EOF"; echo "true"; echo "EOF"
   } >> "$GITHUB_OUTPUT"
   echo "Release $tag at $sha, merged in #$RELEASE_PR"
 }

@@ -121,11 +121,11 @@ with open(os.environ["FAKE_SLEEP_LOG"], "a") as log:
 '''
 
 FAKE_CURL = f'''#!{sys.executable}
-"""Stand-in for curl: records the --data payload in $FAKE_CURL_LOG."""
+"""Stand-in for curl: records the --data payload in $FAKE_CURL_LOG, and fails on a second post."""
 import os, sys
 
 args = sys.argv[1:]
-with open(os.environ["FAKE_CURL_LOG"], "w") as log:
+with open(os.environ["FAKE_CURL_LOG"], "x") as log:
     log.write(args[args.index("--data") + 1])
 '''
 
@@ -540,6 +540,8 @@ def test_a_plain_tag_of_a_release_pr_merge_commit_is_output(tmp_path, kind, tag)
     assert run.result.returncode == 0, run.log
     expected = {"release_created": "true", "tag_name": tag, "sha": MERGE_SHA, "html_url": f"https://github.com/{REPO}/releases/tag/{tag}"}
     assert run.outputs == ({**expected, "body": NOTES} if kind == "python" else expected)
+    # The runner reads the outputs of a failed step too, so a write cut short must not end with the flag set.
+    assert list(run.outputs) == (["body"] if kind == "python" else []) + ["sha", "html_url", "tag_name", "release_created"]
     assert run.result.stdout == f"Release {tag} at {MERGE_SHA}, merged in #{RELEASE_PR}\n"
     assert [call[1] for call in run.gh_calls] == [f"repos/{REPO}/releases/{RELEASE_ID}", f"repos/{REPO}/commits/refs/tags/{tag}", f"repos/{REPO}/pulls/{RELEASE_PR}"]
     if kind == "python":
