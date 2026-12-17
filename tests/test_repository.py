@@ -92,8 +92,8 @@ def test_release_key_is_read_only_in_the_release_please_environment():
         for job_name, other in doc["jobs"].items():
             if job_name != "release-please":
                 dumped = yaml.safe_dump(other)
-                assert "environment" not in other and "secrets" not in other, (name, job_name)
-                assert "secrets." not in dumped and "secrets[" not in dumped, (name, job_name)
+                # Any mention of the secrets context: dotted, indexed, whole, or with spaces.
+                assert "environment" not in other and "secrets" not in dumped, (name, job_name)
         call = doc.get("on", doc.get(True))["workflow_call"]
         assert {k: v["required"] for k, v in call["secrets"].items()} == RELEASE_SECRETS, name
         # The header's caller example passes each declared secret by name and nothing else.

@@ -21,10 +21,10 @@ name: Release Please — Python package (reusable)
 # environment and reads RELEASE_PLEASE_APP_PRIVATE_KEY (and
 # SLACK_APPROVALS_WEBHOOK_URL, if set) from it. Set up the environment as
 # README.md says: deployment branches limited to the release branch
-# ("Selected branches and tags", the default branch; for a hotfix, give the
-# maintenance branch the release branch's protections first, then admit it
-# only while it cuts the hotfix and remove it afterwards), no required reviewers
-# (the job runs on every push), and the key held only there. The caller still
+# ("Selected branches and tags", the default branch), no required reviewers
+# (the job runs on every push), and the key held only there. A release from
+# any other branch is refused by the environment until that branch is added
+# to its deployment branches; the release runbook covers hotfixes. The caller still
 # passes the secrets, by name or with `secrets: inherit`; GitHub gives this
 # job the environment's value. After every caller has moved, follow the
 # README's sequence: remove the other copies of the key, rotate it and revoke

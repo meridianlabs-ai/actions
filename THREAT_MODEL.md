@@ -128,7 +128,7 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   default branch. The App's identity does not show which workflow opened
   that PR or made the release, a retried older release included, so what
   bounds the commit is the merge into the protected branch and the review
-  its rules require: `main` in inspect_vscode
+  its rules required when that PR merged: `main` in inspect_vscode
   requires an approval.
 - **A built docs site is repo output.** In `publish-docs.yml` the `build`
   job runs the calling repo's code at the release tag (its install, Quarto's
