@@ -204,9 +204,11 @@ action change with the code, as listed in rollout step 2.
   recreated environment, admits no other branch or workflow, since the
   trust also pins `job_workflow_ref`. That pin admits any run of the file
   on `main`, a re-run of an earlier KMS-enabled run included, since a
-  re-run keeps its original commit and ref. AWS admins of the account can also
-  sign, by changing the key policy or the role, and are trusted as the
-  organization's owners are, who can add a key to the App.
+  re-run keeps its original commit and ref. The design also trusts anyone
+  who can administer the signing account, directly or through the
+  management account: they can change the key policy or the role to sign
+  as either App, even without a GitHub role, as an organization owner can
+  add a key to the App.
 - **Trust conditions fail closed.** AWS rejects a token whose `sub` or
   `job_workflow_ref` differs from the configured value, so a change to the
   repository's OIDC subject template or to the claim's format stops
@@ -264,7 +266,8 @@ action change with the code, as listed in rollout step 2.
     literal one.
   - The first revision of `main` that names the new environment contains
     the fix to the workflow and the scripts it checks out: both jobs run
-    hourly and on dispatch at the latest commit of `main`.
+    hourly on the default branch and can be dispatched on `main` as soon
+    as the change lands.
   - The installation stays suspended until the owners decide to lift it,
     and they lift it only once every superseded App key that could have
     signed, from containment or from a failed or abandoned restore, has
