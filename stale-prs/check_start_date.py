@@ -1,7 +1,7 @@
 """Stop the stale-prs action unless start-date is a real UTC date and time.
 
-actions/stale treats an empty or unparseable start-date as "no cutoff", which
-would put every old pull request in scope. Reads START_DATE.
+actions/stale treats an empty start-date as "no cutoff", which would put
+every old pull request in scope, and accepts loose forms such as `2027`. Reads START_DATE.
 """
 
 import datetime

@@ -214,17 +214,20 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   pull request comes from anyone. The action executes only `pr_gate.py`
   from the commit the caller pinned. The caller's workflow checks out its
   base branch, never the pull request's head, and only to read
-  `.github/qualified.yml`. The script reads API metadata: the changed
-  files' names and line counts, labels, and the linked issues' labels and
-  repositories. Whether the author is team comes from a lookup of what the
+  `.github/qualified.yml`. The script reads API data: the pull
+  request (its body and comments are only compared against fixed strings),
+  the changed files' names and line counts, labels, the author's permission,
+  and the linked issues' state, labels and repositories. Whether the author is team comes from a lookup of what the
   account holds on the repository now, never from the event's author
   association, and a lookup that fails ends the job with nothing written.
   The pull request's title and body never reach a shell, and
   the author, number and dates arrive through `env:`. A label counts only
   from the caller's own repository or one the caller names in
   `accepted-issue-repos`, because whoever can label there can pass or close
-  a pull request here. What the gate can do with its token is comment,
-  label and close; it cannot merge or push. `qualified.yml` here is trusted
+  a pull request here. The script comments, labels and
+  closes. Its token could also edit or relabel issues and pull requests; it
+  cannot merge or push. A bot is trusted only by its account id on the
+  qualified list, never for being a bot. `qualified.yml` here is trusted
   as `main` is: a change to it is a reviewed pull request, and reaches a
   caller only when its pin moves.
 - **Upstream `main` is trusted.** The scheduled suites run upstream

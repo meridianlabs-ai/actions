@@ -7,7 +7,7 @@
   {
     "name": "deferred",
     "color": "d93f0b",
-    "description": "Potential for future prioritization"
+    "description": "Issues: not prioritized now; linked outside PRs are closed"
   },
   {
     "name": "maintainer-only",
@@ -22,7 +22,7 @@
   {
     "name": "gate-dry-run",
     "color": "FBCA04",
-    "description": "PRs: the gate would have closed this (dry run)"
+    "description": "PRs: the gate would have closed this when it last failed (dry run)"
   },
   {
     "name": "stale",

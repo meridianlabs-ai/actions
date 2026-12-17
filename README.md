@@ -64,6 +64,8 @@ scripts. Caller examples are in each `action.yml` header comment.
 
 - **`labels.json`** — the labels of the rule (`accepted`, `deferred`,
   `maintainer-only`, `qualified`, `gate-dry-run`, `stale`), with color and description.
+  `good first issue`, GitHub's default label, also counts as `accepted` and
+  is not synced.
 - **`sync-labels/`** — composite action: create each label in `labels.json`
   in the calling repo, or update its color and description. It never deletes
   or renames a label. The job needs `issues: write`. Run it on a schedule, by
@@ -77,23 +79,20 @@ scripts. Caller examples are in each `action.yml` header comment.
   text between the markers in the repo's `CONTRIBUTING.md` or `AGENTS.md`
   differs from `policy/`, or when a file or its markers are missing.
 - **`pr-gate/`** — composite action: on `pull_request_target`, pass a pull
-  request whose author holds triage or more on the repo (a permission
-  lookup, not the event's author association) or is on the qualified list,
-  that carries the `qualified` label, that is a trivial docs fix, or that
-  closes an issue labeled `accepted` or `good first issue`; comment on and
-  close any other. The gate passes PRs from qualified contributors and PRs
-  a maintainer labels `qualified`. For other PRs, a linked `deferred` or
-  `maintainer-only` issue overrides acceptance and the trivial docs
-  exception. The gate never applies `qualified` itself, and decides again
-  before every write. Only pull
-  requests into the default branch are gated. `dry-run` (the default) only
-  labels what it would close, with `gate-dry-run`, and writes nothing else. `policy-start` is required: pull requests
-  opened before it are never touched. The calling workflow checks out its
-  base branch only and runs nothing from the pull request.
+  request into the default branch or comment on it and close it, under the
+  accepted-issue rule. The rules are in the header of `pr-gate/pr_gate.py`;
+  `policy/CONTRIBUTING.md` states them for contributors. `dry-run` (the
+  default) only labels what it would close, with `gate-dry-run`.
+  `policy-start` is required: pull requests opened before it are never
+  touched. The calling workflow checks out its base branch only and runs
+  nothing from the pull request.
 - **`qualified.yml`** — the qualified list every caller of `pr-gate` shares,
-  as numeric account ids. A repo adds its own in `.github/qualified.yml`. A
-  change here reaches a caller when its pin moves; until then a maintainer
-  can apply the `qualified` label to a pull request.
+  as numeric account ids, including the bots that open pull requests
+  (Dependabot, the release bot). A repo adds its own in
+  `.github/qualified.yml`. A change here reaches a caller when its pin
+  moves. Until then a maintainer can apply the `qualified` label to a pull
+  request, which passes it on every later run; for one the gate already
+  closed, apply the label first and then reopen it.
 - **`stale-prs/`** — composite action: warn on a non-draft pull request
   after 60 days without activity and close it 7 days later, for pull
   requests opened after `start-date`, which must be a real UTC date

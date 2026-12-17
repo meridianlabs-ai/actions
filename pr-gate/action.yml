@@ -1,8 +1,8 @@
 name: PR gate
 description: >-
-  Enforce the contribution policy on a pull request: pass it if its author is
-  qualified, it is a trivial docs fix or a linked issue is labeled `accepted`;
-  otherwise comment and close it. See design/contribution-gate.md.
+  Enforce the contribution policy on a pull request into the default branch:
+  pass it or, with dry-run "false", comment on and close it (by default only
+  label it `gate-dry-run`). The rules are in pr_gate.py's header.
 
 # The rules are in pr_gate.py's header. The qualified list is qualified.yml at
 # the root of this repository, at the pinned commit, plus the calling repo's
@@ -55,8 +55,8 @@ inputs:
     required: true
   dry-run:
     description: >-
-      "false" to comment on and close a failing PR. Anything else only applies
-      the `gate-dry-run` label to it.
+      Exactly "false" (lowercase) to comment on and close a failing PR.
+      Anything else only applies the `gate-dry-run` label to it.
     default: "true"
   docs-globs:
     description: >-
@@ -66,8 +66,9 @@ inputs:
     default: ""
   accepted-issue-repos:
     description: >-
-      Space-separated owner/name of other repositories whose `accepted` and
-      `deferred` labels also count. Name only repositories whose labels this
+      Space-separated owner/name of other repositories whose issue labels
+      (`accepted`, `good first issue`, `deferred`, `maintainer-only`) also
+      count. Name only repositories whose labels this
       repo's own maintainers apply.
     default: ""
   project-name:

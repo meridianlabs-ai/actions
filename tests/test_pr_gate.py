@@ -543,17 +543,43 @@ def test_close_comment_sends_readers_to_the_checks_before_filing(monkeypatch):
 def test_close_comment_and_policy_agree_on_what_reopening_needs():
     body = " ".join(pr_gate.close_comment().split())
     human, _, agent = body.partition("```agent-instructions")
+    # An outside author often cannot reopen a PR someone else closed, and
+    # accepting the issue starts no run: a maintainer reopens it.
     reopen = (
-        "once a linked issue is accepted and no linked issue is deferred or "
-        "maintainer-only"
+        "Once a linked issue is accepted and none is deferred or "
+        "maintainer-only, comment on the PR asking a maintainer to reopen it. "
+        "The gate will check it again."
     )
     alias = "`good first issue` counts as `accepted`"
-    for text in (human, agent):
-        assert reopen in text and alias in text
-        assert "it will pass" not in text
-    assert "The gate will check the PR again" in human
+    assert reopen in human and alias in human
+    assert "ask a maintainer to reopen" in agent and alias in agent
+    assert "none is deferred or maintainer-only" in agent
     contributing = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
-    assert reopen in contributing and "it will pass" not in contributing
+    assert reopen in contributing
+    for text in (human, agent, contributing):
+        assert "it will pass" not in text
+        assert "Reopen once" not in text and "Reopen this PR" not in text
+
+
+def test_close_comment_says_which_files_are_docs_and_where_issues_count(monkeypatch):
+    monkeypatch.setattr(pr_gate, "DOCS_GLOBS", ["README.md", "guide/*.md"])
+    human = " ".join(pr_gate.close_comment().split())
+    assert "`README.md`, `guide/*.md`" in human
+    assert "always welcome" not in human
+    assert "in this repository" in human
+
+
+def test_label_descriptions_say_what_the_gate_does_with_them():
+    labels = {
+        l["name"]: l["description"]
+        for l in json.loads((REPO / "labels.json").read_text())
+    }
+    assert "closed" in labels["deferred"] and labels["deferred"].startswith("Issues:")
+    assert "last" in labels["gate-dry-run"]  # the label is not taken off again
+
+
+def test_agent_policy_says_good_first_issue_counts():
+    alias = "`good first issue` counts as `accepted`"
     agents = " ".join((POLICY / "AGENTS.md").read_text().split())
     check = agents[
         agents.index("**Accepted-issue check.**") : agents.index("**Deferred check.**")
@@ -1609,8 +1635,13 @@ def test_policy_states_the_order_the_gate_decides_in():
         "`maintainer-only` issue overrides acceptance and the trivial docs "
         "exception."
     )
-    for path in (POLICY / "CONTRIBUTING.md", POLICY / "AGENTS.md", REPO / "README.md"):
+    for path in (POLICY / "CONTRIBUTING.md", POLICY / "AGENTS.md"):
         assert order in " ".join(path.read_text().split()), path.name
+    # The README and the action point at the one full statement of the rule
+    # for maintainers instead of repeating it.
+    readme = " ".join((REPO / "README.md").read_text().split())
+    assert "The rules are in the header of `pr-gate/pr_gate.py`" in readme
+    assert "pr_gate.py's header" in ACTION["description"]
     # A maintainer's own PR against such an issue is not closed.
     assert "it will be closed" not in (POLICY / "AGENTS.md").read_text()
 

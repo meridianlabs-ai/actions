@@ -12,7 +12,8 @@ Devin, and similar) preparing contributions. Human contributors: see
    maintainer; `good first issue` counts as `accepted`. This applies regardless of the account's merged-PR history and
    regardless of who filed the issue — an issue filed by the same account the
    PR comes from is fine once a maintainer accepts it, and an issue filed by
-   anyone else still needs the label. Without an accepted linked issue, your
+   anyone else still needs the label. The issue must be open and in this
+   repository. Without an accepted linked issue, your
    PR will be closed automatically. Do not open it: if your finding passes
    the checks in "Filing issues" below, file an issue and stop; open the PR
    only after a maintainer accepts the issue.

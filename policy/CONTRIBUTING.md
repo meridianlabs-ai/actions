@@ -13,12 +13,12 @@ There are two paths:
   `good first issue` counts as `accepted`. This
   applies regardless of your contribution history here, and regardless of
   who filed the issue — what matters is that a maintainer has accepted it.
-  PRs that aren't linked to an accepted issue are closed automatically, with
-  a comment explaining the way forward. Reopen once a linked issue is
-  accepted and no linked issue is deferred or maintainer-only. The gate will
-  check the PR again.
+  PRs that aren't linked to an open, accepted issue in this repository are
+  closed automatically, with a comment explaining the way forward. Once a
+  linked issue is accepted and none is deferred or maintainer-only, comment
+  on the PR asking a maintainer to reopen it. The gate will check it again.
   **Exception:** trivial documentation fixes (typos, broken links — docs
-  files only, under 25 changed lines) are always welcome directly. The gate
+  files only, under 25 changed lines) are welcome directly. The gate
   checks a PR again whenever it is pushed to or edited. It checks PRs into
   the default branch only, because GitHub ignores `Fixes #NNN` on any other
   target; a maintainer handles the rest by hand.

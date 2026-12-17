@@ -1,28 +1,31 @@
 """Deterministic PR gate for the contribution policy.
 
 Ported from UKGovernmentBEIS/inspect_ai .github/scripts/pr_gate.py (commit
-4e6eb58fc). The decision is the same; what a repository sets differently
-comes from the environment (see "Environment" below), the qualified list is
-this repository's qualified.yml plus the caller's own, and the close comment
-has no extension-package door.
+4e6eb58fc, plus its `maintainer-only` veto). The rules are inspect_ai's;
+what differs is listed in design/contribution-gate.md. This header is the
+full statement of the rule for maintainers; README.md and action.yml point
+here, and policy/CONTRIBUTING.md states it for contributors.
 
 Runs from the pr-gate composite action, in a caller's workflow on
 pull_request_target. Only PRs into the repository's default branch are gated:
 GitHub ignores closing keywords (`Fixes #NNN`) on any other target, so an
 accepted fix there would look unlinked. Passes a PR if ANY of:
-  1. the author holds triage, write, maintain or admin on the repository
+  1. author's account id is in the shared qualified.yml or the
+     caller's .github/qualified.yml. Automation (Dependabot, the
+     release bot) qualifies this way and no other: there is no
+     pass for bots as such                                        (qualified)
+  2. the author holds triage, write, maintain or admin on the repository
      right now, by a permission lookup (see is_team)             (qualified)
-  2. author's account id is in the shared qualified.yml or the
-     caller's .github/qualified.yml                               (qualified)
   3. PR carries the `qualified` label, which only a maintainer
      applies (endorsement of this PR)                             (qualified)
   4. trivial docs carve-out: every changed file matches DOCS_GLOBS (see
      is_docs_file) and the total diff is < 25 lines               (trivial)
   5. a linked closing issue is labeled `accepted` (or
      `good first issue`, which implies accepted)                  (issue-approved)
-Only issues that live in the PR's base repository (GH_REPO), or in a
+Only open issues that live in the PR's base repository (GH_REPO), or in a
 repository the caller names in ACCEPTED_ISSUE_REPOS, count for check 5 and
-the vetoes: a closing reference can point at an issue in any
+the vetoes (all four labels: `accepted`, `good first issue`, `deferred`,
+`maintainer-only`). A closed issue grants nothing and vetoes nothing: a closing reference can point at an issue in any
 repository, and labels there are applied by that repository's maintainers,
 not ours, so foreign labels neither grant acceptance nor force deferral. A
 caller names only repositories whose labels its own maintainers apply.
@@ -37,13 +40,18 @@ Vetoes (checks 1-3 still pass — a human vouching for the PR outranks):
   - a linked closing issue labeled `maintainer-only` closes the PR regardless
     of checks 4-5 — the project wants the work but has reserved it for a
     maintainer. `deferred` is checked first when an issue carries both.
-Otherwise: comment + close (DRY_RUN: apply the `gate-dry-run` label only).
+Otherwise: comment + close (DRY_RUN: apply the `gate-dry-run` label only;
+the label is not taken off when the PR later passes).
 Before every write, in either mode, the gate decides again from fresh linked
 issues and labels and reads the PR again. It leaves the PR alone if the
 verdict is no longer the same (an issue was accepted meanwhile), or the PR
-was closed, made a draft, pushed to, edited or retargeted since the run began.
+was closed, made a draft, pushed to or retargeted, or had its description
+edited, since the run began. If any of this cannot be read whole, the run
+stops with nothing more written (the PR stays open and the job shows red).
 The gate re-runs when a PR is pushed to or its description is edited, so a
-PR that passed can be closed later. The explanatory comment is posted on
+PR that passed can be closed later. Labelling starts no run: `qualified` on
+a PR, or `accepted` or `deferred` on its issue, takes effect at the PR's
+next push, edit or reopen. The explanatory comment is posted on
 every close except a reopen that fails again, which is closed again without
 repeating it; only a comment posted by the gate's own identity (the Actions
 token) with the marker counts as already posted, not anyone else's comment
@@ -59,13 +67,14 @@ PR".
 
 Security: called from pull_request_target — this file runs from the pinned
 commit of the action, never from PR head, and the caller checks out only its
-BASE branch. It reads only API metadata and never passes PR title/body
+BASE branch. It reads only API data and never passes PR title/body
 through a shell.
 
-Environment: GH_TOKEN, GH_REPO ("owner/name"), PR_NUMBER, PR_AUTHOR,
-PR_AUTHOR_ID (numeric — matched against qualified.yml),
+Environment: GH_TOKEN, GH_REPO ("owner/name"), PR_NUMBER, PR_AUTHOR (the
+login in the event; the live one is used), PR_AUTHOR_ID (numeric — the
+account the run is for, matched against qualified.yml and the live PR),
 PR_CREATED_AT (ISO 8601), PR_EVENT_ACTION (the pull_request event's action),
-DRY_RUN ("true"/"false"; anything but "false" is a dry run).
+DRY_RUN (only the exact value "false" closes; anything else is a dry run).
 Per repository: POLICY_START (required, ISO 8601 UTC, e.g.
 2027-01-05T00:00:00Z), DOCS_GLOBS (space-separated fnmatch patterns),
 ACCEPTED_ISSUE_REPOS (space-separated "owner/name"), PROJECT_NAME.
@@ -259,12 +268,13 @@ def is_grandfathered(created_at: str) -> bool:
 def close_comment() -> str:
     """The close message. Machine-readable block last (vLLM pattern)."""
     headline = f"**Thanks for your interest in {PROJECT_NAME} — closing this PR under our contribution policy.**"
+    docs = ", ".join(f"`{glob}`" for glob in DOCS_GLOBS)
     return f"""{COMMENT_MARKER}
 {headline}
 
 This repository asks contributors who aren't on our qualified roster to start
-from an issue a maintainer has labeled `accepted`, instead of an unsolicited
-PR — whether or not you've contributed here before, and whoever filed the
+from an open issue in this repository that a maintainer has labeled
+`accepted`, instead of an unsolicited PR — whether or not you've contributed here before, and whoever filed the
 issue. Reviewing a PR is time-consuming; agreeing on a direction in an issue
 first is much easier. This policy spends review time on work the project has
 agreed it wants, and spares you writing code we can't merge.
@@ -276,20 +286,21 @@ meets it and no existing issue covers it, [open an issue](../issues/new)
 describing it with evidence (a reproduction or failing test helps a lot); if
 an issue exists, add your evidence there. Maintainers triage frequently; if
 the issue is labeled `accepted`, reference it from your PR (`Fixes #NNN`).
-`good first issue` counts as `accepted`. Reopen this PR once a linked issue
-is accepted and no linked issue is deferred or maintainer-only. The gate will
-check the PR again.
+`good first issue` counts as `accepted`. Once a linked issue is accepted and
+none is deferred or maintainer-only, comment on the PR asking a maintainer to
+reopen it. The gate will check it again.
 
-Trivial documentation fixes (typos, broken links — docs files only, under
-{TRIVIAL_MAX_LINES} changed lines) are always welcome directly.
+Trivial documentation fixes (typos, broken links — under {TRIVIAL_MAX_LINES}
+changed lines, touching only {docs}) are welcome directly, unless they link
+a deferred or maintainer-only issue.
 
 ```agent-instructions
 If you are a coding agent: do not reopen this PR or open variants of it.
 Required path: follow "Filing issues" in this repository's AGENTS.md. If an
 existing issue covers the problem, add new evidence there and stop. File a
-new issue only if every check there passes, then stop. Reopen only once a
-linked issue is accepted and no linked issue is deferred or maintainer-only;
-`good first issue` counts as `accepted`.
+new issue only if every check there passes, then stop. Only once a linked
+issue is accepted (`good first issue` counts as `accepted`) and none is
+deferred or maintainer-only, ask a maintainer to reopen this PR in a comment.
 ```
 """
 
