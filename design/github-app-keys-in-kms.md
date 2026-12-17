@@ -245,16 +245,19 @@ action change with the code, as listed in rollout step 2.
   Ransom, 2026-12-16). Restoring keeps the rules below; how its work is
   ordered, checked and cleaned up belongs to a runbook written with the
   implementation.
-  - Nothing from before the incident is reused: a new App key generated
-    by GitHub, a new KMS key, a new role and a newly named environment
+  - Nothing from before the incident or from an earlier attempt is
+    reused: each attempt, retries included, uses a new App key generated
+    by GitHub, a new KMS key, a fresh role and a newly named environment
     that no earlier run used (decision: Ransom, 2026-12-17, from the PR
     review). The old KMS key stays disabled; the new role's trust pins
     `sub` to the new name, and the new key's policy names only the new
     role. The replacements meet the same custody, trust and branch
     requirements as the rollout's: the new KMS key's public key matches
     the new App key's fingerprint, and no recoverable copy of that key
-    exists outside KMS. Renaming the environment updates its existing
-    name checks and documentation in the same change.
+    exists outside KMS. The new environment holds the job's App ID and
+    the new role and key ARNs, as under "The jobs". Renaming the
+    environment updates its existing name checks and documentation in
+    the same change.
   - No affected revision, meaning any revision without the fix, can
     select the new environment name on a run or a re-run (a re-run keeps
     its original commit) for as long as the new role trusts it. GitHub
