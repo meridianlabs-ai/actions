@@ -380,8 +380,8 @@ jobs:
       # release_created and tag_name outputs come from this step. The check
       # never prints a rejected tag. Its reads are retried; if they still
       # fail, Release Please has already taken the pending label off the PR,
-      # so no rerun hands the release on: a maintainer publishes that version
-      # by hand.
+      # so rerunning the normal workflow will not return that release:
+      # dispatch it from the default branch with publish-tag instead.
       - name: Created release
         id: created
         if: ${{ steps.release.outputs.releases_created == 'true' }}

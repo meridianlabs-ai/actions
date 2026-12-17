@@ -298,6 +298,8 @@ NOT_RELEASE_PRS = {
     "other-branch": {"head": {"ref": "release-please--branches--other", "repo": {"full_name": REPO}}},
     "prefix-only": {"head": {"ref": f"release-please--branches--{BRANCH}x", "repo": {"full_name": REPO}}},
     "other-suffix": {"head": {"ref": f"release-please--branches--{BRANCH}--other--x", "repo": {"full_name": REPO}}},
+    "empty-component": {"head": {"ref": f"release-please--branches--{BRANCH}--components--", "repo": {"full_name": REPO}}},
+    "empty-group": {"head": {"ref": f"release-please--branches--{BRANCH}--groups--", "repo": {"full_name": REPO}}},
     "feature-branch": {"head": {"ref": "feature/x", "repo": {"full_name": REPO}}},
     "other-base": {"base": {"ref": "other"}},
     "no-merge-commit": {"merge_commit_sha": None},
@@ -490,6 +492,13 @@ def run_created(tmp_path: Path, api: dict, *, kind: str = "python", release_id: 
         ping = run_bash(step("python", NOTIFY)["run"], cwd=tmp_path, env=notify)
         assert ping.returncode == 0, ping.stdout + ping.stderr
     return collect(tmp_path, result, ping)
+
+
+@pytest.mark.parametrize("notes", ["notes\n\n", "-n", "-e", "", "\n"], ids=["trailing-blank-lines", "dash-n", "dash-e", "empty", "one-line-break"])
+def test_release_notes_are_output_exactly(tmp_path, notes):
+    run = run_created(tmp_path, created_api(body=notes))
+    assert run.result.returncode == 0, run.log
+    assert run.outputs["body"] == notes
 
 
 @pytest.mark.parametrize("kind", ["python", "vscode"])

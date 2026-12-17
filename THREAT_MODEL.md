@@ -149,8 +149,12 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   Release Please names, which must be such a pull request. Otherwise the job
   withholds `release_created`, `tag_name`, the Python workflow's `html_url`
   and `body` (read with the checked release), and the approval ping. A read
-  that still fails after the check's retries withholds them too; no rerun
-  hands that release on, and a maintainer publishes that version by hand. The tag is read from the API, so no
+  that still fails after the check's retries withholds them too, and
+  rerunning the normal workflow will not return that release. For Python
+  jobs that depend on these outputs, a maintainer publishes that version by
+  hand; a separate workflow that publishes on the release event has its own
+  run to check first. For VS Code, the release workflow dispatched from the
+  default branch with `publish-tag` publishes it after the same checks. The tag is read from the API, so no
   step's environment holds it before that check, and the check never prints
   a rejected tag; Release Please's own messages and step debug logs, which
   run before it, are outside that. The outputs gate only the callers' jobs that

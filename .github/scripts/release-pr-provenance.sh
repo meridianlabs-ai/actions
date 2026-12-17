@@ -40,12 +40,13 @@ gh_read() {
 
 # is_release_pr AUTHOR BASE HEAD_REPO HEAD_REF
 # True when the pull request was opened by the App, into RELEASE_BRANCH, from
-# this repository's release-please--branches--RELEASE_BRANCH head (plain,
-# --components-- or --groups--, the forms Release Please 17 names).
+# this repository's release-please--branches--RELEASE_BRANCH head (plain, or
+# followed by --components--<name> or --groups--<name>, the forms Release
+# Please 17 names).
 is_release_pr() {
   local prefix="release-please--branches--$RELEASE_BRANCH"
   [ "$1" = "$RELEASE_AUTHOR" ] && [ "$2" = "$RELEASE_BRANCH" ] && [ "$3" = "$GH_REPO" ] \
-    && { [ "$4" = "$prefix" ] || [[ "$4" == "$prefix--components--"* || "$4" == "$prefix--groups--"* ]]; }
+    && { [ "$4" = "$prefix" ] || [[ "$4" == "$prefix--components--"?* || "$4" == "$prefix--groups--"?* ]]; }
 }
 
 # release_pr_of_commit SHA
@@ -159,8 +160,8 @@ check_pending_release_prs() {
 # writes release_created, tag_name, sha, html_url and body (the release's
 # notes, from the same read as its URL) to the step's outputs. Each read is
 # retried (gh_read). Release Please has removed the PR's pending label by
-# now, so when the reads still fail, no rerun hands the release on; a
-# maintainer publishes that version by hand.
+# now, so when the reads still fail, rerunning the normal workflow will not
+# return that release; README.md says how each kind of caller recovers it.
 check_created_release() {
   if [ "$PATHS_RELEASED" != '["."]' ]; then
     echo "::error::Release Please created more than one release, or a release of a package other than the root; none is handed on"
@@ -224,10 +225,12 @@ check_created_release() {
     echo "::error::release $RELEASE_ID is of $sha, which is not the merge commit of release PR #$RELEASE_PR into $RELEASE_BRANCH"
     return 1
   fi
-  if ! notes="$(base64 -d <<< "$notes")"; then
+  # The x keeps the notes' trailing line breaks from the command substitution.
+  if ! notes="$(base64 -d <<< "$notes" && echo x)"; then
     echo "::error::could not read the notes of release $RELEASE_ID"
     return 1
   fi
+  notes="${notes%x}"
   # The notes are any text, so they end at a random delimiter.
   delimiter="EOF_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
   {
@@ -235,7 +238,7 @@ check_created_release() {
     echo "tag_name<<EOF"; echo "$tag"; echo "EOF"
     echo "sha<<EOF"; echo "$sha"; echo "EOF"
     echo "html_url<<EOF"; echo "$url"; echo "EOF"
-    echo "body<<$delimiter"; echo "$notes"; echo "$delimiter"
+    echo "body<<$delimiter"; printf '%s\n' "$notes"; echo "$delimiter"
   } >> "$GITHUB_OUTPUT"
   echo "Release $tag at $sha, merged in #$RELEASE_PR"
 }
