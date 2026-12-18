@@ -236,6 +236,22 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   workflow-level `cache-mode: read` makes the token refuse a cache save;
   the `report` job refuses to upload an artifact name another job of its
   attempt took.
+- The provider API keys are secrets of the `provider-api-keys`
+  environment, and the Slack bot token is a secret of the `slack-bot`
+  environment. Where only `main` may use either environment and neither is
+  also a repository or organization secret (all repository settings), only
+  runs on `main` can read the provider keys and the Slack bot token,
+  whatever workflow another branch carries: GitHub blocks a job that names
+  either environment there. The Slack environment also stores the channel
+  IDs, which are not kept secret: the scheduled `report` job writes its
+  channel ID into the `triage-context` artifact. Every job here that
+  references one of these secrets declares the environment that holds it
+  (`tests/test_repository.py`). The jobs that run third-party code with the
+  keys, `slow-tests` and `nightly-tests`, are in the environment without
+  the Slack token; the Slack jobs pass the token to the pinned
+  `slackapi/slack-github-action` and hold no provider key. A repository
+  admin can widen the branch policies or add the secrets back at repository
+  level.
 - The docs link check declares a read-only job token, persists no
   credential into its checkout and uses no Actions cache. Its `check` job,
   which runs lychee over pages fetched from the live docs sites, holds only
