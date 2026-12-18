@@ -381,13 +381,24 @@ Nine conditions on those PRs:
   moves it with dry run still on, and closing is enabled only after a
   daily run at that pin has been read. A scheduled run uses the default
   branch, so no run at the new pin exists until that PR has merged.
-- **Nothing flagged since the review is left unread.** A PR opened after
-  the list was read, and before the roster and enabling PRs merge, would be
-  flagged by its event run and closed by the first enforcing run, with no
-  decision made about its author. The review records the time it read up
-  to. Just before the enabling PR merges, the label's history and the
-  failed runs are read again from that time; anything new is reviewed, and
-  any addition merges first.
+- **The last look before enabling is a full run, not the label history.**
+  The history misses a PR whose event run is still queued, one whose run
+  ended green without writing (the gate leaves a PR alone when it or its
+  target changed under the run), and a quiet PR whose issue lost `accepted`
+  since the last daily run. So just before the enabling PR merges, a
+  maintainer starts the daily check by hand, in dry run, from the default
+  branch. It judges every eligible PR from its live state. The run must end
+  green, with no PR skipped or left alone; if it does not, it is run again.
+  Every PR it would close is read against the decisions already made, any
+  addition merges first, and the check is run once more after an addition.
+  Gate runs still in progress for the repository are waited for. The
+  enabling PR links that run and merges right after it.
+
+  What remains is the few minutes between that run and the merge. A PR
+  opened in them by a regular contributor nobody has listed is closed with
+  the comment that explains why. That is the cost the rollout accepts: a
+  maintainer reopens it with `qualified` and lists the author. No rule
+  here removes that window; the trial makes it small.
 - **Every caller's pin keeps moving, and after enabling a pin move is a
   rule change.** Later additions to the shared list reach a repository
   only through its pin. Fifteen of the sixteen repositories have weekly
