@@ -286,7 +286,7 @@ have closed. After a week, every PR the gate labeled in that week is read:
 a real contributor among them is added to a qualified list. A second PR then
 sets `dry-run: "false"`.
 
-Eight conditions on those PRs:
+Nine conditions on those PRs:
 
 - **The gate must be allowed to run.** GitHub's default policy can block
   `pull_request_target` workflows in public repositories, and an exception
@@ -381,6 +381,13 @@ Eight conditions on those PRs:
   moves it with dry run still on, and closing is enabled only after a
   daily run at that pin has been read. A scheduled run uses the default
   branch, so no run at the new pin exists until that PR has merged.
+- **Nothing flagged since the review is left unread.** A PR opened after
+  the list was read, and before the roster and enabling PRs merge, would be
+  flagged by its event run and closed by the first enforcing run, with no
+  decision made about its author. The review records the time it read up
+  to. Just before the enabling PR merges, the label's history and the
+  failed runs are read again from that time; anything new is reviewed, and
+  any addition merges first.
 - **Every caller's pin keeps moving, and after enabling a pin move is a
   rule change.** Later additions to the shared list reach a repository
   only through its pin. Fifteen of the sixteen repositories have weekly
@@ -472,10 +479,13 @@ The daily run can find PRs the trial never labelled: one that passed when
 it was opened and whose issue then lost `accepted` starts no run and
 carries no label. So the daily run is itself tried first. Each repository
 has one daily run in dry run that ended green, so it judged every eligible
-PR, and whose log shows a failing verdict for at least one PR it should
-flag (the fork PR from the first condition, left open, serves). The log is
-the evidence here too, since that PR already carries the label from its
-own event run. The list the daily run labels is read
+PR, and that itself applied `gate-dry-run` to a PR that did not carry it. A
+failing verdict in the log is not enough: the gate can reach that verdict
+and still write nothing, as it does when the PR changed under it. The fork
+PR from the first condition serves: once its event run is recorded, a
+maintainer takes the label off and leaves the PR otherwise unchanged, and
+the next daily run must put it back. The evidence is the new label event
+on the PR, matched to that run's log. The list the daily run labels is read
 (from the label's history, as for the trial week, since the daily run also
 takes the label off)
 before the PR that enables closing is merged; anyone that review adds goes
