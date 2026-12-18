@@ -75,9 +75,22 @@ tests (`tests/test_pr_gate.py`). The full statement of the rule is the
 header of `pr_gate.py`, and `policy/CONTRIBUTING.md` states it for
 contributors; this section gives the shape and the reasons. A PR passes if
 its author is on the qualified list, is team (below), the PR carries the
-`qualified` label, it is a trivial docs fix, or an open linked issue is
-`accepted`. A closed issue grants nothing and vetoes nothing: an old
-accepted issue would otherwise pass whoever links it. `good first issue` counts
+`qualified` label, it is a trivial docs fix, or a linked issue is
+`accepted`. A linked issue counts while it is open, and after that only if
+it was closed since the PR was opened. An issue closed before the PR existed
+grants nothing and vetoes nothing: an old accepted issue would otherwise
+pass whoever links it.
+
+**Paired fixes.** A fix often needs two PRs, one in ts-mono and one in the
+repository that pins it, and the first to merge closes the issue both link.
+ts-mono#966 and inspect_scout#886 were such a pair for inspect_scout#882:
+scout's CI needs ts-mono merged first, then the scout PR is pushed to again
+to move its pointer. Counting an issue closed during the PR's life is what
+keeps that push from finding the scout PR unlinked. Both PRs link the same
+issue; the ts-mono one writes `Fixes meridianlabs-ai/inspect_scout#882`,
+which counts because ts-mono names inspect_scout in `accepted-issue-repos`.
+The close comment in a repository with named repositories lists them and
+shows that form. `good first issue` counts
 as `accepted`, as in inspect_ai, both for the repository's own issues and
 for those of a repository named in `accepted-issue-repos`: it is a label a
 maintainer applies to invite a fix, and the shared text says so. Qualified
@@ -97,7 +110,10 @@ What differs from inspect_ai's copy:
   gate asks GitHub what the author holds on the repository now
   (`GET /repos/{repo}/collaborators/{user}/permission`) and counts triage,
   write, maintain or admin as team. Read does not count: everyone has it on
-  a public repository. The lookup fails closed: if it errors, the job fails
+  a public repository. The answer is read from the role, the base
+  permission or the per-level flags, whichever it carries, and one that
+  names no qualifying level and is not a plain read or none stops the run.
+  The lookup fails closed: if it errors, the job fails
   and nothing is written. The organization's base permission is none, so a
   member with no access to a repository is not team there; they are on the
   shared list or get the `qualified` label. The lookup uses the author's
