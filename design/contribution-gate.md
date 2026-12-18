@@ -354,8 +354,8 @@ PR when an event for that PR arrives. A follow-up will add a daily run that
 judges every open PR opened since the start date from its live state, takes
 `gate-dry-run` off a PR that now passes, and keys the explanatory comment on
 the reason for the close, not on the event. With that in place the gate no
-longer depends on the event's payload at all. It is separate from this
-design so that the first version can be tried in dry run as it is, and it
+longer depends on the event's payload at all. It is a separate change so
+that each stays small enough to review, and it
 lands before the first rollout PR. A scheduled workflow runs from the
 default branch, so a repository cannot gain the daily run by moving a pin:
 its caller workflow needs the `schedule` trigger. Every repository's first
