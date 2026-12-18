@@ -27,7 +27,9 @@ Only issues that live in the PR's base repository (GH_REPO), or in a
 repository the caller names in ACCEPTED_ISSUE_REPOS, count for check 5 and
 the vetoes (all four labels: `accepted`, `good first issue`, `deferred`,
 `maintainer-only`), and only while open or if closed since the PR was
-opened (paired fixes: the first merge closes the issue both PRs link). An
+opened (paired fixes: the first merge closes the issue both PRs link). A
+closed issue grants acceptance only if it was closed as completed; its
+vetoes hold whatever the reason. An
 issue closed before the PR existed grants nothing and vetoes nothing: a closing reference can point at an issue in any
 repository, and labels there are applied by that repository's maintainers,
 not ours, so foreign labels neither grant acceptance nor force deferral. A
@@ -274,7 +276,11 @@ def decide(ctx: dict) -> Verdict:
         )
     if is_trivial(ctx["files"]):
         return Verdict("pass", "trivial", "trivial docs fix (carve-out)")
-    if "accepted" in labels or "good first issue" in labels:
+    # Acceptance only from issues that still grant it (see fetch_ctx).
+    granted = {
+        label.lower() for i in issues if i.get("accepts", True) for label in i["labels"]
+    }
+    if "accepted" in granted or "good first issue" in granted:
         return Verdict("pass", "issue-approved", "linked issue is accepted")
     return Verdict(
         "close",
@@ -468,6 +474,7 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
             pageInfo { hasNextPage }
             nodes {
               state
+              stateReason
               closedAt
               repository { nameWithOwner }
               labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
@@ -500,11 +507,15 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     # repository that pins it) the first merge closes the issue both link.
     # One closed before the PR existed is settled, and an old accepted issue
     # would otherwise pass whoever links it. ISO 8601 UTC compares as text.
+    # A closed issue grants acceptance only if it was closed as completed:
+    # closing one as not planned withdraws it, whether or not the label came
+    # off. Its `deferred` or `maintainer-only` label vetoes either way.
     opened = pull_request["createdAt"]
     linked_issues = [
         {
             "repo": issue["repository"]["nameWithOwner"],
             "labels": [label["name"] for label in issue["labels"]["nodes"]],
+            "accepts": issue["state"] == "OPEN" or issue["stateReason"] == "COMPLETED",
         }
         for issue in references["nodes"]
         if issue["state"] == "OPEN" or (issue["closedAt"] or "") >= opened

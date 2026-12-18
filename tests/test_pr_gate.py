@@ -592,7 +592,9 @@ def test_close_comment_names_the_other_repositories_whose_issues_count(monkeypat
 def test_policy_says_which_closed_issues_still_count():
     text = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
     assert (
-        "The gate counts open issues and issues closed since the PR opened. It "
+        "The gate counts open issues and issues closed as completed since the "
+        "PR opened. A `deferred` or `maintainer-only` label on an issue closed "
+        "since then still counts, whatever the reason it was closed. It "
         "ignores issues closed before the PR opened, including their `deferred` "
         "and `maintainer-only` labels."
     ) in text
@@ -894,9 +896,12 @@ def test_linked_issues_or_labels_beyond_one_page_stop_the_run(
         pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
 
 
-def node(labels, state="OPEN", repo=LOCAL_REPO, closed_at=None):
+def node(labels, state="OPEN", repo=LOCAL_REPO, closed_at=None, reason=None):
+    if state == "CLOSED" and reason is None:
+        reason = "COMPLETED"
     return {
         "state": state,
+        "stateReason": reason,
         "closedAt": closed_at,
         "repository": {"nameWithOwner": repo},
         "labels": {"nodes": [{"name": name} for name in labels]},
@@ -927,6 +932,44 @@ def test_an_issue_closed_while_the_pr_was_open_still_counts(monkeypatch, tmp_pat
     # link; the scout PR's next push must not find itself unlinked.
     closed = node(["accepted"], state="CLOSED", closed_at="2026-09-20T08:00:00Z")
     ctx = linked(monkeypatch, tmp_path, [closed])
+    assert pr_gate.decide(ctx).tier == "issue-approved"
+
+
+@pytest.mark.parametrize("reason", ["NOT_PLANNED", "DUPLICATE", None])
+@pytest.mark.parametrize("label", ["accepted", "good first issue"])
+def test_an_issue_closed_as_anything_but_completed_grants_nothing(
+    monkeypatch, tmp_path, reason, label
+):
+    # A maintainer who closes an issue as not planned has withdrawn it,
+    # whether or not the label was taken off.
+    closed = node([label], state="CLOSED", closed_at="2026-09-20T08:00:00Z")
+    closed["stateReason"] = reason
+    ctx = linked(monkeypatch, tmp_path, [closed])
+    assert pr_gate.decide(ctx).tier == "needs-issue"
+
+
+@pytest.mark.parametrize("veto", ["deferred", "maintainer-only"])
+@pytest.mark.parametrize("reason", ["NOT_PLANNED", "COMPLETED"])
+def test_a_veto_on_an_issue_closed_during_the_pr_holds_whatever_the_reason(
+    monkeypatch, tmp_path, veto, reason
+):
+    closed = node(
+        [veto], state="CLOSED", closed_at="2026-09-20T08:00:00Z", reason=reason
+    )
+    ctx = linked(monkeypatch, tmp_path, [closed, node(["accepted"])])
+    assert pr_gate.decide(ctx).tier == veto
+
+
+def test_an_issue_that_only_vetoes_does_not_hide_another_s_acceptance(
+    monkeypatch, tmp_path
+):
+    withdrawn = node(
+        ["accepted"],
+        state="CLOSED",
+        closed_at="2026-09-20T08:00:00Z",
+        reason="NOT_PLANNED",
+    )
+    ctx = linked(monkeypatch, tmp_path, [withdrawn, node(["accepted"])])
     assert pr_gate.decide(ctx).tier == "issue-approved"
 
 
@@ -1010,12 +1053,14 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
             [
                 {
                     "state": "OPEN",
+                    "stateReason": None,
                     "closedAt": None,
                     "repository": {"nameWithOwner": LOCAL_REPO},
                     "labels": {"nodes": [{"name": "accepted"}]},
                 },
                 {
                     "state": "OPEN",
+                    "stateReason": None,
                     "closedAt": None,
                     "repository": {"nameWithOwner": FOREIGN_REPO},
                     "labels": {"nodes": [{"name": "deferred"}]},
@@ -1030,8 +1075,8 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
     assert ctx["pr_labels"] == ["bug"]
     assert ctx["qualified_users"] == {111222}
     assert ctx["linked_issues"] == [
-        {"repo": LOCAL_REPO, "labels": ["accepted"]},
-        {"repo": FOREIGN_REPO, "labels": ["deferred"]},
+        {"repo": LOCAL_REPO, "labels": ["accepted"], "accepts": True},
+        {"repo": FOREIGN_REPO, "labels": ["deferred"], "accepts": True},
     ]
     assert pr_gate.decide(ctx).tier == "issue-approved"
 

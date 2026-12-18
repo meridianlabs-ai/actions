@@ -16,7 +16,9 @@ There are two paths:
   Link an open, accepted issue in this repository or in another repository
   the project explicitly allows. PRs that aren't linked to one are
   closed automatically, with a comment explaining the way forward. The gate
-  counts open issues and issues closed since the PR opened. It ignores
+  counts open issues and issues closed as completed since the PR opened. A
+  `deferred` or `maintainer-only` label on an issue closed since then still
+  counts, whatever the reason it was closed. It ignores
   issues closed before the PR opened, including their `deferred` and
   `maintainer-only` labels. Once a
   linked issue is accepted and none is deferred or maintainer-only, comment
