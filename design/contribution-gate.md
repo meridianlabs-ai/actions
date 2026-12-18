@@ -300,7 +300,8 @@ Nine conditions on those PRs:
   exception for that file is added where needed, and a PR from a fork is
   seen to be flagged by the gate in dry run. A green run is not enough: the
   gate exits green without deciding for a PR opened before the cutoff, and
-  without writing for an author who qualifies. The PR that counts is opened
+  for an author who qualifies it writes nothing unless the PR carries
+  `gate-dry-run`, which it takes off. The PR that counts is opened
   after the cutoff, from a fork, ready for review, into the default branch,
   by an account that is neither team nor listed, changing a non-docs file
   and linking no issue. A contributor's real PR that fits serves; a
@@ -458,8 +459,9 @@ checks:
   PR open with a red job. A maintainer sees it; the daily check tries the
   PR again each day and stays red while it fails.
 - **Two runs on one PR.** A PR's own run and the daily check can judge the
-  same PR at once. Each decides again before every write; the worst case is
-  the same comment posted twice.
+  same PR at once. Each decides again before every write. Both may post the
+  same comment. When both take the dry-run label off, the second finds it
+  gone and goes on.
 - **The same reason, explained once.** The comment is not repeated while
   the gate's latest comment on the PR gives the same reason. A PR that was
   closed, reopened once it passed, and later fails for that same reason is
@@ -472,7 +474,24 @@ checks:
   reads its first run that warns a PR.
 - **A scheduled workflow that GitHub switches off.** GitHub disables
   scheduled workflows in a public repository after 60 days without
-  activity, which stops the stale closer in a quiet repository.
+  activity, which stops the stale closer and the daily check in a quiet
+  repository. The gate's runs on PR events go on; what the daily check adds
+  (acting on a label within a day, trying a failed PR again) stops until a
+  maintainer switches the workflow back on.
+- **A PR that can never be judged.** A PR whose state cannot be read whole
+  on any run (more linked issues than one page, an author whose permission
+  lookup settles nothing) keeps the daily check red every day until a
+  maintainer closes or fixes that PR. Its author can cause that. A red
+  daily run still judges every other PR, but it does not count toward a
+  rollout condition, and a red run that is always red hides a new failure:
+  a maintainer reads which PRs it names.
+- **The daily check's API budget.** Each PR costs several requests (about
+  five to pass, about twenty to close) against the job token's hourly
+  limit of 1,000 for the repository. With some 150 or more open PRs opened
+  since the start date, the last ones are reported as not judged and the
+  run ends red. PRs are judged oldest first, so those are the newest, which
+  their own events judge. On 2026-12-18 the most open PRs any repository in
+  the rollout had was 51 (inspect_petri), all from before any start date.
 
 ## The daily check
 

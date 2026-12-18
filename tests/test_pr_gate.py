@@ -1374,6 +1374,8 @@ class FakeGitHub:
             self.live_reads += 1
             return self.prs.pop(0) if len(self.prs) > 1 else self.prs[0]
         assert args[0].endswith("/comments"), args
+        # the latest gate comment decides, so every page is read
+        assert "--paginate" in args, args
         return self.comments
 
     def gh(self, *args):
@@ -2294,7 +2296,7 @@ def test_policy_says_what_else_counts_as_accepted_and_where_the_gate_applies():
     assert text.count("closed automatically") == 2
     assert (
         "During a dry run, the gate only adds the `gate-dry-run` label to PRs "
-        "it would close."
+        "it would close, and takes it off a PR that passes again."
     ) in text
     assert "a maintainer handles the rest by hand" in text
     # The agent text makes the same promise no wider: the gate leaves other
@@ -2720,3 +2722,76 @@ def test_the_documents_describe_the_daily_check_as_it_is():
     threat = flat("THREAT_MODEL.md")
     assert "Its number is the one value taken from the event" in threat
     assert "acts only when it is on the default branch" in threat
+
+
+def test_daily_run_takes_the_oldest_pr_first(monkeypatch):
+    # If the hour's API budget runs out, the PRs left are the newest, whose
+    # own events judge them anyway.
+    repo = Repo([open_pr(9), open_pr(3), open_pr(5)]).install(monkeypatch)
+    assert pr_gate.main() == 0
+    first_seen = list(dict.fromkeys(repo.judged))
+    assert first_seen == [3, 5, 9]
+
+
+def label_already_gone(monkeypatch, fake, gone=True):
+    """Make the DELETE fail; the PR read after it has the label or not."""
+
+    def gh(*args):
+        if "DELETE" in args:
+            fake.prs[:] = [live(HEAD_SHA, labels=[] if gone else ["gate-dry-run"])]
+            for pr in fake.prs:
+                pr["user"].update(login=fake.ctx["author"], id=fake.ctx["author_id"])
+            raise subprocess.CalledProcessError(1, ["gh", *args])
+        fake.calls.append(args)
+
+    monkeypatch.setattr(pr_gate, "gh", gh)
+
+
+def test_a_label_another_run_already_took_off_is_not_a_failure(monkeypatch, capsys):
+    # The PR's own run and the daily check both see a labelled PR that now
+    # passes; the second DELETE finds no label.
+    passing = make_ctx(linked_issues=[issue(["accepted"])])
+    fake = FakeGitHub(passing, [], (live(HEAD_SHA, labels=["gate-dry-run"]),))
+    monkeypatch.setattr(pr_gate, "fetch_ctx", fake.fetch_ctx)
+    monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
+    label_already_gone(monkeypatch, fake)
+    gate_env(monkeypatch, passing, "opened", "true")
+    assert pr_gate.main() == 0
+    out = capsys.readouterr().out
+    assert "removed" not in out and "already off #42" in out
+
+
+def test_a_label_removal_that_fails_with_the_label_still_on_stops_the_run(
+    monkeypatch, capsys
+):
+    passing = make_ctx(linked_issues=[issue(["accepted"])])
+    fake = FakeGitHub(passing, [], (live(HEAD_SHA, labels=["gate-dry-run"]),))
+    monkeypatch.setattr(pr_gate, "fetch_ctx", fake.fetch_ctx)
+    monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
+    label_already_gone(monkeypatch, fake, gone=False)
+    gate_env(monkeypatch, passing, "opened", "true")
+    with pytest.raises(subprocess.CalledProcessError):
+        pr_gate.main()
+    assert "removed" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "forged", ["::error::x", "a ##[error]x", "##[group]x", "a\r::warning::x"]
+)
+def test_a_failure_report_cannot_carry_a_workflow_command(monkeypatch, capsys, forged):
+    Repo([open_pr(3, SystemExit(forged))]).install(monkeypatch)
+    assert pr_gate.main() == 1
+    out = capsys.readouterr().out
+    assert "::" not in out.replace("daily check: ", "") and "##[" not in out
+    assert "\r" not in out
+
+
+def test_the_documents_state_the_daily_checks_limits():
+    design = " ".join((REPO / "design" / "contribution-gate.md").read_text().split())
+    assert "stops the stale closer and the daily check" in design
+    assert "without writing for an author who qualifies" not in design
+    assert "**A PR that can never be judged.**" in design
+    assert "**The daily check's API budget.**" in design
+    assert "the worst case is the same comment posted twice" not in design
+    script = " ".join((REPO / "pr-gate" / "pr_gate.py").read_text().split())
+    assert "the worst case is the same comment posted twice" not in script

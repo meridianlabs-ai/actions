@@ -84,8 +84,11 @@ the next PR, and it ends red. And it acts only from the repository's default
 branch: on any other ref it stops before it reads a PR or writes anything,
 because a manual run uses the workflow file of the branch it was started
 from. A PR's own run and the daily check can judge the same PR at the same
-time; each decides again before every write, and the worst case is the same
-comment posted twice.
+time; each decides again before every write. Both may then post the same
+comment, and when both take the label off, the second finds it gone and
+goes on. The PRs are judged oldest first: each costs several API requests,
+and if the token's hourly budget runs out the ones left unjudged (reported,
+run red) are the newest, which their own events judge.
 
 The gate never applies `qualified` itself (inspect_ai's copy labels every
 qualified-tier pass). The label passes a PR by itself from then on, so a
@@ -765,12 +768,20 @@ def gate_one(repo: str, pr_number: int, dry_run: bool) -> None:
         if has_label(before, DRY_RUN_LABEL) and still_as_decided(
             before, v, repo, pr_number, author_id
         ):
-            gh(
-                "api",
-                "-X",
-                "DELETE",
-                f"repos/{repo}/issues/{pr_number}/labels/{DRY_RUN_LABEL}",
-            )
+            try:
+                gh(
+                    "api",
+                    "-X",
+                    "DELETE",
+                    f"repos/{repo}/issues/{pr_number}/labels/{DRY_RUN_LABEL}",
+                )
+            except subprocess.CalledProcessError:
+                # Another run, or a maintainer, may have taken it off since
+                # this run read the PR: then there is nothing left to do.
+                if has_label(live_pr(repo, pr_number), DRY_RUN_LABEL):
+                    raise
+                print(f"`{DRY_RUN_LABEL}` was already off #{pr_number}")
+                return
             print(f"removed `{DRY_RUN_LABEL}` from #{pr_number}")
         return
 
@@ -855,8 +866,11 @@ def sweep(repo: str, dry_run: bool) -> int:
             gate_one(repo, pr_number, dry_run)
         # Whatever went wrong with this PR, the next one is still judged.
         except (Exception, SystemExit) as error:  # noqa: BLE001
-            # On one line: text from an API answer never starts a log line.
+            # On one line, and with the two spellings of a workflow command
+            # (`::name::` and `##[name]`) broken up: text from an API answer
+            # is never read by the runner as a command.
             reason = " ".join(f"{type(error).__name__}: {error}".split())
+            reason = reason.replace("::", ": :").replace("##[", "## [")
             print(f"could not judge #{pr_number}: {reason}")
             failed.append(pr_number)
     judged = len(eligible) - len(failed)
