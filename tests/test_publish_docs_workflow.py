@@ -3,7 +3,9 @@
 The docs site is published only from the tag of a published release (the
 `tag` input when a caller passes one, else the run's ref), so the build job's
 ref check is lifted from the YAML and run under bash with a stand-in for gh on
-PATH, and the checkout renders the tag the check passed. The build job runs
+PATH and the release checks (.github/scripts/release-pr-provenance.sh) where
+the fetch step checks them out, and the checkout renders the tag the check
+passed. The build job runs
 the calling repo's code, so it holds only the read-only job token, persists no
 checkout credential and uses no Actions cache; the deploy job, which holds
 `pages: write` and `id-token: write`, runs no repo code.
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -28,6 +31,9 @@ TESTS_WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
 REPO = "meridianlabs-ai/inspect_swe"
 RUN_SHA = "a" * 40
 TAG_SHA = "b" * 40
+HEAD_SHA = "c" * 40
+CHECKS = ROOT / ".github" / "scripts" / "release-pr-provenance.sh"
+CHECKS_DIR = "_meridian_release_checks"
 
 
 def workflow() -> dict:
@@ -38,8 +44,23 @@ def job(name: str) -> dict:
     return workflow()["jobs"][name]
 
 
+def step(name: str) -> dict:
+    return next(s for s in job("build")["steps"] if s.get("name") == name)
+
+
 def ref_check() -> dict:
-    return job("build")["steps"][0]
+    return step("Allow only the tag of a published release")
+
+
+def checks_checkout(tmp_path: Path) -> str:
+    """Put the release checks where the fetch step checks them out, in a git repo; return its commit."""
+    dest = tmp_path / CHECKS_DIR / CHECKS.relative_to(ROOT)
+    dest.parent.mkdir(parents=True)
+    shutil.copy(CHECKS, dest)
+    git = ["git", "-C", str(tmp_path / CHECKS_DIR), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "checks"]):
+        subprocess.run(git + args, check=True)
+    return subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
 
 class CheckResult(NamedTuple):
@@ -58,6 +79,10 @@ def run_check_ref(
     commits: dict[str, str] | None = None,
     compare: str | None = "identical",
     failing: tuple[str, ...] = (),
+    branches: dict[str, str] | None = None,
+    head_compare: str | None = None,
+    checks_sha: str | None = None,
+    script: str | None = None,
 ) -> CheckResult:
     """Run the ref check for `ref` with a gh stand-in that serves `releases` (tag -> release JSON) and 404s anything else.
 
@@ -68,7 +93,12 @@ def run_check_ref(
     with the run's commit RUN_SHA (None: the comparison 404s). A release
     records TAG_SHA as its target_commitish unless its body says otherwise.
     gh prints what it serves for a path starting with one of `failing` and
-    then fails. `output` is what the step wrote to $GITHUB_OUTPUT.
+    then fails. `branches` maps a URL-encoded branch to its head commit, and
+    `head_compare` is the status comparing TAG_SHA with HEAD_SHA (None: the
+    comparison 404s). `checks_sha` overrides job.workflow_sha. `script` runs
+    another step that reads the same environment (build-python-dist.yml's
+    release check) in place of this one. `output` is what the step wrote to
+    $GITHUB_OUTPUT.
     """
     if commits is None:
         commits = {t: TAG_SHA for t in releases}
@@ -76,6 +106,9 @@ def run_check_ref(
     paths.update({f"repos/{REPO}/commits/refs/tags/{t}": {"sha": sha} for t, sha in commits.items()})
     if compare is not None:
         paths[f"repos/{REPO}/compare/{TAG_SHA}...{RUN_SHA}"] = {"status": compare}
+    paths.update({f"repos/{REPO}/branches/{b}": {"commit": {"sha": sha}} for b, sha in (branches or {}).items()})
+    if head_compare is not None:
+        paths[f"repos/{REPO}/compare/{TAG_SHA}...{HEAD_SHA}"] = {"status": head_compare}
     served = tmp_path / "releases.json"
     served.write_text(json.dumps(paths))
     bin_dir = tmp_path / "bin"
@@ -92,7 +125,8 @@ def run_check_ref(
     gh.chmod(0o755)
     output = tmp_path / "github_output"
     output.touch()
-    script = ref_check()["run"]
+    workflow_sha = checks_checkout(tmp_path)
+    script = ref_check()["run"] if script is None else script
     # A step with `shell: bash` runs as `bash --noprofile --norc -eo pipefail`;
     # test_the_ref_check_runs_under_pipefail checks the step asks for it.
     result = subprocess.run(
@@ -100,15 +134,17 @@ def run_check_ref(
         env={
             **os.environ,
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "REPO": REPO,
-            "REF": ref,
+            "GH_REPO": REPO,
+            "RUN_REF": ref,
             "TAG": tag,
             "RUN_SHA": RUN_SHA,
+            "CHECKS_SHA": workflow_sha if checks_sha is None else checks_sha,
             "GITHUB_OUTPUT": str(output),
         },
         text=True,
         capture_output=True,
         check=False,
+        cwd=tmp_path,
     )
     return CheckResult(result.returncode, result.stdout, result.stderr, output.read_text())
 
@@ -169,18 +205,93 @@ def test_the_tag_input_of_a_published_release_passes_as_its_commit(tmp_path, com
         tmp_path, "refs/heads/main", {"0.2.72": {"tag_name": "0.2.72", "draft": False}}, tag="0.2.72", compare=compare
     )
     assert result.returncode == 0, result.stderr + result.stdout
-    assert result.output == f"ref<<EOF\n{TAG_SHA}\nEOF\n"
+    assert result.output == f"sha<<EOF\n{TAG_SHA}\nEOF\n"
 
 
 @pytest.mark.parametrize("compare", ["behind", "diverged"])
-def test_a_tag_input_whose_commit_is_not_in_the_runs_history_is_refused(tmp_path, compare):
-    # The github-pages environment admits the run's branch, so only commits
-    # that branch already holds may be rendered.
+@pytest.mark.parametrize("head_compare", ["identical", "ahead"])
+def test_a_tag_input_whose_commit_is_on_the_runs_branch_passes(tmp_path, compare, head_compare):
+    # Release Please releases the branch's head, so a run queued behind a
+    # later push can release that push's merge, newer than the run's commit.
     result = run_check_ref(
-        tmp_path, "refs/heads/main", {"0.2.72": {"tag_name": "0.2.72", "draft": False}}, tag="0.2.72", compare=compare
+        tmp_path,
+        "refs/heads/main",
+        {"0.2.72": {"tag_name": "0.2.72", "draft": False}},
+        tag="0.2.72",
+        compare=compare,
+        branches={"main": HEAD_SHA},
+        head_compare=head_compare,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert result.output == f"sha<<EOF\n{TAG_SHA}\nEOF\n"
+
+
+@pytest.mark.parametrize("compare", ["behind", "diverged"])
+@pytest.mark.parametrize("head_compare", ["behind", "diverged"])
+def test_a_tag_input_whose_commit_is_not_on_the_runs_branch_is_refused(tmp_path, compare, head_compare):
+    # The github-pages environment admits the run's branch, so only commits
+    # that branch holds may be rendered.
+    result = run_check_ref(
+        tmp_path,
+        "refs/heads/main",
+        {"0.2.72": {"tag_name": "0.2.72", "draft": False}},
+        tag="0.2.72",
+        compare=compare,
+        branches={"main": HEAD_SHA},
+        head_compare=head_compare,
     )
     assert result.returncode == 1
-    assert f"its commit {TAG_SHA} is not in this run's history ({RUN_SHA})" in result.stdout
+    assert f"the release commit {TAG_SHA} is neither in this run's history ({RUN_SHA}) nor on its branch main" in result.stdout
+    assert result.output == ""
+
+
+def test_the_branch_head_is_looked_up_by_its_url_encoded_name(tmp_path):
+    result = run_check_ref(
+        tmp_path,
+        "refs/heads/hotfix/1.4.x",
+        {"0.2.72": {"tag_name": "0.2.72", "draft": False}},
+        tag="0.2.72",
+        compare="behind",
+        branches={"hotfix%2F1.4.x": HEAD_SHA},
+        head_compare="ahead",
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+@pytest.mark.parametrize("ref", ["refs/tags/0.2.71", "refs/pull/12/merge", "refs/heads/"])
+def test_a_tag_input_newer_than_a_run_that_is_not_on_a_branch_is_refused(tmp_path, ref):
+    result = run_check_ref(
+        tmp_path, ref, {"0.2.72": {"tag_name": "0.2.72", "draft": False}}, tag="0.2.72", compare="behind", branches={"main": HEAD_SHA}, head_compare="ahead"
+    )
+    assert result.returncode == 1
+    assert f"the release commit {TAG_SHA} is not in this run's history ({RUN_SHA})" in result.stdout
+    assert result.output == ""
+
+
+@pytest.mark.parametrize(
+    ("branches", "head_compare", "failing"),
+    [
+        ({}, "ahead", ()),
+        ({"main": "main"}, "ahead", ()),
+        ({"main": HEAD_SHA}, None, ()),
+        ({"main": HEAD_SHA}, "ahead", ("branches/",)),
+        ({"main": HEAD_SHA}, "ahead", (f"compare/{TAG_SHA}...{HEAD_SHA}",)),
+    ],
+    ids=["no branch", "no head", "no comparison", "failed branch lookup", "failed comparison"],
+)
+def test_a_failed_branch_lookup_is_refused(tmp_path, branches, head_compare, failing):
+    result = run_check_ref(
+        tmp_path,
+        "refs/heads/main",
+        {"0.2.72": {"tag_name": "0.2.72", "draft": False}},
+        tag="0.2.72",
+        compare="behind",
+        branches=branches,
+        head_compare=head_compare,
+        failing=failing,
+    )
+    assert result.returncode == 1
+    assert f"could not compare {TAG_SHA} with the head of the run's branch main" in result.stdout
     assert result.output == ""
 
 
@@ -193,7 +304,7 @@ def test_a_tag_input_that_does_not_point_at_its_releases_commit_is_refused(tmp_p
         tmp_path, "refs/heads/main", {"0.2.72": {"tag_name": "0.2.72", "draft": False}}, tag="0.2.72", commits=commits
     )
     assert result.returncode == 1
-    assert f"the tag 0.2.72 does not point at its release's commit {TAG_SHA}" in result.stdout
+    assert f"the release tag does not point at its release's commit {TAG_SHA}" in result.stdout
     assert result.output == ""
 
 
@@ -203,15 +314,15 @@ def test_a_tag_input_whose_release_records_no_commit_is_refused(tmp_path, target
         tmp_path, "refs/heads/main", {"0.2.72": {"tag_name": "0.2.72", "draft": False, "target_commitish": target}}, tag="0.2.72"
     )
     assert result.returncode == 1
-    assert "the release of 0.2.72 records no commit" in result.stdout
+    assert "the release of the release tag records no commit" in result.stdout
     assert result.output == ""
 
 
 @pytest.mark.parametrize(
     ("endpoint", "error"),
     [
-        ("releases/", "no published release has this tag"),
-        ("commits/", "could not look up the commit of the tag 0.2.72"),
+        ("releases/", "no published release has the release tag"),
+        ("commits/", "could not look up the commit of the release tag"),
         ("compare/", f"could not compare {TAG_SHA} with the run's commit {RUN_SHA}"),
     ],
 )
@@ -227,13 +338,13 @@ def test_a_failed_lookup_is_refused_even_if_it_printed_an_answer(tmp_path, endpo
 def test_a_tag_input_whose_commit_lookup_404s_says_the_lookup_failed(tmp_path):
     result = run_check_ref(tmp_path, "refs/heads/main", {"0.2.72": {"tag_name": "0.2.72", "draft": False}}, tag="0.2.72", commits={})
     assert result.returncode == 1
-    assert "could not look up the commit of the tag 0.2.72" in result.stdout
+    assert "could not look up the commit of the release tag" in result.stdout
 
 
 def test_a_tag_input_is_url_encoded_in_the_commit_lookup(tmp_path):
     result = run_check_ref(tmp_path, "refs/heads/main", {"a%2Fb": {"tag_name": "a/b", "draft": False}}, tag="a/b")
     assert result.returncode == 0, result.stderr + result.stdout
-    assert result.output == f"ref<<EOF\n{TAG_SHA}\nEOF\n"
+    assert result.output == f"sha<<EOF\n{TAG_SHA}\nEOF\n"
 
 
 def test_the_tag_input_wins_over_the_runs_tag(tmp_path):
@@ -241,7 +352,7 @@ def test_the_tag_input_wins_over_the_runs_tag(tmp_path):
         tmp_path, "refs/tags/0.2.72", {"0.2.72": {"tag_name": "0.2.72", "draft": False}}, tag="0.2.73"
     )
     assert result.returncode == 1
-    assert "no published release has this tag" in result.stdout
+    assert "no published release has the release tag" in result.stdout
     assert result.output == ""
 
 
@@ -259,10 +370,34 @@ def test_a_tag_input_without_a_published_release_is_refused(tmp_path, releases):
 def test_the_checkout_renders_the_ref_the_check_passed():
     steps = job("build")["steps"]
     assert ref_check()["id"] == "ref"
-    assert ref_check()["env"]["TAG"] == "${{ inputs.tag }}"
-    assert ref_check()["env"]["RUN_SHA"] == "${{ github.sha }}"
-    assert steps[1]["with"]["ref"] == "${{ steps.ref.outputs.ref }}"
+    assert ref_check()["env"] == {
+        "CHECKS_SHA": "${{ job.workflow_sha }}",
+        "GH_TOKEN": "${{ github.token }}",
+        "GH_REPO": "${{ github.repository }}",
+        "RUN_REF": "${{ github.ref }}",
+        "RUN_SHA": "${{ github.sha }}",
+        "TAG": "${{ inputs.tag }}",
+    }
+    assert steps[steps.index(ref_check()) + 1]["with"]["ref"] == "${{ steps.ref.outputs.sha }}"
     assert workflow()["on"]["workflow_call"]["inputs"]["tag"]["default"] == ""
+
+
+def test_the_checks_come_from_this_workflows_own_commit(tmp_path):
+    fetch = step("Fetch release checks")
+    assert fetch["uses"].startswith("actions/checkout@")
+    assert fetch["with"] == {
+        "repository": "${{ job.workflow_repository }}",
+        "ref": "${{ job.workflow_sha }}",
+        "persist-credentials": False,
+        "sparse-checkout": ".github/scripts/release-pr-provenance.sh",
+        "sparse-checkout-cone-mode": False,
+        "path": CHECKS_DIR,
+    }
+    assert job("build")["steps"].index(fetch) + 1 == job("build")["steps"].index(ref_check())
+    # Checks from any other commit are not run.
+    result = run_check_ref(tmp_path, "refs/tags/0.2.72", {"0.2.72": {"tag_name": "0.2.72", "draft": False}}, checks_sha="d" * 40)
+    assert result.returncode == 1
+    assert "not the workflow commit" in result.stdout
 
 
 def test_the_ref_check_runs_under_pipefail():
@@ -272,8 +407,9 @@ def test_the_ref_check_runs_under_pipefail():
 
 def test_the_ref_check_runs_before_the_checkout_and_deploy_waits_for_the_build():
     steps = job("build")["steps"]
-    assert ref_check()["name"] == "Allow only the tag of a published release"
-    assert str(steps[1].get("uses", "")).startswith("actions/checkout@")
+    checkout = steps[steps.index(ref_check()) + 1]
+    assert str(checkout.get("uses", "")).startswith("actions/checkout@")
+    assert "repository" not in checkout["with"]
     assert job("deploy")["needs"] == "build"
 
 
@@ -285,9 +421,9 @@ def test_the_checked_out_commit_gets_its_release_tag_back():
     # Checking out a SHA fetches no tags, and a project versioned from git
     # tags (hatch-vcs) would install as a dev version.
     steps = job("build")["steps"]
-    assert steps.index(restore_tag()) == 2
-    assert restore_tag()["if"] == "${{ steps.ref.outputs.ref != '' }}"
-    assert restore_tag()["env"] == {"TAG": "${{ inputs.tag }}", "SHA": "${{ steps.ref.outputs.ref }}"}
+    assert steps.index(restore_tag()) == steps.index(ref_check()) + 2
+    assert restore_tag()["if"] == "${{ steps.ref.outputs.sha != '' }}"
+    assert restore_tag()["env"] == {"TAG": "${{ inputs.tag }}", "SHA": "${{ steps.ref.outputs.sha }}"}
 
 
 @pytest.mark.parametrize("tag", ["0.2.72", "v1.2.3", "inspect-flow-v0.17.0"])

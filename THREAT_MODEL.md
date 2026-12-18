@@ -284,16 +284,24 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   non-draft release: the first step of its `build` job refuses any other
   ref before the checkout. When a caller passes `tag`, that step takes the
   commit the release recorded and refuses unless the tag still points at it
-  and it is the run's commit or an ancestor of it; the checkout uses that
-  commit, so moving the tag later, or before a re-run, changes nothing. A
-  writer who moves the tag and also edits the release's target_commitish to
-  match can still choose an older commit from the run's history; that needs
-  the same access as moving the tag. That job, which runs the calling repo's
-  code, holds
+  and it is on the run's branch: the run's commit, an ancestor of it, or an
+  ancestor of the branch's current head. The `github-pages` environment
+  admits the run's branch, not the tag, so this keeps a commit the branch
+  never held off the site. The checkout uses that commit, so moving the tag
+  later, or before a re-run, changes nothing. A writer who moves the tag and
+  also edits the release's target_commitish to match can still choose
+  another commit on the branch; that needs the same access as moving the
+  tag. That job, which runs the calling repo's code, holds
   only the read-only job token, persists no credential into its checkout and
   restores and saves no Actions cache. Only the `deploy` job holds
   `pages: write` and `id-token: write`, and it runs no step but
   `actions/deploy-pages`.
+- The shared Python build, given `tag`, builds the commit the release
+  recorded, with the same check as the docs publish workflow before any of
+  the repo's code runs, and fetches no tag but the release's. It fails
+  unless the wheel and sdist carry the tag's version. That version check
+  runs after the repo's build backend, in the same job, so it guards against
+  a wrong build, not against the repo's code.
 - The release workflows' "Rename the breaking changes heading" step writes
   with the Release Please App's token only to an open release PR that the
   App opened from the calling repository's release branch, and only when the

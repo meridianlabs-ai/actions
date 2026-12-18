@@ -14,9 +14,11 @@ name: Publish docs (reusable)
 #   reach the site. With `tag`, it checks out the commit the release recorded
 #   (its target_commitish, which must be a commit SHA, as it is for Release
 #   Please's releases; a release made by hand records a branch and is
-#   refused). The tag must still point at that commit, which must be the
-#   run's commit or an ancestor of it, and the job restores the tag there.
-#   Without `tag`, it checks out the run's own commit. It installs the project
+#   refused). The tag must still point at that commit, which must be on the
+#   run's branch: the run's commit, an ancestor of it, or an ancestor of the
+#   branch's current head (a run queued behind a later push can create the
+#   release of that push). The job restores the tag there. Without `tag`, it
+#   checks out the run's own commit. It installs the project
 #   from uv.lock and runs `quarto render`. It runs the repo's code, so it holds
 #   only the read-only job token, persists no checkout credential and uses no
 #   Actions cache.
@@ -86,84 +88,76 @@ jobs:
     timeout-minutes: 30
     cache-mode: none
     steps:
+      # The release checks (.github/scripts/release-pr-provenance.sh), from
+      # this workflow's own commit, so a change on actions main reaches a
+      # caller only when its pin moves. The repo's checkout below replaces
+      # them once the check has run.
+      - name: Fetch release checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-pr-provenance.sh
+          sparse-checkout-cone-mode: false
+          path: _meridian_release_checks
+
       - name: Allow only the tag of a published release
         id: ref
-        # An explicit bash shell adds pipefail, so a failed release lookup
-        # refuses the ref even if its output looks like a release.
+        # An explicit bash shell adds pipefail and errexit.
         shell: bash
         env:
+          CHECKS_SHA: ${{ job.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          REF: ${{ github.ref }}
-          TAG: ${{ inputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          RUN_REF: ${{ github.ref }}
           RUN_SHA: ${{ github.sha }}
+          TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "$TAG" ]; then
-            REF="refs/tags/$TAG"
+          # An empty ref makes actions/checkout fetch the default branch.
+          head="$(git -C _meridian_release_checks rev-parse HEAD)"
+          if [ -z "$CHECKS_SHA" ] || [ "$head" != "$CHECKS_SHA" ]; then
+            echo "::error::checked out $head, not the workflow commit '$CHECKS_SHA'"
+            exit 1
           fi
-          case "$REF" in
+          . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
+          # With `tag`, check out the commit the release recorded, which must
+          # still be the tag's and be on the run's branch (release_commit), so
+          # a tag moved after this check, or before a re-run, changes nothing.
+          if [ -n "$TAG" ]; then
+            if ! release_commit "$TAG"; then
+              echo "::error::Refusing to publish docs from the tag input."
+              exit 1
+            fi
+            exit 0
+          fi
+          # Without `tag`, the checkout's default keeps the run's own commit,
+          # which a later move of the tag can't change.
+          case "$RUN_REF" in
             refs/tags/*)
-              tag="${REF#refs/tags/}"
-              encoded="$(jq -rn --arg t "$tag" '$t | @uri')"
-              if ! release="$(gh api "repos/$REPO/releases/tags/$encoded")" \
-                  || ! jq -e --arg t "$tag" '.tag_name == $t and .draft == false' <<< "$release" > /dev/null; then
-                echo "::error::Refusing to publish docs from $REF: no published release has this tag."
+              if ! published_release "${RUN_REF#refs/tags/}" > /dev/null; then
+                echo "::error::Refusing to publish docs from $RUN_REF: no published release has this tag."
                 exit 1
               fi
-              # Without `tag`, the checkout's default keeps the run's own
-              # commit, which a later move of the tag can't change.
-              if [ -z "$TAG" ]; then
-                exit 0
-              fi
-              # With `tag`, check out the commit the release recorded
-              # (target_commitish, a SHA for Release Please's releases) and
-              # require the tag to still point at it, so a tag moved after
-              # this check, or before a re-run, changes nothing. The commit
-              # must also be the run's commit or an ancestor of it, since the
-              # github-pages environment admits the run's branch, not the tag.
-              sha="$(jq -r '.target_commitish // ""' <<< "$release")"
-              if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-                echo "::error::Refusing to publish docs: the release of $tag records no commit (target_commitish '$sha')."
-                exit 1
-              fi
-              # A failed lookup is reported apart from a mismatch: re-running
-              # the job is the fix for the first, not for the second.
-              if ! tagged="$(gh api "repos/$REPO/commits/refs/tags/$encoded" | jq -r .sha)"; then
-                echo "::error::Refusing to publish docs: could not look up the commit of the tag $tag; re-run if GitHub's API failed."
-                exit 1
-              fi
-              if [ "$tagged" != "$sha" ]; then
-                echo "::error::Refusing to publish docs: the tag $tag does not point at its release's commit $sha."
-                exit 1
-              fi
-              if ! status="$(gh api "repos/$REPO/compare/$sha...$RUN_SHA" | jq -r .status)"; then
-                echo "::error::Refusing to publish docs: could not compare $sha with the run's commit $RUN_SHA; re-run if GitHub's API failed."
-                exit 1
-              fi
-              if [ "$status" != identical ] && [ "$status" != ahead ]; then
-                echo "::error::Refusing to publish docs from $REF: its commit $sha is not in this run's history ($RUN_SHA)."
-                exit 1
-              fi
-              { echo "ref<<EOF"; echo "$sha"; echo "EOF"; } >> "$GITHUB_OUTPUT"
               exit 0
               ;;
           esac
-          echo "::error::Refusing to publish docs from $REF: run this from a release tag."
+          echo "::error::Refusing to publish docs from $RUN_REF: run this from a release tag."
           exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.ref.outputs.ref }}
+          ref: ${{ steps.ref.outputs.sha }}
           persist-credentials: false
 
       # Checking out a SHA fetches no tags. A project versioned from git tags
       # (hatch-vcs) needs the release tag on HEAD to install as the release
       # rather than a dev version, so put back the tag the check verified.
       - name: Restore the release tag
-        if: ${{ steps.ref.outputs.ref != '' }}
+        if: ${{ steps.ref.outputs.sha != '' }}
         env:
           TAG: ${{ inputs.tag }}
-          SHA: ${{ steps.ref.outputs.ref }}
+          SHA: ${{ steps.ref.outputs.sha }}
         run: git update-ref "refs/tags/$TAG" "$SHA"
 
       - uses: meridianlabs-ai/actions/install-python-dependencies@f4ae19412da5597fc283e3ef62db1a67384ae609 # self, re-pin after each change

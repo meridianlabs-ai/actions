@@ -33,22 +33,40 @@ name: Build Python dist (reusable)
 # `with:` of download-artifact, which lists and fetches only this run's
 # artifacts unless it gets a `github-token`.
 #
+# With `tag`, the build is of that release, for a caller whose run is not on
+# the tag: a release workflow on push to main that publishes the release
+# Release Please created in the same run. The run's commit need not be the
+# release's: Release Please releases the branch's head, so a run queued
+# behind a later push can release that push's merge, and a push can carry
+# later commits too. So the build checks out the commit the release recorded
+# (its target_commitish), after checking that the release is published, the
+# tag still points at that commit and the commit is on the run's branch (see
+# release_commit in .github/scripts/release-pr-provenance.sh). It fetches no
+# other tag, so hatch-vcs sees only the release tag, and it fails unless the
+# wheel and the sdist both carry the tag's version. The tag must be a plain
+# release tag (X.Y.Z, optionally with a v or a component prefix). Without
+# `tag`, the build is of the run's commit with every tag, as for a caller on
+# `release: published`.
+#
 # Caller:
-#   # If release-please creates the tag earlier in this run, gate both jobs on
-#   # its output. Give the build job `needs: release-please` and
-#   # `if: ${{ needs.release-please.outputs.release_created }}`. Without that
-#   # `needs:`, hatch-vcs builds a dev version before the tag exists. Give the
-#   # publish job `needs: [release-please, build]`. A job reads only the
-#   # outputs of the jobs in its own `needs:`, so with `needs: build` alone its
-#   # `if:` reads the release-please output as empty and the publish is skipped.
+#   # Gate both jobs on the release-please output, and pass its tag to the
+#   # build. A job reads only the outputs of the jobs in its own `needs:`, so
+#   # the publish job needs both jobs; with `needs: build` alone its `if:`
+#   # reads the release-please output as empty and the publish is skipped.
+#   # README.md says how to move a caller to this from `on: release`, and
+#   # how to recover a release whose build or publish failed.
 #   jobs:
 #     build:
+#       needs: release-please
+#       if: ${{ needs.release-please.outputs.release_created }}
 #       permissions: { contents: read }
 #       uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@<commit SHA on main> # main
-#       with: { python-version: "3.12" }
+#       with:
+#         tag: ${{ needs.release-please.outputs.tag_name }}
+#         python-version: "3.12"
 #     publish:
-#       needs: build
-#       if: <the repo's own publish condition>
+#       needs: [release-please, build]
+#       if: ${{ needs.release-please.outputs.release_created }}
 #       runs-on: ubuntu-latest
 #       timeout-minutes: 15
 #       permissions: { id-token: write }
@@ -71,6 +89,10 @@ name: Build Python dist (reusable)
         description: "Check out Git LFS files, for a repo whose built assets are in LFS."
         type: boolean
         default: false
+      tag:
+        description: "Release tag to build, for a caller whose run is not on that tag (a release workflow on push to main). Its release must record a commit SHA (Release Please's do), the tag must point at it, and the wheel and sdist must carry the tag's version. Leave empty to build the run's commit."
+        type: string
+        default: ""
     outputs:
       artifact-id:
         description: "ID of the uploaded `dist` artifact. Give it to actions/download-artifact as artifact-ids."
@@ -87,12 +109,73 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
+      # The release checks (.github/scripts/release-pr-provenance.sh), from
+      # this workflow's own commit, so a change on actions main reaches a
+      # caller only when its pin moves. The repo's checkout below replaces
+      # them once the check has run.
+      - name: Fetch release checks
+        if: ${{ inputs.tag != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-pr-provenance.sh
+          sparse-checkout-cone-mode: false
+          path: _meridian_release_checks
+
+      # The commit the release recorded, checked before any of the repo's
+      # code runs (release_commit). A tag moved after this check, or before a
+      # re-run, changes nothing.
+      - name: Release commit
+        id: release
+        if: ${{ inputs.tag != '' }}
+        shell: bash
+        env:
+          CHECKS_SHA: ${{ job.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_REF: ${{ github.ref }}
+          RUN_SHA: ${{ github.sha }}
+          TAG: ${{ inputs.tag }}
+          # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
+          LC_ALL: C
+        run: |
+          # An empty ref makes actions/checkout fetch the default branch.
+          head="$(git -C _meridian_release_checks rev-parse HEAD)"
+          if [ -z "$CHECKS_SHA" ] || [ "$head" != "$CHECKS_SHA" ]; then
+            echo "::error::checked out $head, not the workflow commit '$CHECKS_SHA'"
+            exit 1
+          fi
+          . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
+          if ! [[ "$TAG" =~ $RELEASE_TAG_RE ]]; then
+            echo "::error::the tag input must be a plain release tag such as v1.2.3"
+            exit 1
+          fi
+          if ! release_commit "$TAG"; then
+            echo "::error::Refusing to build the tag input."
+            exit 1
+          fi
+          # The version hatch-vcs takes from the tag: X.Y.Z without the v or
+          # a component prefix.
+          { echo "version<<EOF"; echo "${TAG##*[!0-9.]}"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+      # With `tag`, the release commit alone, with no tag: the next step puts
+      # back the release tag and no other. Without it, the run's commit with
+      # every tag, since hatch-vcs takes the version from the tags.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # hatch-vcs takes the version from the tags.
-          fetch-depth: 0
+          ref: ${{ steps.release.outputs.sha }}
+          fetch-depth: ${{ inputs.tag != '' && 1 || 0 }}
           lfs: ${{ inputs.lfs }}
           persist-credentials: false
+
+      - name: Restore the release tag
+        if: ${{ inputs.tag != '' }}
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ steps.release.outputs.sha }}
+        run: git update-ref "refs/tags/$TAG" "$SHA"
 
       - uses: meridianlabs-ai/actions/install-python-dependencies@4e0837bf4c5b33db42a349f3bed4ea2cb1980269 # self, re-pin after each change
         with:
@@ -107,6 +190,59 @@ jobs:
         run: |
           "$RUNNER_TEMP/build-venv/bin/python" -m build --no-isolation
           ls -la dist/
+
+      # The versions in the wheel's and the sdist's metadata and file names
+      # must be the tag's, so a dev version, or the version of another tag,
+      # is never handed to the publish job. A correctness check, not a
+      # security boundary: the build above ran the repo's code in this job.
+      - name: Check the built versions
+        if: ${{ inputs.tag != '' }}
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          python3 -I - <<'PY'
+          import email.parser, os, pathlib, re, sys, tarfile, zipfile
+
+          version = os.environ["VERSION"]
+          dist = pathlib.Path("dist")
+          names = sorted(p.name for p in dist.iterdir())
+          wheels = [n for n in names if n.endswith(".whl")]
+          sdists = [n for n in names if n.endswith(".tar.gz")]
+          if len(wheels) != 1 or len(sdists) != 1 or len(names) != 2:
+              print(f"::error::dist/ must hold one wheel and one sdist, and holds {len(names)} files: {len(wheels)} wheels, {len(sdists)} sdists")
+              sys.exit(1)
+          [wheel], [sdist] = wheels, sdists
+
+
+          def metadata_version(text):
+              return email.parser.HeaderParser().parsestr(text)["Version"]
+
+
+          def only(found, what):
+              if len(found) != 1:
+                  print(f"::error::{what} must hold one metadata file, and holds {len(found)}")
+                  sys.exit(1)
+              return found[0]
+
+
+          with zipfile.ZipFile(dist / wheel) as z:
+              member = only([n for n in z.namelist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)], "the wheel")
+              wheel_meta = metadata_version(z.read(member).decode("utf-8"))
+          with tarfile.open(dist / sdist) as t:
+              member = only([m for m in t.getmembers() if m.isfile() and re.fullmatch(r"[^/]+/PKG-INFO", m.name)], "the sdist")
+              sdist_meta = metadata_version(t.extractfile(member).read().decode("utf-8"))
+          found = {
+              "the wheel's metadata": wheel_meta,
+              "the wheel's file name": wheel.split("-")[1] if wheel.count("-") >= 4 else None,
+              "the sdist's metadata": sdist_meta,
+              "the sdist's file name": sdist.removesuffix(".tar.gz").rpartition("-")[2],
+          }
+          wrong = [f"{where} has {v!r}" for where, v in found.items() if v != version]
+          if wrong:
+              print(f"::error::the build is not of version {version}, the release tag's: {'; '.join(wrong)}")
+              sys.exit(1)
+          print(f"Built {wheel} and {sdist}, version {version}")
+          PY
 
       # A re-run replaces the artifact.
       - id: upload

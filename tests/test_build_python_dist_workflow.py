@@ -6,14 +6,27 @@ checkout credential and uses no Actions cache. It installs the build tools from
 the caller's hashed requirements file and builds with them alone. The caller
 publishes from its own job, which downloads this run's artifact by its ID.
 
-Run with `python3 -m pytest` from the repo root (needs pytest and PyYAML).
+With `tag`, it builds the commit the release recorded, with no tag but the
+release's, and fails unless the wheel and sdist carry the tag's version. The
+release check is the one publish-docs.yml runs (release_commit in
+.github/scripts/release-pr-provenance.sh), which test_publish_docs_workflow.py
+covers case by case; here it runs through that file's gh stand-in.
+
+Run with `python3 -m pytest` from the repo root (needs pytest, PyYAML and jq).
 """
 
 from __future__ import annotations
 
+import io
+import subprocess
+import tarfile
+import zipfile
 from pathlib import Path
 
+import pytest
 import yaml
+from test_publish_docs_workflow import HEAD_SHA, RUN_SHA, TAG_SHA, run_check_ref
+from test_publish_docs_workflow import restore_tag as docs_restore_tag
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "build-python-dist.yml"
@@ -30,6 +43,15 @@ def build() -> dict:
 
 def steps_using(action: str) -> list[dict]:
     return [s for s in build()["steps"] if str(s.get("uses", "")).startswith(f"{action}@")]
+
+
+def step(name: str) -> dict:
+    return next(s for s in build()["steps"] if s.get("name") == name)
+
+
+def repo_checkout() -> dict:
+    [checkout] = [s for s in steps_using("actions/checkout") if "repository" not in s["with"]]
+    return checkout
 
 
 # --- The build holds no publishing credential ---------------------------------------
@@ -64,10 +86,12 @@ def test_the_build_persists_no_credential_and_uses_no_actions_cache():
 # --- The build -----------------------------------------------------------------------
 
 
-def test_the_checkout_fetches_the_tags_and_lfs_follows_the_input():
-    [checkout] = steps_using("actions/checkout")
-    assert checkout["with"]["fetch-depth"] == 0
-    assert checkout["with"]["lfs"] == "${{ inputs.lfs }}"
+def test_the_checkout_takes_the_release_commit_alone_with_a_tag_and_every_tag_without():
+    checkout = repo_checkout()["with"]
+    assert checkout["ref"] == "${{ steps.release.outputs.sha }}"
+    # `false || 0` is 0; `cond && 0 || 1` would always be 1.
+    assert checkout["fetch-depth"] == "${{ inputs.tag != '' && 1 || 0 }}"
+    assert checkout["lfs"] == "${{ inputs.lfs }}"
 
 
 def test_the_build_tools_install_from_the_hashed_requirements_file():
@@ -108,11 +132,156 @@ def test_the_artifact_id_output_comes_from_the_upload_step():
     assert outputs["artifact-id"]["value"] == "${{ jobs.build.outputs.artifact-id }}"
 
 
-def test_the_inputs_are_python_version_and_lfs():
+def test_the_inputs_are_python_version_lfs_and_tag():
     inputs = workflow()["on"]["workflow_call"]["inputs"]
-    assert list(inputs) == ["python-version", "lfs"]
+    assert list(inputs) == ["python-version", "lfs", "tag"]
     assert inputs["python-version"]["required"] is True
     assert (inputs["lfs"]["type"], inputs["lfs"]["default"]) == ("boolean", False)
+    assert (inputs["tag"]["type"], inputs["tag"]["default"]) == ("string", "")
+
+
+# --- With `tag`, the build is of the release ------------------------------------------
+
+TAG_STEPS = ["Fetch release checks", "Release commit", "Restore the release tag", "Check the built versions"]
+
+
+def test_the_release_steps_run_only_with_a_tag_and_in_order():
+    for name in TAG_STEPS:
+        assert step(name)["if"] == "${{ inputs.tag != '' }}", name
+    order = [s.get("name") or s["uses"].split("@")[0] for s in build()["steps"]]
+    assert order == [
+        "Fetch release checks",
+        "Release commit",
+        "actions/checkout",
+        "Restore the release tag",
+        "meridianlabs-ai/actions/install-python-dependencies",
+        "Build",
+        "Check the built versions",
+        "actions/upload-artifact",
+    ]
+
+
+def test_the_checks_come_from_this_workflows_own_commit():
+    fetch = step("Fetch release checks")
+    assert fetch["uses"].startswith("actions/checkout@")
+    assert fetch["with"] == {
+        "repository": "${{ job.workflow_repository }}",
+        "ref": "${{ job.workflow_sha }}",
+        "persist-credentials": False,
+        "sparse-checkout": ".github/scripts/release-pr-provenance.sh",
+        "sparse-checkout-cone-mode": False,
+        "path": "_meridian_release_checks",
+    }
+
+
+def test_the_release_check_is_publish_docs_check():
+    release = step("Release commit")
+    docs = yaml.safe_load((ROOT / ".github" / "workflows" / "publish-docs.yml").read_text())["jobs"]["build"]["steps"]
+    [docs_check] = [s for s in docs if s.get("id") == "ref"]
+    assert release["id"] == "release"
+    assert release["shell"] == "bash"
+    assert release["env"] == {**docs_check["env"], "LC_ALL": "C"}
+    assert 'if ! release_commit "$TAG"; then' in release["run"]
+    assert 'if ! release_commit "$TAG"; then' in docs_check["run"]
+    assert step("Restore the release tag")["run"] == docs_restore_tag()["run"]
+    assert step("Restore the release tag")["env"] == {"TAG": "${{ inputs.tag }}", "SHA": "${{ steps.release.outputs.sha }}"}
+    assert step("Check the built versions")["env"] == {"VERSION": "${{ steps.release.outputs.version }}"}
+
+
+def run_release(tmp_path: Path, tag: str, **kwargs):
+    return run_check_ref(tmp_path, "refs/heads/main", {tag.replace("/", "%2F"): {"tag_name": tag, "draft": False}}, tag=tag, script=step("Release commit")["run"], **kwargs)
+
+
+@pytest.mark.parametrize(("tag", "version"), [("0.2.72", "0.2.72"), ("v1.2.3", "1.2.3"), ("inspect-flow-v0.17.0", "0.17.0")])
+def test_a_release_tag_gives_its_commit_and_version(tmp_path, tag, version):
+    result = run_release(tmp_path, tag)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.output == f"sha<<EOF\n{TAG_SHA}\nEOF\nversion<<EOF\n{version}\nEOF\n"
+
+
+def test_a_release_newer_than_the_run_on_its_branch_is_built(tmp_path):
+    result = run_release(tmp_path, "0.2.72", compare="behind", branches={"main": HEAD_SHA}, head_compare="ahead")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.output.startswith(f"sha<<EOF\n{TAG_SHA}\nEOF\n")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"commits": {"0.2.72": "d" * 40}}, {"compare": "diverged", "branches": {"main": HEAD_SHA}, "head_compare": "diverged"}],
+    ids=["moved tag", "off the branch"],
+)
+def test_a_release_the_check_refuses_is_not_built(tmp_path, kwargs):
+    result = run_release(tmp_path, "0.2.72", **kwargs)
+    assert result.returncode == 1
+    assert "Refusing to build the tag input." in result.stdout
+    assert result.output == ""
+
+
+@pytest.mark.parametrize("tag", ["0.2.8rc1", "0.2.8.dev1", "v1.2", "main", "1.2.3/x", "1.2.3\n"])
+def test_a_tag_that_is_not_a_plain_release_tag_is_refused_unprinted(tmp_path, tag):
+    result = run_release(tmp_path, tag)
+    assert result.returncode == 1
+    assert result.stdout == "::error::the tag input must be a plain release tag such as v1.2.3\n"
+    assert result.output == ""
+
+
+def dist_files(tmp_path: Path, wheel: str = "pkg-1.2.3", sdist: str = "pkg-1.2.3", wheel_meta: str = "1.2.3", sdist_meta: str = "1.2.3") -> Path:
+    """A dist/ with a wheel `<wheel>-py3-none-any.whl` and an sdist `<sdist>.tar.gz`, each with its metadata's Version."""
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    if wheel:
+        with zipfile.ZipFile(dist / f"{wheel}-py3-none-any.whl", "w") as z:
+            z.writestr("pkg/__init__.py", "")
+            z.writestr("pkg-x.dist-info/METADATA", f"Metadata-Version: 2.4\nName: pkg\nVersion: {wheel_meta}\n\nlong description\nVersion: 9.9.9\n")
+    if sdist:
+        with tarfile.open(dist / f"{sdist}.tar.gz", "w:gz") as t:
+            for name, text in ((f"{sdist}/PKG-INFO", f"Metadata-Version: 2.4\nName: pkg\nVersion: {sdist_meta}\n"), (f"{sdist}/src/pkg.egg-info/PKG-INFO", "Version: 9.9.9\n")):
+                data = text.encode()
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+    return dist
+
+
+def check_versions(tmp_path: Path, version: str = "1.2.3") -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", "-e", "-c", step("Check the built versions")["run"]], cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "VERSION": version}, text=True, capture_output=True, check=False)
+
+
+def test_a_build_of_the_tags_version_passes(tmp_path):
+    dist_files(tmp_path)
+    result = check_versions(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Built pkg-1.2.3-py3-none-any.whl and pkg-1.2.3.tar.gz, version 1.2.3" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("files", "version", "error"),
+    [
+        # hatch-vcs with no tag on the commit, or another tag on it.
+        ({"wheel": "pkg-0.2.9.dev1+gabc", "sdist": "pkg-0.2.9.dev1+gabc", "wheel_meta": "0.2.9.dev1+gabc", "sdist_meta": "0.2.9.dev1+gabc"}, "0.2.8", "the wheel's metadata has '0.2.9.dev1+gabc'"),
+        ({"wheel": "pkg-0.2.8rc1", "sdist": "pkg-0.2.8rc1", "wheel_meta": "0.2.8rc1", "sdist_meta": "0.2.8rc1"}, "0.2.8", "the sdist's file name has '0.2.8rc1'"),
+        ({"wheel_meta": "1.2.4"}, "1.2.3", "the wheel's metadata has '1.2.4'"),
+        ({"sdist_meta": "1.2.4"}, "1.2.3", "the sdist's metadata has '1.2.4'"),
+        ({"wheel": "pkg-1.2.4"}, "1.2.3", "the wheel's file name has '1.2.4'"),
+        ({"sdist": "pkg-1.2.4"}, "1.2.3", "the sdist's file name has '1.2.4'"),
+        ({"sdist": ""}, "1.2.3", "dist/ must hold one wheel and one sdist, and holds 1 files: 1 wheels, 0 sdists"),
+        ({"wheel": ""}, "1.2.3", "dist/ must hold one wheel and one sdist, and holds 1 files: 0 wheels, 1 sdists"),
+    ],
+    ids=["dev", "rc", "wheel metadata", "sdist metadata", "wheel name", "sdist name", "no sdist", "no wheel"],
+)
+def test_a_build_of_another_version_is_refused(tmp_path, files, version, error):
+    dist_files(tmp_path, **files)
+    result = check_versions(tmp_path, version)
+    assert result.returncode == 1
+    assert error in result.stdout
+    assert "the build is not of version" in result.stdout or "dist/ must hold" in result.stdout
+
+
+def test_a_dist_with_another_file_is_refused(tmp_path):
+    (dist_files(tmp_path) / "pkg-1.2.3-py3-none-manylinux_2_17_x86_64.whl").write_bytes(b"")
+    result = check_versions(tmp_path)
+    assert result.returncode == 1
+    assert "dist/ must hold one wheel and one sdist, and holds 3 files: 2 wheels, 1 sdists" in result.stdout
 
 
 def test_every_action_is_pinned_by_commit():
@@ -129,15 +298,18 @@ def test_every_action_is_pinned_by_commit():
 def caller_template() -> dict:
     header = WORKFLOW.read_text().split("# Caller:\n", 1)[1].split("\n\n", 1)[0]
     body = "\n".join(line.removeprefix("#").removeprefix("  ") for line in header.splitlines())
-    return yaml.safe_load(body.replace("<the repo's own publish condition>", "true"))
+    return yaml.safe_load(body)
 
 
 def test_the_caller_template_publishes_only_the_artifact_this_run_built():
     jobs = caller_template()["jobs"]
+    created = "${{ needs.release-please.outputs.release_created }}"
     assert jobs["build"]["permissions"] == {"contents": "read"}
     assert jobs["build"]["uses"].startswith("meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@")
+    assert (jobs["build"]["needs"], jobs["build"]["if"]) == ("release-please", created)
+    assert jobs["build"]["with"]["tag"] == "${{ needs.release-please.outputs.tag_name }}"
     publish = jobs["publish"]
-    assert publish["needs"] == "build"
+    assert (publish["needs"], publish["if"]) == (["release-please", "build"], created)
     assert publish["permissions"] == {"id-token": "write"}
     assert publish["environment"]["name"] == "pypi"
     assert [s["uses"].split("@")[0] for s in publish["steps"]] == ["actions/download-artifact", "pypa/gh-action-pypi-publish"]

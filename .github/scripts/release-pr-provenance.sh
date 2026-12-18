@@ -6,8 +6,10 @@
 # steps fetch this file from this repository at their own commit
 # (job.workflow_sha) and source it. Every function reads RELEASE_BRANCH,
 # RELEASE_AUTHOR (the App's bot login, <app-slug>[bot]) and GH_REPO from the
-# environment. Errors never print a value that failed its shape check, so a
-# value with a line break cannot become a workflow command.
+# environment, except published_release and release_commit at the end, which
+# build-python-dist.yml and publish-docs.yml use. Errors never print a value
+# that failed its shape check, so a value with a line break cannot become a
+# workflow command.
 
 # One line per pull request, the fields is_release_pr reads, as jq prints them
 # from a REST pull request object.
@@ -261,4 +263,85 @@ check_created_release() {
     echo "release_created<<EOF"; echo "true"; echo "EOF"
   } >> "$GITHUB_OUTPUT"
   echo "Release $tag at $sha, merged in #$RELEASE_PR"
+}
+
+# published_release TAG
+# Prints the release whose tag is TAG; fails unless GH_REPO has a published
+# (not draft) release with exactly that tag, or when the lookup fails.
+published_release() {
+  local encoded release
+  encoded="$(jq -rn --arg t "$1" '$t | @uri')" || return 1
+  release="$(gh api "repos/$GH_REPO/releases/tags/$encoded")" || return 1
+  jq -e --arg t "$1" '.tag_name == $t and .draft == false' <<< "$release" > /dev/null || return 1
+  printf '%s\n' "$release"
+}
+
+# compare_status BASE HEAD
+# Prints GitHub's status of HEAD against BASE: identical, ahead (BASE is an
+# ancestor of HEAD), behind or diverged.
+compare_status() {
+  local compare
+  compare="$(gh api "repos/$GH_REPO/compare/$1...$2")" || return 1
+  jq -r .status <<< "$compare"
+}
+
+# release_commit TAG
+# For a job that builds or renders a release in a run that is not on its tag:
+# a release workflow on push to a branch passes the tag Release Please created
+# (the `tag` input of build-python-dist.yml and publish-docs.yml). Writes
+# `sha`, the commit the release recorded (its target_commitish), to the step's
+# outputs, for the job to check out by SHA. Fails unless TAG has a published
+# release (published_release), that release records a commit SHA (Release
+# Please's do; one made by hand records a branch name), the tag still points
+# at that commit, and the commit is on the run's branch. The environments
+# that guard publishing (pypi, github-pages) admit the run's branch, not the
+# tag, so this is what keeps a commit the branch never held from being
+# published. On the branch means the run's commit (RUN_SHA, github.sha) or an
+# ancestor of it, or, when the run is on a branch (RUN_REF, github.ref, is
+# refs/heads/<branch>), an ancestor of that branch's current head: Release
+# Please reads the branch's head, not the run's commit, so a run queued
+# behind a later push can create the release of that newer merge. A failed
+# lookup has its own error, since re-running the job is its fix.
+release_commit() {
+  local tag="$1" release sha encoded tagged status branch head
+  if ! release="$(published_release "$tag")"; then
+    echo "::error::no published release has the release tag; re-run if GitHub's API failed"
+    return 1
+  fi
+  sha="$(jq -r '.target_commitish // ""' <<< "$release")"
+  if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "::error::the release of the release tag records no commit, only a branch or nothing"
+    return 1
+  fi
+  encoded="$(jq -rn --arg t "$tag" '$t | @uri')"
+  if ! tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$encoded")" || ! tagged="$(jq -r .sha <<< "$tagged")"; then
+    echo "::error::could not look up the commit of the release tag; re-run if GitHub's API failed"
+    return 1
+  fi
+  if [ "$tagged" != "$sha" ]; then
+    echo "::error::the release tag does not point at its release's commit $sha"
+    return 1
+  fi
+  if ! status="$(compare_status "$sha" "$RUN_SHA")"; then
+    echo "::error::could not compare $sha with the run's commit $RUN_SHA; re-run if GitHub's API failed"
+    return 1
+  fi
+  if [ "$status" != identical ] && [ "$status" != ahead ]; then
+    if [[ "$RUN_REF" != refs/heads/?* ]]; then
+      echo "::error::the release commit $sha is not in this run's history ($RUN_SHA)"
+      return 1
+    fi
+    branch="${RUN_REF#refs/heads/}"
+    encoded="$(jq -rn --arg b "$branch" '$b | @uri')"
+    if ! head="$(gh api "repos/$GH_REPO/branches/$encoded")" || ! head="$(jq -r '.commit.sha // ""' <<< "$head")" \
+        || ! [[ "$head" =~ ^[0-9a-f]{40}$ ]] || ! status="$(compare_status "$sha" "$head")"; then
+      echo "::error::could not compare $sha with the head of the run's branch $branch; re-run if GitHub's API failed"
+      return 1
+    fi
+    if [ "$status" != identical ] && [ "$status" != ahead ]; then
+      echo "::error::the release commit $sha is neither in this run's history ($RUN_SHA) nor on its branch $branch"
+      return 1
+    fi
+  fi
+  { echo "sha<<EOF"; echo "$sha"; echo "EOF"; } >> "$GITHUB_OUTPUT"
 }
