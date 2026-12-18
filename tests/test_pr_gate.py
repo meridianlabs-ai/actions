@@ -3107,14 +3107,15 @@ WITHOUT_2 = [n for n in FULL if n != 2]
 def test_the_list_is_read_by_cursor_oldest_first(monkeypatch):
     repo = listed(monkeypatch, reading(rows(FULL)))
     assert pr_gate.main() == 0
-    assert repo.listed == 1 and repo.labelled() == FULL
+    # more than one page: two readings in a row must name the same PRs
+    assert repo.listed == 2 and repo.labelled() == FULL
 
 
 def test_a_reading_that_misses_a_pr_the_count_includes_is_read_again(monkeypatch):
     # 102 open PRs; the reading returns 101 of them and says there are 102.
     repo = listed(monkeypatch, reading(rows(WITHOUT_2), total=102), reading(rows(FULL)))
     assert pr_gate.main() == 0
-    assert repo.listed == 2
+    assert repo.listed == 3
     assert repo.labelled() == FULL  # #2 is reached, once
 
 
@@ -3135,19 +3136,57 @@ def test_a_count_that_moved_while_the_pages_were_read_is_read_again(monkeypatch)
         monkeypatch, reading(rows(FULL), total=[103, 102]), reading(rows(FULL))
     )
     assert pr_gate.main() == 0
-    assert repo.listed == 2
+    assert repo.listed == 3
 
 
 def test_a_pr_listed_twice_is_not_judged_twice(monkeypatch):
     repo = listed(monkeypatch, reading(rows([*FULL, 100])), reading(rows(FULL)))
     assert pr_gate.main() == 0
-    assert repo.listed == 2 and repo.labelled() == FULL
+    assert repo.listed == 3 and repo.labelled() == FULL
 
 
 def test_a_short_list_is_checked_against_its_count_too(monkeypatch):
     repo = listed(monkeypatch, reading(rows([3]), total=2), reading(rows([3, 4])))
     assert pr_gate.main() == 0
     assert repo.listed == 2 and repo.labelled() == [3, 4]
+
+
+def test_a_swap_that_keeps_the_count_is_caught_by_the_second_reading(monkeypatch):
+    # Page one returned #2..#101. Before page two, #2 closed and #1 reopened
+    # behind the cursor: both pages report 101 open PRs and #1 is not named.
+    swapped = reading(rows([n for n in FULL if n != 1]))
+    settled = reading(rows(WITHOUT_2))
+    repo = listed(monkeypatch, swapped, settled)
+    assert pr_gate.main() == 0
+    assert repo.listed == 3
+    labelled = repo.labelled()
+    assert 1 in labelled and 2 not in labelled and len(labelled) == 101
+
+
+def test_readings_that_match_the_count_and_not_each_other_fail(monkeypatch):
+    one = reading(rows([n for n in FULL if n != 1]))
+    other = reading(rows(WITHOUT_2))
+    repo = listed(monkeypatch, one, other, one, other)
+    with pytest.raises(SystemExit, match="kept changing"):
+        pr_gate.main()
+    assert repo.listed == pr_gate.LIST_READINGS
+    assert repo.calls == [] and repo.judged == [] and repo.detail_reads == []
+
+
+def test_a_bad_reading_between_two_that_agree_does_not_count(monkeypatch):
+    # consecutive means consecutive: the pair must be next to each other
+    good = reading(rows(FULL))
+    bad = reading(rows(FULL), total=[102, 101])
+    repo = listed(monkeypatch, good, bad, good, bad)
+    with pytest.raises(SystemExit, match="kept changing"):
+        pr_gate.main()
+    assert repo.calls == []
+
+
+def test_a_one_page_list_needs_one_whole_reading(monkeypatch):
+    repo = Repo([open_pr(3)]).install(monkeypatch)
+    assert pr_gate.main() == 0
+    assert repo.listed == 1
 
 
 def test_a_list_that_never_settles_stops_the_run_before_any_write(monkeypatch):
@@ -3166,6 +3205,8 @@ def test_the_documents_say_how_the_daily_check_reads_its_list():
     assert "The list is read up to four times" in design
     assert "two readings in a row name the same" not in design
     assert "equals the count of open PRs GitHub reports" in design
+    assert "A matching count does not prove the list complete" in design
+    assert "has missed none" not in design
     assert "stops there with an error and no further write" in design
     script = " ".join((REPO / "pr-gate" / "pr_gate.py").read_text().split())
     assert "until two readings name the same PRs" not in script

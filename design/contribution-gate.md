@@ -542,13 +542,17 @@ Three rules for that run:
 - **A list that is whole, or a red run.** The open PRs are listed a page at
   a time, and the list can change between two pages. The gate reads it by
   cursor in order of creation, so a PR that closes does not move the
-  others across a page boundary. A reading counts as whole only if every
+  others across a page boundary. A reading is valid only if every
   row names a PR, none is named twice, and the number named equals the
   count of open PRs GitHub reports with the first page and with the last.
-  Two readings that agree with each other could both miss the same PR; a
-  reading that matches the count has missed none. The list is read up to
-  four times, and if no reading is whole the run stops before it judges
-  any PR. A
+  That catches a PR gained or lost between pages. A matching count does not
+  prove the list complete: one PR closing while another reopens behind the
+  cursor keeps the count. So a list of more than one page is used only when
+  two valid readings in a row name the same PRs. That narrows the chance of
+  a missed PR and does not rule it out: the same swap would have to happen
+  the same way in both readings, and a PR that reopens gets a run of its
+  own. The list is read up to four times, and if that never happens the run
+  stops before it judges any PR. A
   row sets a PR aside (a draft, older than the start, into another branch)
   only on what the row itself says. A row missing one of those fields is
   read as a PR of its own, and if that read fails the PR is reported like

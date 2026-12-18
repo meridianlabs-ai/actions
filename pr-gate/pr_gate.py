@@ -87,10 +87,11 @@ because a manual run uses the workflow file of the branch it was started
 from. It holds to that branch: if the list or any read of a PR later
 reports another default branch (a rename moves open PRs with it), the whole
 run stops there in error, with no further write and no other PR read. The
-list of open PRs is read by cursor in order of creation, and a reading
-counts only if it names exactly as many PRs as GitHub says are open; the
-list is read again otherwise, and the run stops before judging any PR if no
-reading is whole. A row of the list sets a
+list of open PRs is read by cursor in order of creation. A reading counts
+only if it names exactly as many PRs as GitHub says are open, and a list of
+more than one page only when two such readings in a row name the same PRs;
+the list is read again otherwise, up to four times, and the run stops before
+judging any PR if that never happens. A row of the list sets a
 PR aside (draft, older, another branch) only on what the row says; a row
 missing a field is read as a PR of its own. A PR's own run and the daily check can judge the same PR at the same
 time; each decides again before every write. Both may then post the same
@@ -185,9 +186,10 @@ DRY_RUN_LABEL = "gate-dry-run"
 # PR and are allowed only from the default branch (see sweep).
 PR_EVENT = "pull_request_target"
 # The open PRs are listed a page at a time, and the list can change between
-# two pages. A reading counts as whole only if it names exactly as many PRs
-# as GitHub says are open, on its first page and its last; otherwise the list
-# is read again, at most this many times.
+# two pages. A reading is valid only if it names exactly as many PRs as
+# GitHub says are open, on its first page and its last, and a list of more
+# than one page is used only when two valid readings in a row name the same
+# PRs. The list is read at most this many times.
 LIST_PAGE_SIZE = 100
 LIST_READINGS = 4
 SWEEP_EVENTS = ("schedule", "workflow_dispatch")
@@ -938,15 +940,16 @@ OPEN_PRS_QUERY = """
     }"""
 
 
-def read_open_prs(repo: str, default_branch: str) -> dict[int, dict] | None:
-    """One reading of the open PRs, by number; None if it is not whole.
+def read_open_prs(repo: str, default_branch: str) -> tuple[dict[int, dict], int] | None:
+    """One reading of the open PRs, by number, and its page count; None if not valid.
 
     Read by cursor in order of creation, so a PR that closes while the list
-    is read does not move the others across a page boundary. Whole means:
+    is read does not move the others across a page boundary. Valid means:
     every row names a PR, no PR is named twice, and the number of PRs named
     equals the count of open PRs GitHub reports with the first page and with
-    the last. Two readings that agree with each other can both miss the same
-    PR; a reading that matches the count cannot have missed one.
+    the last. That catches a PR gained or lost between pages. It does not
+    catch a swap: one PR closing while another reopens behind the cursor
+    keeps the count (see open_pr_rows).
     """
     owner, name = repo.split("/")
     rows: dict[int, dict] = {}
@@ -978,20 +981,31 @@ def read_open_prs(repo: str, default_branch: str) -> dict[int, dict] | None:
         cursor = page["pageInfo"]["endCursor"]
     if not whole or {counts[0], counts[-1]} != {len(rows)}:
         return None
-    return rows
+    return rows, len(counts)
 
 
 def open_pr_rows(repo: str, default_branch: str) -> list[dict]:
-    """Every open PR, one row each, oldest number first, from a whole reading.
+    """Every open PR, one row each, oldest number first.
 
-    If no reading is whole (the list kept changing while it was read) the
-    run stops before any PR is judged: a PR left out would otherwise be
-    missed with nothing in the log to show it.
+    A list of one page comes from one request and is taken from one valid
+    reading. A longer one is taken only when two valid readings in a row
+    name the same PRs, which catches a swap between pages that the count
+    cannot; the later reading is used. That narrows the chance of a missed
+    PR and does not rule it out: the same swap would have to happen the
+    same way in both readings. If the readings run out, the run stops
+    before any PR is judged: a PR left out would otherwise be missed with
+    nothing in the log to show it.
     """
+    previous: set[int] | None = None
     for _ in range(LIST_READINGS):
-        rows = read_open_prs(repo, default_branch)
-        if rows is not None:
+        reading = read_open_prs(repo, default_branch)
+        if reading is None:
+            previous = None
+            continue
+        rows, pages = reading
+        if pages == 1 or previous == set(rows):
             return [rows[number] for number in sorted(rows)]
+        previous = set(rows)
     raise SystemExit(
         "the open pull requests kept changing while they were listed "
         f"({LIST_READINGS} readings) — stopping before any is judged"
