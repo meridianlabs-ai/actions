@@ -40,6 +40,8 @@ def settings(monkeypatch, tmp_path):
     monkeypatch.setattr(pr_gate, "DOCS_GLOBS", pr_gate.DEFAULT_DOCS_GLOBS.split())
     monkeypatch.setattr(pr_gate, "ACCEPTED_ISSUE_REPOS", set())
     monkeypatch.setattr(pr_gate, "SHARED_QUALIFIED_FILE", shared)
+    # The repository has no list of its own unless a test gives it one.
+    monkeypatch.setattr(pr_gate, "local_qualified", lambda repo: None)
     return shared
 
 
@@ -256,12 +258,13 @@ def test_action_passes_everything_through_env_and_runs_its_own_script():
     assert ACTION["inputs"]["dry-run"]["default"] == "true"
 
 
-def test_usage_checks_out_the_base_branch_without_credentials():
+def test_usage_checks_nothing_out():
+    # The repository's own list is read through the API, from the default
+    # branch as it is now, so the job has no working copy at all.
     job = usage_workflow()["jobs"]["gate"]
-    checkout, gate = job["steps"]
-    assert checkout["uses"].startswith("actions/checkout@")
-    assert checkout["with"] == {"persist-credentials": False}
+    (gate,) = job["steps"]
     assert gate["uses"].startswith("meridianlabs-ai/actions/pr-gate@")
+    assert "checkout" not in (REPO / "pr-gate" / "action.yml").read_text()
     assert job["permissions"] == {
         "contents": "read",
         "pull-requests": "write",
@@ -656,7 +659,6 @@ def test_an_answer_without_permissions_is_not_team(answer):
 
 
 def test_fetch_ctx_asks_for_the_authors_current_permission(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
     asked = []
 
     def fake_gh_json(*args):
@@ -673,7 +675,6 @@ def test_fetch_ctx_asks_for_the_authors_current_permission(monkeypatch, tmp_path
 
 def test_permission_answer_for_another_account_stops_the_run(monkeypatch, tmp_path):
     # An old login can be taken by someone else after a rename.
-    monkeypatch.chdir(tmp_path)
 
     def fake_gh_json(*args):
         if args[0].endswith("/permission"):
@@ -753,7 +754,6 @@ def test_linked_issues_or_labels_beyond_one_page_stop_the_run(
 ):
     # An `accepted` or a `deferred` the gate did not read could change the
     # verdict either way, so it decides nothing.
-    monkeypatch.chdir(tmp_path)
     one = node(["bug"])
 
     def fake_gh_json(*args):
@@ -775,7 +775,6 @@ def node(labels, state="OPEN", repo=LOCAL_REPO):
 
 
 def linked(monkeypatch, tmp_path, nodes):
-    monkeypatch.chdir(tmp_path)
 
     def fake_gh_json(*args):
         if args[0] == "graphql":
@@ -801,7 +800,6 @@ def test_a_closed_deferred_issue_does_not_veto(monkeypatch, tmp_path):
 
 def test_graphql_variables_are_sent_as_text(monkeypatch, tmp_path):
     # -F would turn a repository named `123` or `true` into a non-string.
-    monkeypatch.chdir(tmp_path)
     sent = []
 
     def fake_gh_json(*args):
@@ -818,7 +816,6 @@ def test_graphql_variables_are_sent_as_text(monkeypatch, tmp_path):
 
 
 def test_pr_labels_are_read_a_full_page(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
     asked = []
 
     def fake_gh_json(*args):
@@ -838,7 +835,6 @@ def test_the_action_always_uses_the_job_token():
 
 
 def test_linked_issue_labels_are_read_a_full_page_at_a_time(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
     queries = []
 
     def fake_gh_json(*args):
@@ -856,9 +852,7 @@ def test_linked_issue_labels_are_read_a_full_page_at_a_time(monkeypatch, tmp_pat
 
 
 def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
-    (tmp_path / ".github").mkdir()
-    (tmp_path / ".github" / "qualified.yml").write_text("users:\n  - 111222\n")
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pr_gate, "local_qualified", lambda repo: "users:\n  - 111222\n")
 
     def fake_gh_json(*args):
         if "/files" in args[0]:
@@ -899,9 +893,7 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
 def test_fetch_ctx_lists_one_page_of_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    (tmp_path / ".github").mkdir()
-    (tmp_path / ".github" / "qualified.yml").write_text("users:\n  - 111222\n")
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pr_gate, "local_qualified", lambda repo: "users:\n  - 111222\n")
     calls: list[tuple[str, ...]] = []
 
     def fake_gh_json(*args: str) -> Any:
@@ -1406,7 +1398,6 @@ def test_a_listed_account_passes_without_a_permission_lookup(
     monkeypatch, tmp_path, settings
 ):
     settings.write_text("users:\n  - 49699333\n")
-    monkeypatch.chdir(tmp_path)
     asked = []
 
     def fake_gh_json(*args):
@@ -1487,20 +1478,72 @@ def test_issue_in_a_named_repository_counts_as_local(monkeypatch):
 
 def test_shared_and_local_qualified_lists_are_merged(monkeypatch, tmp_path, settings):
     settings.write_text("users:\n  - 555\n")
-    (tmp_path / ".github").mkdir()
-    (tmp_path / ".github" / "qualified.yml").write_text("users:\n  - 111222\n")
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pr_gate, "local_qualified", lambda repo: "users:\n  - 111222\n")
     monkeypatch.setattr(pr_gate, "gh_json", answers(555))
     ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 555)
     assert ctx["qualified_users"] == {555, 111222}
     assert pr_gate.decide(ctx).tier == "qualified"
 
 
+class FakeProcess:
+    def __init__(self, returncode, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def local_list(monkeypatch, process):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return process
+
+    monkeypatch.undo()  # the real local_qualified, not the fixture's
+    monkeypatch.setattr(pr_gate.subprocess, "run", run)
+    return calls
+
+
+def test_local_list_is_read_from_the_default_branch_as_it_is_now(monkeypatch):
+    # Not from a checkout at the event's commit: a maintainer may have added
+    # the author while the run was queued.
+    calls = local_list(monkeypatch, FakeProcess(0, "users:\n  - 7\n"))
+    assert pr_gate.local_qualified(LOCAL_REPO) == "users:\n  - 7\n"
+    (cmd,) = calls
+    assert cmd[:2] == ["gh", "api"]
+    assert f"repos/{LOCAL_REPO}/contents/.github/qualified.yml" in cmd
+    assert "Accept: application/vnd.github.raw" in cmd
+    assert not any("ref=" in part for part in cmd)
+
+
+def test_repository_without_a_local_list_has_none(monkeypatch):
+    local_list(monkeypatch, FakeProcess(1, stderr="gh: Not Found (HTTP 404)"))
+    assert pr_gate.local_qualified(LOCAL_REPO) is None
+
+
+def test_a_local_list_that_cannot_be_read_stops_the_run(monkeypatch):
+    local_list(monkeypatch, FakeProcess(1, stderr="gh: Server Error (HTTP 502)"))
+    with pytest.raises(SystemExit, match="qualified.yml"):
+        pr_gate.local_qualified(LOCAL_REPO)
+
+
+def test_the_local_list_is_read_again_on_every_decision(monkeypatch, tmp_path):
+    reads = []
+    monkeypatch.setattr(
+        pr_gate,
+        "local_qualified",
+        lambda repo: reads.append(repo) or "users:\n  - 999999\n",
+    )
+    monkeypatch.setattr(pr_gate, "gh_json", no_issues)
+    for _ in range(2):
+        assert pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)[
+            "qualified_users"
+        ] == {999999}
+    assert reads == [LOCAL_REPO, LOCAL_REPO]
+
+
 def test_repository_without_its_own_list_uses_the_shared_one(
     monkeypatch, tmp_path, settings
 ):
     settings.write_text("users:\n  - 555\n")
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_gate, "gh_json", answers(1))
     ctx = pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 1)
     assert ctx["qualified_users"] == {555}

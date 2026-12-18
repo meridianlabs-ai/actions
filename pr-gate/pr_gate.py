@@ -10,8 +10,9 @@ Runs from the pr-gate composite action, in a caller's workflow on
 pull_request_target. Only PRs into the repository's default branch are gated:
 GitHub ignores closing keywords (`Fixes #NNN`) on any other target, so an
 accepted fix there would look unlinked. Passes a PR if ANY of:
-  1. author's account id is in the shared qualified.yml or the
-     caller's .github/qualified.yml. Automation (Dependabot, the
+  1. author's account id is in the shared qualified.yml (at the
+     pinned commit) or the caller's .github/qualified.yml (on its
+     default branch now, read through the API). Automation (Dependabot, the
      release bot) qualifies this way and no other: there is no
      pass for bots as such                                        (qualified)
   2. the author holds triage, write, maintain or admin on the repository
@@ -66,8 +67,8 @@ listing had ended. One label, one meaning: "a maintainer vouches for this
 PR".
 
 Security: called from pull_request_target — this file runs from the pinned
-commit of the action, never from PR head, and the caller checks out only its
-BASE branch. It reads only API data and never passes PR title/body
+commit of the action, never from PR head, and the caller checks nothing
+out. It reads only API data and never passes PR title/body
 through a shell.
 
 Environment: GH_TOKEN, GH_REPO ("owner/name"), PR_NUMBER, PR_AUTHOR (the
@@ -123,7 +124,7 @@ PROJECT_NAME = (
 # The qualified list every caller shares: qualified.yml at the root of the
 # actions repository, at the commit the caller pinned.
 SHARED_QUALIFIED_FILE = pathlib.Path(__file__).resolve().parent.parent / "qualified.yml"
-LOCAL_QUALIFIED_FILE = pathlib.Path(".github/qualified.yml")
+LOCAL_QUALIFIED_PATH = ".github/qualified.yml"
 QUALIFIED_ENTRY = re.compile(r"\s+- (\d+)")
 COMMENT_MARKER = "<!-- meridian-pr-gate -->"
 # The identity the gate posts as: the workflow's GITHUB_TOKEN. A comment only
@@ -366,6 +367,35 @@ def gh_json(*args: str) -> Any:
     return json.loads(out)
 
 
+def local_qualified(repo: str) -> str | None:
+    """The repository's own qualified list, or None if it has none.
+
+    Read through the API from the default branch as it is now, on every
+    decision. A checkout would hold the file as it was when the event was
+    made, so an author a maintainer added while the run was queued would
+    still be closed; it would also put a working copy in a
+    pull_request_target job, which this needs none of. If the answer is
+    anything but the file or "not found", the run stops with nothing written.
+    """
+    result = subprocess.run(
+        [
+            "gh",
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw",
+            f"repos/{repo}/contents/{LOCAL_QUALIFIED_PATH}",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0:
+        return result.stdout
+    if "HTTP 404" in result.stderr:
+        return None
+    raise SystemExit(f"could not read {LOCAL_QUALIFIED_PATH}: {result.stderr.strip()}")
+
+
 def gh(*args: str) -> None:
     subprocess.run(["gh", *args], check=True, capture_output=True, text=True)
 
@@ -381,10 +411,9 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     ]
 
     qualified_users = parse_qualified(SHARED_QUALIFIED_FILE.read_text(encoding="utf-8"))
-    if LOCAL_QUALIFIED_FILE.exists():
-        qualified_users |= parse_qualified(
-            LOCAL_QUALIFIED_FILE.read_text(encoding="utf-8")
-        )
+    local = local_qualified(repo)
+    if local is not None:
+        qualified_users |= parse_qualified(local)
 
     # A listed account needs no lookup. Automation (Dependabot, the release
     # bot) qualifies this way, by account id, and no other bot is exempt.

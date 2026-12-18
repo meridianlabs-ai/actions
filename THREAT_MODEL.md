@@ -212,9 +212,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   it.** `pr-gate/` runs in a caller's `pull_request_target` workflow, so its
   job token can write to the caller's pull requests and issues while the
   pull request comes from anyone. The action executes only `pr_gate.py`
-  from the commit the caller pinned. The caller's workflow checks out its
-  base branch, never the pull request's head, and only to read
-  `.github/qualified.yml`. The script reads API data: the pull
+  from the commit the caller pinned. The caller's workflow checks nothing
+  out; the gate reads the caller's `.github/qualified.yml` through the API,
+  from the default branch. The script reads API data: the pull
   request (its body and comments are only compared against fixed strings),
   the changed files' names and line counts, labels, the author's permission,
   and the linked issues' state, labels and repositories. Whether the author is team comes from a lookup of what the

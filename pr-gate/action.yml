@@ -6,7 +6,8 @@ description: >-
 
 # The rules are in pr_gate.py's header. The qualified list is qualified.yml at
 # the root of this repository, at the pinned commit, plus the calling repo's
-# .github/qualified.yml if it has one.
+# .github/qualified.yml if it has one, read through the API from its default
+# branch as it is at that moment.
 #
 # Usage (.github/workflows/pr-gate.yml in the calling repo):
 #   on:
@@ -28,10 +29,6 @@ description: >-
 #         pull-requests: write
 #         issues: write
 #       steps:
-#         # Base branch (the default on this event), for .github/qualified.yml.
-#         - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-#           with:
-#             persist-credentials: false
 #         - uses: meridianlabs-ai/actions/pr-gate@<full commit SHA> # main
 #           with:
 #             dry-run: "true"
@@ -42,9 +39,8 @@ description: >-
 # request retargeted to the default branch fires `edited` and is gated then.
 #
 # SECURITY: pull_request_target gives the job a write token. The calling
-# workflow must check out the BASE branch only (never add
-# `ref: pull_request.head`) and run nothing from the pull request. This
-# action reads API metadata only; the pull request's title and body never
+# workflow must check nothing out and run nothing from the pull request.
+# This action reads API data only; the pull request's title and body never
 # reach a shell.
 
 inputs:

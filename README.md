@@ -84,12 +84,13 @@ scripts. Caller examples are in each `action.yml` header comment.
   `policy/CONTRIBUTING.md` states them for contributors. `dry-run` (the
   default) only labels what it would close, with `gate-dry-run`.
   `policy-start` is required: pull requests opened before it are never
-  touched. The calling workflow checks out its base branch only and runs
+  touched. The calling workflow checks nothing out and runs
   nothing from the pull request.
 - **`qualified.yml`** — the qualified list every caller of `pr-gate` shares,
   as numeric account ids, including the bots that open pull requests
   (Dependabot, the release bot). A repo adds its own in
-  `.github/qualified.yml`. A change here reaches a caller when its pin
+  `.github/qualified.yml`, which the gate reads from the default branch as
+  it is at that moment. A change here reaches a caller when its pin
   moves. Until then a maintainer can apply the `qualified` label to a pull
   request, which passes it on every later run; for one the gate already
   closed, apply the label first and then reopen it.
