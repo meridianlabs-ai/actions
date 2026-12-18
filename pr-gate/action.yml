@@ -1,0 +1,95 @@
+name: PR gate
+description: >-
+  Enforce the contribution policy on a pull request into the default branch:
+  pass it or, with dry-run "false", comment on and close it (by default only
+  label it `gate-dry-run`). The rules are in pr_gate.py's header.
+
+# The rules are in pr_gate.py's header. The qualified list is qualified.yml at
+# the root of this repository, at the pinned commit, plus the calling repo's
+# .github/qualified.yml if it has one, read through the API from its default
+# branch as it is at that moment.
+#
+# Usage (.github/workflows/pr-gate.yml in the calling repo):
+#   on:
+#     pull_request_target:
+#       # synchronize and edited re-check a PR whose files or closing
+#       # references changed after it passed.
+#       types: [opened, reopened, ready_for_review, synchronize, edited]
+#   permissions: {}
+#   concurrency:
+#     group: pr-gate-${{ github.event.pull_request.number }}
+#     cancel-in-progress: false
+#   jobs:
+#     gate:
+#       # `edited` also fires on closed and merged PRs.
+#       if: github.event.pull_request.draft == false && github.event.pull_request.state == 'open'
+#       runs-on: ubuntu-latest
+#       permissions:
+#         contents: read
+#         pull-requests: write
+#         # read: the gate never writes to an issue
+#         issues: read
+#       steps:
+#         - uses: meridianlabs-ai/actions/pr-gate@<full commit SHA> # main
+#           with:
+#             dry-run: "true"
+#             policy-start: "2027-01-05T00:00:00Z"
+#
+# Only pull requests into the default branch are gated: GitHub ignores
+# `Fixes #NNN` on any other target, so the gate leaves those alone. A pull
+# request retargeted to the default branch fires `edited` and is gated then.
+#
+# SECURITY: pull_request_target gives the job a write token. The calling
+# workflow must check nothing out and run nothing from the pull request.
+# This action reads API data only; the pull request's title and body never
+# reach a shell.
+
+inputs:
+  policy-start:
+    description: >-
+      PRs created before this are never gated. ISO 8601 UTC, for example
+      2027-01-05T00:00:00Z: the day the calling repo adopts the rule.
+    required: true
+  dry-run:
+    description: >-
+      Exactly "false" (lowercase) to comment on and close a failing PR.
+      Anything else only applies the `gate-dry-run` label to it.
+    default: "true"
+  docs-globs:
+    description: >-
+      Space-separated fnmatch patterns, matched against the whole path, for
+      the files of the trivial docs carve-out (`*` also matches `/`). Empty
+      means "README.md docs/*.qmd".
+    default: ""
+  accepted-issue-repos:
+    description: >-
+      Space-separated owner/name of other repositories whose issue labels
+      (`accepted`, `good first issue`, `deferred`, `maintainer-only`) also
+      count. Name only repositories whose labels this
+      repo's own maintainers apply.
+    default: ""
+  project-name:
+    description: The project's name in the close comment. Empty means the repo's name.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Run gate
+      shell: bash
+      env:
+        # Always the job token: the gate knows its own earlier comment by
+        # `github-actions[bot]`.
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+        PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
+        PR_EVENT_ACTION: ${{ github.event.action }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        POLICY_START: ${{ inputs.policy-start }}
+        DOCS_GLOBS: ${{ inputs.docs-globs }}
+        ACCEPTED_ISSUE_REPOS: ${{ inputs.accepted-issue-repos }}
+        PROJECT_NAME: ${{ inputs.project-name }}
+      run: python3 "$GITHUB_ACTION_PATH/pr_gate.py"

@@ -245,6 +245,30 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   actions, and vsce, ovsx and their locked dependencies. That code runs
   with the job's OIDC token, so where the App is installed it could obtain
   the App's token.
+- **A pull request the gate judges is untrusted, and the gate runs none of
+  it.** `pr-gate/` runs in a caller's `pull_request_target` workflow, so its
+  job token can write to the caller's pull requests while the
+  pull request comes from anyone. The action executes only `pr_gate.py`
+  from the commit the caller pinned. The caller's workflow checks nothing
+  out; the gate reads the caller's `.github/qualified.yml` through the API,
+  from the default branch. The script reads API data: the pull
+  request (its body and comments are only compared against fixed strings),
+  the changed files' names and line counts, labels, the author's permission,
+  and the linked issues' state, labels and repositories. Whether the author is team comes from a lookup of what the
+  account holds on the repository now, never from the event's author
+  association. If a permission lookup fails, the job stops without further
+  writes. A comment already posted remains on the open PR.
+  The pull request's title and body never reach a shell, and
+  the author, number and dates arrive through `env:`. A label counts only
+  from the caller's own repository or one the caller names in
+  `accepted-issue-repos`, because whoever can label there can pass or close
+  a pull request here. The script comments, labels and
+  closes. Its token (`pull-requests: write`, `issues: read`) could also edit
+  or relabel pull requests, but cannot write to issues; it
+  cannot merge or push. A bot is trusted only by its account id on the
+  qualified list, never for being a bot. `qualified.yml` here is trusted
+  as `main` is: a change to it is a reviewed pull request, and reaches a
+  caller only when its pin moves.
 - **Upstream `main` is trusted.** The scheduled suites run upstream
   `inspect_ai` and `inspect_swe` code unpinned with the provider keys the
   tests need; Meridian maintains those repositories, so a compromise there

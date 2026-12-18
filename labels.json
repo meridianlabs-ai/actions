@@ -7,6 +7,26 @@
   {
     "name": "deferred",
     "color": "d93f0b",
-    "description": "Potential for future prioritization"
+    "description": "Issues: not prioritized now; linked unqualified PRs are closed in enforcement mode"
+  },
+  {
+    "name": "maintainer-only",
+    "color": "5319E7",
+    "description": "Issues: reserved for a maintainer; linked unqualified PRs are closed in enforcement mode"
+  },
+  {
+    "name": "qualified",
+    "color": "1D76DB",
+    "description": "PRs: a maintainer vouches for this PR"
+  },
+  {
+    "name": "gate-dry-run",
+    "color": "FBCA04",
+    "description": "PRs: the gate would have closed this when it last failed (dry run)"
+  },
+  {
+    "name": "stale",
+    "color": "C5DEF5",
+    "description": "PRs: inactive for 60 days; closed after 7 more"
   }
 ]

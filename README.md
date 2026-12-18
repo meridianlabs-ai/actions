@@ -54,14 +54,20 @@ description of these rules for all the Inspect repositories.
 
 ## Accepted-issue rule
 
-Shared labels for the accepted-issue rule, and the shared contribution policy
-text (accepted-issue and tests-run rules). Pin
-both actions by the full commit SHA with a version or branch comment;
-Dependabot bumps the pin. `tests/test_accepted_issue_rule.py` tests their
+Shared labels for the accepted-issue rule, the shared contribution policy
+text (accepted-issue, what-we-accept and tests-run rules), the gate that
+closes a pull request that breaks the rule, and the stale-PR closer.
+[design/contribution-gate.md](design/contribution-gate.md) has the design and
+the rollout. Pin
+the actions by the full commit SHA with a version or branch comment;
+Dependabot bumps the pin. `tests/test_accepted_issue_rule.py` and
+`tests/test_pr_gate.py` test their
 scripts. Caller examples are in each `action.yml` header comment.
 
-- **`labels.json`** — the labels of the rule (`accepted`, `deferred`), with
-  color and description.
+- **`labels.json`** — the labels of the rule (`accepted`, `deferred`,
+  `maintainer-only`, `qualified`, `gate-dry-run`, `stale`), with color and description.
+  `good first issue`, GitHub's default label, also counts as `accepted` and
+  is not synced.
 - **`sync-labels/`** — composite action: create each label in `labels.json`
   in the calling repo, or update its color and description. It never deletes
   or renames a label. The job needs `issues: write`. Run it on a schedule, by
@@ -69,9 +75,35 @@ scripts. Caller examples are in each `action.yml` header comment.
 - **`policy/`** — the shared text of `CONTRIBUTING.md` and `AGENTS.md`. A
   repo's copy of the text sits between the `BEGIN` and `END` shared text
   markers in its own file. Change the text here, not in the repo.
+  `policy/ISSUE_TEMPLATE.md` is the issue template a repo copies to its
+  `.github/`; no check compares it. The text is adapted from inspect_ai's.
+  When copying the shared policy or issue template, also copy
+  `pr-gate/LICENSE-inspect_ai` from the same commit to `LICENSE-inspect_ai`
+  in your repository's root.
 - **`policy-text-check/`** — composite action: a CI check that fails when the
   text between the markers in the repo's `CONTRIBUTING.md` or `AGENTS.md`
   differs from `policy/`, or when a file or its markers are missing.
+- **`pr-gate/`** — composite action: on `pull_request_target`, pass a pull
+  request into the default branch or comment on it and close it, under the
+  accepted-issue rule. The rules are in the header of `pr-gate/pr_gate.py`;
+  `policy/CONTRIBUTING.md` states them for contributors. `dry-run` (the
+  default) only labels what it would close, with `gate-dry-run`.
+  `policy-start` is required: pull requests opened before it are never
+  touched. The calling workflow checks nothing out and runs
+  nothing from the pull request.
+- **`qualified.yml`** — the qualified list every caller of `pr-gate` shares,
+  as numeric account ids, including the bots that open pull requests
+  (Dependabot, the release bot). A repo adds its own in
+  `.github/qualified.yml`, which the gate reads from the default branch as
+  it is at that moment. A change here reaches a caller when its pin
+  moves. Until then a maintainer can apply the `qualified` label to a pull
+  request, which passes it on every later run; for one the gate already
+  closed, apply the label first and then reopen it.
+- **`stale-prs/`** — composite action: warn on a non-draft pull request
+  after 60 days without activity and close it 7 days later, for pull
+  requests opened after `start-date`, which must be a real UTC date
+  and time or the action stops. It never touches issues, so the job needs
+  `pull-requests: write` and only `issues: read`.
 
 ## Workflows
 
