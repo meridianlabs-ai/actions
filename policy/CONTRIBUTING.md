@@ -59,8 +59,8 @@ overrides acceptance and the trivial docs exception. Such a PR is closed
 automatically, even when it also links an accepted issue.
 
 **Security:** a suspected vulnerability is the exception to all of the
-above. Do not describe it in a public issue or pull request; report it
-privately as [SECURITY.md](SECURITY.md) says.
+above. Do not describe it in a public issue, comment or pull request;
+report it privately as [SECURITY.md](SECURITY.md) says.
 
 **Why:** like most open-source projects, we now receive a large volume of
 unrequested, often agent-generated PRs. Reviewing a PR is time-consuming;

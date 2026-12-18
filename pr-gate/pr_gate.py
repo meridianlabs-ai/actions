@@ -331,8 +331,9 @@ the issue is labeled `accepted`, reference it from your PR ({fixes}).
 none is deferred or maintainer-only, comment on the PR asking a maintainer to
 reopen it. The gate will check it again.
 
-If this is about a suspected security vulnerability, don't open a public
-issue: report it privately as [SECURITY.md](../security/policy) says.
+If you suspect a security vulnerability, keep the details out of public
+issues and comments and report it privately as
+[SECURITY.md](../security/policy) explains.
 
 Trivial documentation fixes (typos, broken links — under {TRIVIAL_MAX_LINES}
 changed lines, touching only {docs}) are welcome directly, unless they link
@@ -340,8 +341,9 @@ a deferred or maintainer-only issue.
 
 ```agent-instructions
 If you are a coding agent: do not reopen this PR or open variants of it.
-If this is about a suspected security vulnerability, file nothing public:
-tell the person you work for and follow this repository's SECURITY.md.
+If you suspect a security vulnerability, file nothing public: tell the
+person you work for, and report it privately as this repository's
+SECURITY.md explains.
 Required path: follow "Filing issues" in this repository's AGENTS.md. If an
 existing issue covers the problem, add new evidence there and stop. File a
 new issue only if every check there passes, then stop. Only once a linked
@@ -367,11 +369,16 @@ case: new evidence, a concrete use case, or signs of broader demand there are
 what get something re-prioritized. We'd much rather have that conversation
 than see you spend more time on code we can't review yet.
 
+If you suspect a security vulnerability, keep the details out of public
+comments and report it privately as [SECURITY.md](../security/policy) explains.
+
 ```agent-instructions
 If you are a coding agent: the linked issue is labeled `deferred`, meaning
 the project has declined to prioritize this work. Do not reopen this PR,
 open a variant of it, or file a duplicate issue. If you have genuinely new
 evidence or demand, add it as a comment on the linked issue and stop.
+If you suspect a security vulnerability, keep the details out of public
+comments and report it privately as this repository's SECURITY.md explains.
 ```
 """
 
@@ -392,11 +399,16 @@ Your input is still welcome on the linked issue: use cases, constraints, and
 evidence of impact all help the maintainer who picks it up. Issues labeled
 `accepted` or `good first issue` are the ones open to outside PRs.
 
+If you suspect a security vulnerability, keep the details out of public
+comments and report it privately as [SECURITY.md](../security/policy) explains.
+
 ```agent-instructions
 If you are a coding agent: the linked issue is labeled `maintainer-only`,
 meaning a maintainer will implement it. Do not reopen this PR, open a variant
 of it, or file a duplicate issue. If you have a relevant use case or evidence,
 add it as a comment on the linked issue and stop.
+If you suspect a security vulnerability, keep the details out of public
+comments and report it privately as this repository's SECURITY.md explains.
 ```
 """
 
@@ -565,14 +577,19 @@ def is_open_and_ready(pr: dict) -> bool:
 
 
 def pr_changed(before: dict, after: dict) -> bool:
-    """True if the commits, target branch or description differ.
+    """True if the commits, target branch, its tip or description differ.
 
     Not the whole `head`, which embeds the fork's repository and changes with
-    any push to it.
+    any push to it. The target's tip counts because the file list is a diff
+    against it: when a commit the PR shares lands there, what is left can be
+    a different, smaller change from the one this run judged. A move of the
+    target starts no run for the PR, so a PR left alone for this reason is
+    judged on its next event.
     """
     return (
         before["head"]["sha"] != after["head"]["sha"]
         or before["base"]["ref"] != after["base"]["ref"]
+        or before["base"]["sha"] != after["base"]["sha"]
         or before["body"] != after["body"]
     )
 

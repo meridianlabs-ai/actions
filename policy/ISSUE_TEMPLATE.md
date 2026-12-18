@@ -1,5 +1,5 @@
 <!-- SECURITY: if this might be a security vulnerability, stop here. Do not
-describe it in a public issue or pull request. Report it privately as this
+describe it in a public issue, comment or pull request. Report it privately as this
 repository's SECURITY.md says (Security tab, "Report a vulnerability"). -->
 
 <!-- Thanks for filing an issue! Fill in whichever sections apply and delete

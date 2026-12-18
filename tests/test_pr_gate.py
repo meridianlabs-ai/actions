@@ -611,11 +611,22 @@ def test_agent_policy_puts_the_private_route_ahead_of_the_filing_checks():
     assert filing < text.index(PRIVATE_ROUTE, filing) < text.index("**No audits.**")
 
 
-def test_close_comment_does_not_send_a_vulnerability_to_a_public_issue():
-    body = " ".join(pr_gate.close_comment().split())
+@pytest.mark.parametrize(
+    "comment",
+    [
+        pr_gate.close_comment,
+        pr_gate.deferred_close_comment,
+        pr_gate.maintainer_only_close_comment,
+    ],
+)
+def test_no_close_comment_sends_a_vulnerability_to_a_public_place(comment):
+    # The deferred and maintainer-only messages ask for evidence as a comment
+    # on the issue, which no issue template stands in front of.
+    body = " ".join(comment().split())
     human, _, agent = body.partition("```agent-instructions")
     for part in (human, agent):
-        assert "vulnerability" in part and PRIVATE_ROUTE in part
+        assert "security vulnerability" in part and PRIVATE_ROUTE in part
+        assert "privately" in part
 
 
 def test_close_comment_and_policy_agree_on_what_reopening_needs():
@@ -1220,11 +1231,16 @@ def live(
     user_id=None,
     default_branch="main",
     user_type="User",
+    base_sha="c" * 40,
 ):
     """The PR as GET /pulls/N returns it, with some of the fork metadata."""
     return {
         "head": {"sha": sha, "repo": {"pushed_at": fork_pushed_at}},
-        "base": {"ref": base, "repo": {"default_branch": default_branch}},
+        "base": {
+            "ref": base,
+            "sha": base_sha,
+            "repo": {"default_branch": default_branch},
+        },
         "state": state,
         "draft": draft,
         "body": body,
@@ -1453,8 +1469,20 @@ def test_pass_verdict_does_not_close(monkeypatch):
         live(HEAD_SHA, base="release"),
         live(HEAD_SHA, labels=("Qualified",)),
         live(HEAD_SHA, default_branch="next"),
+        # the target branch moved: the file list read earlier may be a
+        # different diff from the one the PR has now
+        live(HEAD_SHA, base_sha="d" * 40),
     ],
-    ids=["closed", "draft", "head", "body", "base", "endorsed", "default-branch"],
+    ids=[
+        "closed",
+        "draft",
+        "head",
+        "body",
+        "base",
+        "endorsed",
+        "default-branch",
+        "base-sha",
+    ],
 )
 def test_a_pr_that_changed_during_the_run_gets_no_write(monkeypatch, dry_run, now):
     fake = run_gate(monkeypatch, make_ctx(), dry_run=dry_run, prs=(live(HEAD_SHA), now))
@@ -1570,6 +1598,7 @@ CHANGES = {
     "base": live(HEAD_SHA, base="release"),
     "endorsed": live(HEAD_SHA, labels=("qualified",)),
     "default-branch": live(HEAD_SHA, default_branch="next"),
+    "base-sha": live(HEAD_SHA, base_sha="d" * 40),
 }
 
 
