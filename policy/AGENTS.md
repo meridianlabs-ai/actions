@@ -18,7 +18,8 @@ report it privately as the repository's `SECURITY.md` says.
    PR comes from is fine once a maintainer accepts it, and an issue filed by
    anyone else still needs the label. Link an open, accepted issue in this repository
    or in another repository the project explicitly allows. Without an accepted linked issue, your
-   PR will be closed automatically. Do not open it: if your finding passes
+   PR will be closed automatically (the gate checks PRs opened at or after
+   this repository's policy start time). Do not open it: if your finding passes
    the checks in "Filing issues" below, file an issue and stop; open the PR
    only after a maintainer accepts the issue.
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?

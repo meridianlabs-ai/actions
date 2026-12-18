@@ -36,6 +36,7 @@ name: tests
       - "pr-gate/**"
       - "stale-prs/**"
       - "qualified.yml"
+      - "README.md"
       - "labels.json"
       - "slack-ids.json"
       - ".github/dependabot.yml"

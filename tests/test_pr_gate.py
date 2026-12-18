@@ -2120,6 +2120,39 @@ def test_readme_states_the_stale_cutoff_as_the_pinned_action_applies_it():
     assert "on or after" not in readme
 
 
+def test_policy_says_which_prs_the_rule_reaches_at_both_boundaries():
+    # The gate takes a PR opened exactly at the cutoff; the pinned
+    # actions/stale skips one (strict compare). The text says each as it is.
+    text = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
+    assert (
+        "The gate checks PRs opened at or after this repository's policy start "
+        "time. Stale warnings and closure for inactivity apply only to PRs "
+        "opened after that time. Maintainers handle older PRs by hand."
+    ) in text
+    assert not pr_gate.is_grandfathered(pr_gate.POLICY_START)
+    assert pr_gate.is_grandfathered("2000-01-01T00:00:00Z")
+    agents = " ".join((POLICY / "AGENTS.md").read_text().split())
+    assert "opened at or after this repository's policy start time" in agents
+
+
+def test_ci_runs_on_main_for_every_file_these_tests_read():
+    workflow = yaml.safe_load(
+        (REPO / ".github" / "workflows" / "tests.yml").read_text()
+    )
+    paths = set(workflow["on"]["push"]["paths"])
+    assert {
+        "README.md",
+        "pr-gate/**",
+        "stale-prs/**",
+        "policy/**",
+        "qualified.yml",
+        "labels.json",
+        "tests/**",
+        ".github/workflows/tests.yml",
+    } <= paths
+    assert workflow["on"]["pull_request"] is None  # every PR, no filter
+
+
 def test_policy_says_what_else_counts_as_accepted_and_where_the_gate_applies():
     text = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
     assert "`good first issue` counts as `accepted`" in text

@@ -39,6 +39,10 @@ but it still appears in everyone's queue, and work on an issue we go on to
 defer is wasted effort for you. If you want to show a failing test or a
 reproduction, put it in the issue.
 
+The gate checks PRs opened at or after this repository's policy start time.
+Stale warnings and closure for inactivity apply only to PRs opened after that
+time. Maintainers handle older PRs by hand.
+
 After 60 days of inactivity, a non-draft PR gets a warning. If there's no
 further activity for 7 days, it closes; to pick it up again, comment on it
 and ask a maintainer to reopen it. And
