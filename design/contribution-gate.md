@@ -131,8 +131,10 @@ What differs from inspect_ai's copy:
   a public repository. The answer is read from the role, the base
   permission or the per-level flags, whichever it carries, and one that
   names no qualifying level and is not a plain read or none stops the run.
-  The lookup fails closed: if it errors, the job fails
-  without further writes; a comment already posted stays on the open PR. The organization's base permission is none, so a
+  The lookup fails closed. A failed permission lookup stops further writes
+  to that PR. Any comment already posted remains. A PR event job stops
+  immediately. A daily or manual run continues with the other PRs and
+  finishes with an error. The organization's base permission is none, so a
   member with no access to a repository is not team there; they are on the
   shared list or get the `qualified` label. The lookup uses the author's
   login as it is now, not the one in the event, and stops the run if the
@@ -533,13 +535,20 @@ Three rules for that run:
   (`pull_request_target` always uses the base branch's file, and the gate
   already ignores PRs into any other branch.) The run holds to the branch
   it verified: GitHub moves open PRs to a renamed default branch, so if the
-  list or any PR read later reports a different default branch, the whole
-  run stops with no further write.
+  list or any read of a PR later reports a different default branch
+  (the first read, a recheck before a write, the read after a refused
+  label removal), the whole run stops there with an error and no further
+  write, and reads no other PR.
 - **A list that is whole, or a red run.** The open PRs are listed a page at
-  a time, and a PR that closes or opens between two pages moves a row
-  across the boundary, so one PR is missed or listed twice. A list that
-  fills a page is read again until two readings in a row name the same
-  PRs; if four readings never agree, the run stops before it judges any. A
+  a time, and the list can change between two pages. The gate reads it by
+  cursor in order of creation, so a PR that closes does not move the
+  others across a page boundary. A reading counts as whole only if every
+  row names a PR, none is named twice, and the number named equals the
+  count of open PRs GitHub reports with the first page and with the last.
+  Two readings that agree with each other could both miss the same PR; a
+  reading that matches the count has missed none. The list is read up to
+  four times, and if no reading is whole the run stops before it judges
+  any PR. A
   row sets a PR aside (a draft, older than the start, into another branch)
   only on what the row itself says. A row missing one of those fields is
   read as a PR of its own, and if that read fails the PR is reported like

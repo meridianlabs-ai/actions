@@ -57,8 +57,9 @@ Before every write, in either mode, the gate decides again from fresh linked
 issues and labels and reads the PR again. It leaves the PR alone if the
 verdict is no longer the same (an issue was accepted meanwhile), or the PR
 was closed, made a draft, pushed to or retargeted, or had its description
-edited, since the run began. If any of this cannot be read whole, the run
-stops with nothing more written (the PR stays open and the job shows red).
+edited, since the run began. If any of this cannot be read whole, nothing
+more is written to that PR (it stays open and the job shows red): a PR's own
+run stops there, and the daily check goes on to the next PR.
 The gate re-runs when a PR is pushed to or its description is edited, so a
 PR that passed can be closed later. Labelling starts no run: `qualified` on
 a PR, or `accepted` or `deferred` on its issue, takes effect at the PR's
@@ -83,11 +84,13 @@ no further write; its number and the reason are printed, the run goes on to
 the next PR, and it ends red. And it acts only from the repository's default
 branch: on any other ref it stops before it reads a PR or writes anything,
 because a manual run uses the workflow file of the branch it was started
-from. It holds to that branch: if the list or a PR later reports another
-default branch (a rename moves open PRs with it), the whole run stops with
-no further write. The list of open PRs is read a page at a time, so one
-that fills a page is read again until two readings name the same PRs, and
-the run stops before judging any if they never do. A row of the list sets a
+from. It holds to that branch: if the list or any read of a PR later
+reports another default branch (a rename moves open PRs with it), the whole
+run stops there in error, with no further write and no other PR read. The
+list of open PRs is read by cursor in order of creation, and a reading
+counts only if it names exactly as many PRs as GitHub says are open; the
+list is read again otherwise, and the run stops before judging any PR if no
+reading is whole. A row of the list sets a
 PR aside (draft, older, another branch) only on what the row says; a row
 missing a field is read as a PR of its own. A PR's own run and the daily check can judge the same PR at the same
 time; each decides again before every write. Both may then post the same
@@ -181,10 +184,10 @@ DRY_RUN_LABEL = "gate-dry-run"
 # What starts a run. The first is about one PR; the other two judge every open
 # PR and are allowed only from the default branch (see sweep).
 PR_EVENT = "pull_request_target"
-# The open PRs are listed a page at a time, and a PR that closes or opens
-# between two pages moves a row across the boundary: one is missed, or seen
-# twice. A list that fills a page is therefore read until two readings in a
-# row name the same PRs, at most this many times.
+# The open PRs are listed a page at a time, and the list can change between
+# two pages. A reading counts as whole only if it names exactly as many PRs
+# as GitHub says are open, on its first page and its last; otherwise the list
+# is read again, at most this many times.
 LIST_PAGE_SIZE = 100
 LIST_READINGS = 4
 SWEEP_EVENTS = ("schedule", "workflow_dispatch")
@@ -553,7 +556,9 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     # bot) qualifies this way, by account id, and no other bot is exempt.
     author_is_team = False
     if author_id not in qualified_users:
-        # Fails closed: an error here raises and the run ends without further writes.
+        # Fails closed: an error here raises, and there is no further write
+        # to this PR. A PR's own run ends there; the daily check goes on to
+        # the next PR and ends in error.
         permission = gh_json(f"repos/{repo}/collaborators/{author}/permission")
         if (permission.get("user") or {}).get("id") != author_id:
             # A login can pass to another account after a rename.
@@ -647,9 +652,34 @@ def comment_reason(comment: dict) -> str | None:
     return found.group(1) if found else None
 
 
-def live_pr(repo: str, pr_number: int) -> dict:
-    """The PR as it is now. Everything the gate knows about a PR is read here."""
+class DefaultBranchMoved(SystemExit):
+    """The repository's default branch is no longer the one the run is on."""
+
+
+def hold_to_default_branch(pr: dict, default_branch: str | None) -> None:
+    """Stop a daily run whose branch is no longer the default one.
+
+    The run was allowed because it is on the default branch, with that
+    branch's workflow file and settings. GitHub moves open PRs to a renamed
+    default branch, so without this a run on the old branch would go on
+    judging PRs into the new one. Raised for the whole run, not for one PR.
+    """
+    reported = ((pr.get("base") or {}).get("repo") or {}).get("default_branch")
+    if default_branch is not None and reported not in (None, default_branch):
+        raise DefaultBranchMoved(
+            f"the default branch is now {reported!r}, not {default_branch!r}, "
+            "which this run was started on — stopping before any further write"
+        )
+
+
+def live_pr(repo: str, pr_number: int, default_branch: str | None = None) -> dict:
+    """The PR as it is now. Everything the gate knows about a PR is read here.
+
+    In a daily run every read of a PR also checks that the default branch is
+    still the one the run verified (see hold_to_default_branch).
+    """
     pr: dict = gh_json(f"repos/{repo}/pulls/{pr_number}")
+    hold_to_default_branch(pr, default_branch)
     return pr
 
 
@@ -679,10 +709,15 @@ def pr_changed(before: dict, after: dict) -> bool:
     )
 
 
-def still_as_decided(
-    before: dict, verdict: Verdict, repo: str, pr_number: int, author_id: int
-) -> bool:
-    """Decide again; False if this run's verdict no longer applies to the PR.
+def recheck(
+    before: dict,
+    verdict: Verdict,
+    repo: str,
+    pr_number: int,
+    author_id: int,
+    default_branch: str | None = None,
+) -> dict | None:
+    """Decide again; the PR as last read, or None if the verdict no longer applies.
 
     Called before every write. A maintainer may have accepted the linked
     issue, in this repository or a named one, or applied `qualified`, since
@@ -697,6 +732,8 @@ def still_as_decided(
     a close, and `qualified` taken off stops the removal of the dry-run
     label from a PR that passed only by it. Taking a label off starts no
     run, so nothing else would put the flag back before the next daily check.
+    The caller reads the dry-run label from the PR this returns, for the
+    same reason.
     """
     ctx = fetch_ctx(repo, pr_number, before["user"]["login"], author_id)
     now = decide(ctx)
@@ -704,15 +741,15 @@ def still_as_decided(
         print(
             f"now {now.verdict} ({now.tier}), not what this run decided — leaving it alone"
         )
-        return False
-    after = live_pr(repo, pr_number)
+        return None
+    after = live_pr(repo, pr_number, default_branch)
     if (
         pr_changed(before, after)
         or not is_open_and_ready(after)
         or not targets_default_branch(after)
     ):
         print("PR changed, closed or became a draft during this run — leaving it alone")
-        return False
+        return None
     last_labels = [label["name"].lower() for label in after["labels"]]
     final = decide({**ctx, "pr_labels": last_labels})
     if final != verdict:
@@ -720,8 +757,21 @@ def still_as_decided(
             f"with the PR's labels as last read, {final.verdict} ({final.tier}) — "
             "leaving it alone"
         )
-        return False
-    return True
+        return None
+    return after
+
+
+def still_as_decided(
+    before: dict,
+    verdict: Verdict,
+    repo: str,
+    pr_number: int,
+    author_id: int,
+    default_branch: str | None = None,
+) -> bool:
+    """True if the run's verdict still applies to the PR (see recheck)."""
+    checked = recheck(before, verdict, repo, pr_number, author_id, default_branch)
+    return checked is not None
 
 
 def has_label(pr: dict, name: str) -> bool:
@@ -758,26 +808,6 @@ def check_settings() -> None:
             raise SystemExit(f"ACCEPTED_ISSUE_REPOS entry must be owner/name: {name!r}")
 
 
-class DefaultBranchMoved(SystemExit):
-    """The repository's default branch is no longer the one the run is on."""
-
-
-def hold_to_default_branch(pr: dict, default_branch: str | None) -> None:
-    """Stop a daily run whose branch is no longer the default one.
-
-    The run was allowed because it is on the default branch, with that
-    branch's workflow file and settings. GitHub moves open PRs to a renamed
-    default branch, so without this a run on the old branch would go on
-    judging PRs into the new one. Raised for the whole run, not for one PR.
-    """
-    reported = ((pr.get("base") or {}).get("repo") or {}).get("default_branch")
-    if default_branch is not None and reported not in (None, default_branch):
-        raise DefaultBranchMoved(
-            f"the default branch is now {reported!r}, not {default_branch!r}, "
-            "which this run was started on — stopping before any further write"
-        )
-
-
 def gate_one(
     repo: str, pr_number: int, dry_run: bool, default_branch: str | None = None
 ) -> None:
@@ -788,8 +818,7 @@ def gate_one(
     write is refused, with no further write for this PR. `default_branch` is
     the branch a daily run verified it is on (see hold_to_default_branch).
     """
-    before = live_pr(repo, pr_number)
-    hold_to_default_branch(before, default_branch)
+    before = live_pr(repo, pr_number, default_branch)
     created_at = before["created_at"]
     if is_grandfathered(created_at):
         print(
@@ -804,40 +833,56 @@ def gate_one(
         return
     author = before["user"]["login"]
     author_id = before["user"]["id"]
-    v = decide(fetch_ctx(repo, pr_number, author, author_id))
+    ctx = fetch_ctx(repo, pr_number, author, author_id)
+    v = decide(ctx)
     print(
         f"#{pr_number}: verdict={v.verdict} tier={v.tier} reason={v.reason} "
         f"dry_run={dry_run}"
     )
+    # Whether the PR carries the dry-run label is taken from the labels just
+    # fetched, not from the first read of the PR, and looked at once more on
+    # the PR as the recheck last read it: a maintainer or another run may
+    # have put the label on or taken it off at any point in between.
+    flagged = DRY_RUN_LABEL in ctx["pr_labels"]
+    args = (before, v, repo, pr_number, author_id, default_branch)
 
     if v.verdict == "pass":
         # The label says "the gate would close this". Once that is no longer
         # so, it comes off, in either mode.
-        if has_label(before, DRY_RUN_LABEL) and still_as_decided(
-            before, v, repo, pr_number, author_id
-        ):
-            try:
-                gh(
-                    "api",
-                    "-X",
-                    "DELETE",
-                    f"repos/{repo}/issues/{pr_number}/labels/{DRY_RUN_LABEL}",
-                )
-            except subprocess.CalledProcessError:
-                # Another run, or a maintainer, may have taken it off since
-                # this run read the PR: then there is nothing left to do.
-                if has_label(live_pr(repo, pr_number), DRY_RUN_LABEL):
-                    raise
-                print(f"`{DRY_RUN_LABEL}` was already off #{pr_number}")
-                return
-            print(f"removed `{DRY_RUN_LABEL}` from #{pr_number}")
+        if not flagged:
+            return
+        after = recheck(*args)
+        if after is None:
+            return
+        if not has_label(after, DRY_RUN_LABEL):
+            print(f"`{DRY_RUN_LABEL}` was already off #{pr_number}")
+            return
+        try:
+            gh(
+                "api",
+                "-X",
+                "DELETE",
+                f"repos/{repo}/issues/{pr_number}/labels/{DRY_RUN_LABEL}",
+            )
+        except subprocess.CalledProcessError:
+            # Another run, or a maintainer, may have taken it off since the
+            # recheck read the PR: then there is nothing left to do.
+            if has_label(live_pr(repo, pr_number, default_branch), DRY_RUN_LABEL):
+                raise
+            print(f"`{DRY_RUN_LABEL}` was already off #{pr_number}")
+            return
+        print(f"removed `{DRY_RUN_LABEL}` from #{pr_number}")
         return
 
     if dry_run:
-        if has_label(before, DRY_RUN_LABEL):
+        if flagged:
             print(f"#{pr_number}: already labelled `{DRY_RUN_LABEL}`")
             return
-        if not still_as_decided(before, v, repo, pr_number, author_id):
+        after = recheck(*args)
+        if after is None:
+            return
+        if has_label(after, DRY_RUN_LABEL):
+            print(f"#{pr_number}: labelled `{DRY_RUN_LABEL}` meanwhile")
             return
         gh(
             "api",
@@ -853,7 +898,7 @@ def gate_one(
 
     # A queued run can start after the PR was closed; `already_explained`
     # above took time too.
-    if not still_as_decided(before, v, repo, pr_number, author_id):
+    if not still_as_decided(*args):
         return
 
     if repeat:
@@ -864,7 +909,7 @@ def gate_one(
         print(f"commented on #{pr_number} ({v.tier})")
     # Posting the comment took time: a maintainer may have endorsed the PR, or
     # its author changed it, meanwhile.
-    if not still_as_decided(before, v, repo, pr_number, author_id):
+    if not still_as_decided(*args):
         return
     gh(
         "api",
@@ -877,53 +922,96 @@ def gate_one(
     print(f"closed #{pr_number}")
 
 
-def open_pr_rows(repo: str) -> list[dict]:
-    """Every open PR, one row each, oldest first.
+OPEN_PRS_QUERY = """
+    query($owner: String!, $name: String!, $first: Int!, $after: String) {
+      repository(owner: $owner, name: $name) {
+        defaultBranchRef { name }
+        pullRequests(
+          states: OPEN, first: $first, after: $after,
+          orderBy: {field: CREATED_AT, direction: ASC}
+        ) {
+          totalCount
+          pageInfo { hasNextPage endCursor }
+          nodes { number isDraft createdAt baseRefName }
+        }
+      }
+    }"""
 
-    A list shorter than a page was read in one request and is whole. A
-    longer one is read again until two readings in a row name the same PRs;
-    the later one is used, a number listed twice counting once. If the list
-    keeps changing the run stops before any PR is judged: a PR left out
-    would otherwise be missed with nothing in the log to show it.
+
+def read_open_prs(repo: str, default_branch: str) -> dict[int, dict] | None:
+    """One reading of the open PRs, by number; None if it is not whole.
+
+    Read by cursor in order of creation, so a PR that closes while the list
+    is read does not move the others across a page boundary. Whole means:
+    every row names a PR, no PR is named twice, and the number of PRs named
+    equals the count of open PRs GitHub reports with the first page and with
+    the last. Two readings that agree with each other can both miss the same
+    PR; a reading that matches the count cannot have missed one.
     """
-
-    def read() -> tuple[dict[int, dict], int]:
-        listed = gh_json(
-            f"repos/{repo}/pulls?state=open&per_page={LIST_PAGE_SIZE}", "--paginate"
-        )
-        return {row["number"]: row for row in listed}, len(listed)
-
-    rows, count = read()
-    if count >= LIST_PAGE_SIZE:
-        for _ in range(LIST_READINGS - 1):
-            again, count = read()
-            settled = set(again) == set(rows)
-            rows = again
-            if settled:
-                break
-        else:
-            raise SystemExit(
-                "the open pull requests kept changing while they were listed "
-                f"({LIST_READINGS} readings) — stopping before any is judged"
+    owner, name = repo.split("/")
+    rows: dict[int, dict] = {}
+    counts = []
+    whole = True
+    cursor = None
+    while True:
+        args = ["-f", f"query={OPEN_PRS_QUERY}", "-f", f"owner={owner}"]
+        args += ["-f", f"name={name}", "-F", f"first={LIST_PAGE_SIZE}"]
+        if cursor is not None:
+            args += ["-f", f"after={cursor}"]
+        repository = gh_json("graphql", *args)["data"]["repository"]
+        reported = (repository.get("defaultBranchRef") or {}).get("name")
+        if reported != default_branch:
+            raise DefaultBranchMoved(
+                f"the default branch is now {reported!r}, not {default_branch!r}, "
+                "which this run was started on — stopping before any write"
             )
-    return [rows[number] for number in sorted(rows)]
+        page = repository["pullRequests"]
+        counts.append(page["totalCount"])
+        for node in page["nodes"]:
+            number = (node or {}).get("number")
+            if not isinstance(number, int) or number in rows:
+                whole = False
+                continue
+            rows[number] = node
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        cursor = page["pageInfo"]["endCursor"]
+    if not whole or {counts[0], counts[-1]} != {len(rows)}:
+        return None
+    return rows
+
+
+def open_pr_rows(repo: str, default_branch: str) -> list[dict]:
+    """Every open PR, one row each, oldest number first, from a whole reading.
+
+    If no reading is whole (the list kept changing while it was read) the
+    run stops before any PR is judged: a PR left out would otherwise be
+    missed with nothing in the log to show it.
+    """
+    for _ in range(LIST_READINGS):
+        rows = read_open_prs(repo, default_branch)
+        if rows is not None:
+            return [rows[number] for number in sorted(rows)]
+    raise SystemExit(
+        "the open pull requests kept changing while they were listed "
+        f"({LIST_READINGS} readings) — stopping before any is judged"
+    )
 
 
 def set_aside(row: dict, default_branch: str) -> bool:
     """True if a row of the list itself shows the gate does not apply.
 
     A draft, a PR from before the start, a PR into another branch. Only on
-    what the row says: the list's schema makes these fields optional, and a
-    row without one is not set aside but read as a PR of its own, where
-    gate_one judges it from the full answer or reports that it could not.
+    what the row says: a row without one of these fields is not set aside
+    but read as a PR of its own, where gate_one judges it from the full
+    answer or reports that it could not.
     """
-    hold_to_default_branch(row, default_branch)
-    if row.get("draft") is True:
+    if row.get("isDraft") is True:
         return True
-    created_at = row.get("created_at")
+    created_at = row.get("createdAt")
     if isinstance(created_at, str) and is_grandfathered(created_at):
         return True
-    ref = (row.get("base") or {}).get("ref")
+    ref = row.get("baseRefName")
     return isinstance(ref, str) and ref != default_branch
 
 
@@ -950,7 +1038,7 @@ def sweep(repo: str, dry_run: bool) -> int:
         )
     eligible = [
         row["number"]
-        for row in open_pr_rows(repo)
+        for row in open_pr_rows(repo, default_branch)
         if not set_aside(row, default_branch)
     ]
     failed: list[int] = []

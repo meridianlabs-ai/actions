@@ -1303,6 +1303,7 @@ def test_is_gate_comment_requires_gate_author_and_marker():
 
 
 HEAD_SHA = "a" * 40
+FLAG = "gate-dry-run"
 
 
 def live(
@@ -1791,14 +1792,20 @@ def test_a_failed_lookup_is_not_said_to_leave_nothing_written():
         )
     }
     threat = texts["THREAT_MODEL.md"]
-    assert (
-        "If a permission lookup fails, the job stops without further writes. "
-        "A comment already posted remains on the open PR." in threat
+    guarantee = (
+        "A failed permission lookup stops further writes to that PR. Any "
+        "comment already posted remains. A PR event job stops immediately. A "
+        "daily or manual run continues with the other PRs and finishes with "
+        "an error."
     )
+    assert guarantee in threat
+    assert guarantee in texts["design/contribution-gate.md"]
+    assert "the job stops without further writes" not in threat
     assert "a lookup that fails ends the job with nothing written" not in threat
     script = texts["pr-gate/pr_gate.py"]
     assert "nothing written" not in script
-    assert script.count("without further writes") >= 3
+    assert script.count("without further writes") >= 2
+    assert "the run ends without further writes" not in script
     design = texts["design/contribution-gate.md"]
     assert "and nothing is written" not in design
     assert "the run stops with nothing written" not in design
@@ -2343,7 +2350,7 @@ def test_an_event_the_gate_does_not_know_stops_the_run(monkeypatch):
 
 @BOTH_MODES
 def test_label_is_taken_off_a_pr_that_now_passes(monkeypatch, dry_run, capsys):
-    passing = make_ctx(linked_issues=[issue(["accepted"])])
+    passing = make_ctx(linked_issues=[issue(["accepted"])], pr_labels=[FLAG])
     labelled = live(HEAD_SHA, labels=["gate-dry-run"])
     fake = run_gate(monkeypatch, passing, dry_run=dry_run, prs=(labelled,))
     assert fake.calls == [
@@ -2358,7 +2365,7 @@ def test_label_is_taken_off_a_pr_that_now_passes(monkeypatch, dry_run, capsys):
 
 
 def test_label_stays_when_the_pr_changed_while_it_was_judged(monkeypatch):
-    passing = make_ctx(linked_issues=[issue(["accepted"])])
+    passing = make_ctx(linked_issues=[issue(["accepted"])], pr_labels=[FLAG])
     labelled = live(HEAD_SHA, labels=["gate-dry-run"])
     pushed = live("b" * 40, labels=["gate-dry-run"])
     fake = run_gate(monkeypatch, passing, prs=(labelled, pushed))
@@ -2366,16 +2373,20 @@ def test_label_stays_when_the_pr_changed_while_it_was_judged(monkeypatch):
 
 
 def test_label_stays_when_the_pr_no_longer_passes_on_the_second_look(monkeypatch):
-    passing = make_ctx(linked_issues=[issue(["accepted"])])
+    passing = make_ctx(linked_issues=[issue(["accepted"])], pr_labels=[FLAG])
     labelled = live(HEAD_SHA, labels=["gate-dry-run"])
     fake = run_gate(
-        monkeypatch, passing, dry_run="true", prs=(labelled,), later_ctxs=[make_ctx()]
+        monkeypatch,
+        passing,
+        dry_run="true",
+        prs=(labelled,),
+        later_ctxs=[make_ctx(pr_labels=[FLAG])],
     )
     assert fake.calls == []
 
 
 def test_a_pr_passed_by_the_qualified_label_loses_the_dry_run_label(monkeypatch):
-    endorsed = make_ctx(pr_labels=["qualified"])
+    endorsed = make_ctx(pr_labels=["qualified", FLAG])
     labelled = live(HEAD_SHA, labels=["gate-dry-run", "qualified"])
     fake = run_gate(monkeypatch, endorsed, prs=(labelled,))
     assert len(fake.labels_removed) == 1
@@ -2388,7 +2399,9 @@ def test_a_passing_pr_without_the_label_gets_no_write(monkeypatch):
 
 def test_dry_run_does_not_label_a_pr_twice(monkeypatch, capsys):
     labelled = live(HEAD_SHA, labels=["Gate-Dry-Run"])
-    fake = run_gate(monkeypatch, make_ctx(), dry_run="true", prs=(labelled,))
+    fake = run_gate(
+        monkeypatch, make_ctx(pr_labels=[FLAG]), dry_run="true", prs=(labelled,)
+    )
     assert fake.calls == []
     assert "applied" not in capsys.readouterr().out
 
@@ -2465,8 +2478,10 @@ class Repo:
         self.judged: list[int] = []
         self.fail_writes_for: set[int] = set()
         self.listed = 0
-        # successive answers to the open-PR listing; empty means every PR
-        self.listings: list[list[dict]] = []
+        # successive readings of the open-PR list (see `reading`); the last
+        # repeats, and none means every PR, whole
+        self.listings: list[dict] = []
+        self.detail_reads: list[int] = []
         # called with the PR's number before each read of one PR
         self.before_detail = lambda number: None
 
@@ -2495,24 +2510,79 @@ class Repo:
         path = args[0]
         if path == "repos/acme/widget":
             return {"default_branch": self.default_branch}
-        if path.startswith("repos/acme/widget/pulls?"):
-            assert "state=open" in path and "--paginate" in args, args
-            self.listed += 1
-            if self.listings:
-                rows = self.listings[0]
-                if len(self.listings) > 1:
-                    self.listings.pop(0)
-                return rows
-            return [pr for pr, _ in self.prs.values()]
+        if path == "graphql":
+            return self.list_page(args)
         number = int(path.split("/")[4])
         if path.endswith("/comments"):
             return []
         assert path == f"repos/acme/widget/pulls/{number}", args
+        self.detail_reads.append(number)
         self.before_detail(number)
         pr = self.prs[number][0]
         if isinstance(pr, BaseException):
             raise pr
         return pr
+
+    def list_page(self, args):
+        """One page of the open PRs, oldest first, by cursor."""
+        query = next(a for a in args if a.startswith("query="))
+        assert "pullRequests(" in query and "states: OPEN" in query, query
+        assert "field: CREATED_AT, direction: ASC" in query, query
+        assert "owner=acme" in args and "name=widget" in args, args
+        assert "first=100" in args and "first: $first" in query, args
+        after = next((a[6:] for a in args if a.startswith("after=")), None)
+        if after is None:
+            # a new reading starts
+            self.listed += 1
+            if not self.listings:
+                self.current = reading([pr for pr, _ in self.prs.values()])
+            elif len(self.listings) > 1:
+                self.current = self.listings.pop(0)
+            else:
+                self.current = self.listings[0]
+        rows = self.current["rows"]
+        start = int(after or 0)
+        page = rows[start : start + 100]
+        total = self.current["total"]
+        if isinstance(total, list):  # a count per page
+            total = total[min(start // 100, len(total) - 1)]
+        return {
+            "data": {
+                "repository": {
+                    "defaultBranchRef": {
+                        "name": self.current["default"] or self.default_branch
+                    },
+                    "pullRequests": {
+                        "totalCount": len(rows) if total is None else total,
+                        "pageInfo": {
+                            "hasNextPage": start + 100 < len(rows),
+                            "endCursor": str(start + 100),
+                        },
+                        "nodes": [
+                            row
+                            if row is None
+                            else {
+                                "number": row["number"],
+                                **{
+                                    theirs: row[ours]
+                                    for ours, theirs in (
+                                        ("draft", "isDraft"),
+                                        ("created_at", "createdAt"),
+                                    )
+                                    if ours in row
+                                },
+                                **(
+                                    {"baseRefName": row["base"]["ref"]}
+                                    if row.get("base")
+                                    else {}
+                                ),
+                            }
+                            for row in page
+                        ],
+                    },
+                }
+            }
+        }
 
     def gh(self, *args):
         number = int(next(a for a in args if a.startswith("repos/")).split("/")[4])
@@ -2529,8 +2599,16 @@ class Repo:
         return sorted(int(c[3].split("/")[4]) for c in self.calls if "PATCH" in c)
 
 
+def reading(rows, total=None, default=None):
+    """One reading of the open-PR list: its rows and the count it reports."""
+    return {"rows": list(rows), "total": total, "default": default}
+
+
 def open_pr(number, ctx=None, **fields):
     ctx = ctx if ctx is not None else make_ctx()
+    if not isinstance(ctx, BaseException) and fields.get("labels"):
+        # the labels lookup and the PR agree unless a test says otherwise
+        ctx = {**ctx, "pr_labels": [name.lower() for name in fields["labels"]]}
     if isinstance(ctx, BaseException):
         return live(HEAD_SHA, number=number, login="someone", user_id=7, **fields), ctx
     pr = live(
@@ -2659,6 +2737,7 @@ def test_a_run_no_pr_started_writes_only_from_the_default_branch(
     with pytest.raises(SystemExit, match="default branch"):
         pr_gate.main()
     assert repo.calls == [] and repo.judged == [] and repo.listed == 0
+    assert repo.detail_reads == []
 
 
 def test_the_default_branch_is_the_repositorys_own_now(monkeypatch):
@@ -2763,7 +2842,7 @@ def label_already_gone(monkeypatch, fake, gone=True):
 def test_a_label_another_run_already_took_off_is_not_a_failure(monkeypatch, capsys):
     # The PR's own run and the daily check both see a labelled PR that now
     # passes; the second DELETE finds no label.
-    passing = make_ctx(linked_issues=[issue(["accepted"])])
+    passing = make_ctx(linked_issues=[issue(["accepted"])], pr_labels=[FLAG])
     fake = FakeGitHub(passing, [], (live(HEAD_SHA, labels=["gate-dry-run"]),))
     monkeypatch.setattr(pr_gate, "fetch_ctx", fake.fetch_ctx)
     monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
@@ -2777,7 +2856,7 @@ def test_a_label_another_run_already_took_off_is_not_a_failure(monkeypatch, caps
 def test_a_label_removal_that_fails_with_the_label_still_on_stops_the_run(
     monkeypatch, capsys
 ):
-    passing = make_ctx(linked_issues=[issue(["accepted"])])
+    passing = make_ctx(linked_issues=[issue(["accepted"])], pr_labels=[FLAG])
     fake = FakeGitHub(passing, [], (live(HEAD_SHA, labels=["gate-dry-run"]),))
     monkeypatch.setattr(pr_gate, "fetch_ctx", fake.fetch_ctx)
     monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
@@ -2817,7 +2896,7 @@ def test_endorsement_withdrawn_at_the_last_read_keeps_the_dry_run_label(
     # `qualified` is the only reason the PR passes. Both reads of the labels
     # saw it; the PR as last read no longer carries it. Taking a label off
     # starts no run, so the flag must stay for the PR that now fails.
-    endorsed = make_ctx(pr_labels=["qualified"])
+    endorsed = make_ctx(pr_labels=["qualified", FLAG])
     first = live(HEAD_SHA, labels=["gate-dry-run", "qualified"])
     last = live(HEAD_SHA, labels=["gate-dry-run"])
     fake = run_gate(monkeypatch, endorsed, dry_run=dry_run, prs=(first, last))
@@ -2842,6 +2921,45 @@ def test_the_last_read_of_the_labels_is_the_one_judged(monkeypatch):
     assert fake.closed
 
 
+# --- the dry-run label is judged on the newest reading of it ---
+
+
+def test_flag_removed_after_the_first_read_is_put_back(monkeypatch, capsys):
+    # A maintainer took `gate-dry-run` off between the first read of the PR
+    # and the labels lookup. The PR still fails, so the flag goes back on.
+    first = live(HEAD_SHA, labels=[FLAG])
+    fake = run_gate(
+        monkeypatch, make_ctx(), dry_run="true", prs=(first, live(HEAD_SHA))
+    )
+    assert fake.labels_added == ["labels[]=gate-dry-run"]
+    assert "already labelled" not in capsys.readouterr().out
+
+
+@BOTH_MODES
+def test_flag_added_after_the_first_read_comes_off_a_passing_pr(monkeypatch, dry_run):
+    passing = make_ctx(linked_issues=[issue(["accepted"])], pr_labels=[FLAG])
+    prs = (live(HEAD_SHA), live(HEAD_SHA, labels=[FLAG]))
+    fake = run_gate(monkeypatch, passing, dry_run=dry_run, prs=prs)
+    assert len(fake.labels_removed) == 1
+
+
+def test_a_flag_another_run_just_added_is_not_posted_again(monkeypatch, capsys):
+    # The labels lookup saw no flag; the last read of the PR shows one.
+    prs = (live(HEAD_SHA), live(HEAD_SHA, labels=[FLAG]))
+    fake = run_gate(monkeypatch, make_ctx(), dry_run="true", prs=prs)
+    assert fake.calls == []
+    assert "applied" not in capsys.readouterr().out
+
+
+@BOTH_MODES
+def test_a_flag_gone_by_the_last_read_needs_no_removal(monkeypatch, dry_run, capsys):
+    passing = make_ctx(linked_issues=[issue(["accepted"])], pr_labels=[FLAG])
+    prs = (live(HEAD_SHA, labels=[FLAG]), live(HEAD_SHA))
+    fake = run_gate(monkeypatch, passing, dry_run=dry_run, prs=prs)
+    assert fake.calls == []
+    assert "removed" not in capsys.readouterr().out
+
+
 # --- the daily check holds to the branch it verified, and to a whole list ---
 
 
@@ -2850,29 +2968,34 @@ def rename_default_branch(repo, name):
         pr["base"] = {"ref": name, "sha": "c" * 40, "repo": {"default_branch": name}}
 
 
+def snapshot(repo):
+    return reading([dict(pr) for pr, _ in repo.prs.values()])
+
+
 @BOTH_MODES
 def test_default_branch_renamed_after_the_list_stops_every_write(monkeypatch, dry_run):
     # GitHub moves open PRs to the renamed branch. The run is still on the
     # old one, with the old workflow file's settings.
     repo = Repo([open_pr(3), open_pr(5)]).install(monkeypatch, dry_run=dry_run)
-    repo.listings = [[dict(pr) for pr, _ in repo.prs.values()]]
+    repo.listings = [snapshot(repo)]
     repo.before_detail = lambda number: rename_default_branch(repo, "trunk")
     with pytest.raises(SystemExit, match="default branch"):
         pr_gate.main()
     assert repo.calls == [] and repo.judged == []
+    assert repo.detail_reads == [3]
 
 
 def test_a_list_that_reports_another_default_branch_stops_the_run(monkeypatch):
     repo = Repo([open_pr(3)]).install(monkeypatch)
-    rename_default_branch(repo, "trunk")
+    repo.listings = [reading([pr for pr, _ in repo.prs.values()], default="trunk")]
     with pytest.raises(SystemExit, match="default branch"):
         pr_gate.main()
-    assert repo.calls == [] and repo.judged == []
+    assert repo.calls == [] and repo.judged == [] and repo.detail_reads == []
 
 
 def test_default_branch_changed_midway_stops_the_prs_still_to_come(monkeypatch):
     repo = Repo([open_pr(3), open_pr(5)]).install(monkeypatch, dry_run="false")
-    repo.listings = [[dict(pr) for pr, _ in repo.prs.values()]]
+    repo.listings = [snapshot(repo)]
     repo.before_detail = lambda number: (
         rename_default_branch(repo, "trunk") if number == 5 else None
     )
@@ -2881,10 +3004,52 @@ def test_default_branch_changed_midway_stops_the_prs_still_to_come(monkeypatch):
     assert repo.closed() == [3]
 
 
+@BOTH_MODES
+def test_a_rename_seen_on_the_last_recheck_stops_the_run_at_once(monkeypatch, dry_run):
+    # Not an ordinary "the PR changed" skip: the run ends in error there,
+    # and the next PR is never read.
+    repo = Repo([open_pr(3), open_pr(5)]).install(monkeypatch, dry_run=dry_run)
+    repo.listings = [snapshot(repo)]
+    repo.before_detail = lambda number: (
+        rename_default_branch(repo, "trunk")
+        if repo.detail_reads.count(3) == 2
+        else None
+    )
+    with pytest.raises(SystemExit, match="default branch"):
+        pr_gate.main()
+    assert repo.calls == []
+    assert 5 not in repo.detail_reads and 5 not in repo.judged
+
+
+def test_a_rename_seen_after_a_failed_label_removal_stops_the_run(monkeypatch):
+    labelled = open_pr(3, make_ctx(**ACCEPTED), labels=[FLAG])
+    repo = Repo([labelled, open_pr(5)]).install(monkeypatch)
+    repo.listings = [snapshot(repo)]
+    repo.fail_writes_for = {3}
+    repo.before_detail = lambda number: (
+        rename_default_branch(repo, "trunk")
+        if repo.detail_reads.count(3) == 3
+        else None
+    )
+    with pytest.raises(SystemExit, match="default branch"):
+        pr_gate.main()
+    assert repo.calls == [] and 5 not in repo.detail_reads
+
+
+def test_a_pr_event_run_does_not_hold_a_branch(monkeypatch):
+    # It was not allowed in by its branch: pull_request_target always uses
+    # the base branch's workflow file.
+    fake = run_gate(
+        monkeypatch,
+        make_ctx(),
+        prs=(live(HEAD_SHA, base="trunk", default_branch="trunk"),),
+    )
+    assert fake.closed
+
+
 def test_a_list_row_without_its_details_is_judged_from_the_pr_itself(
     monkeypatch, capsys
 ):
-    # `draft` is optional in the list's schema.
     repo = Repo(
         [
             open_pr(3),
@@ -2892,7 +3057,7 @@ def test_a_list_row_without_its_details_is_judged_from_the_pr_itself(
             open_pr(7, created_at="2026-08-01T00:00:00Z"),
         ]
     ).install(monkeypatch)
-    repo.listings = [[{"number": 3}, {"number": 5}, {"number": 7}, {"number": 9}]]
+    repo.listings = [reading([{"number": n} for n in (3, 5, 7, 9)])]
     repo.prs[9] = (subprocess.CalledProcessError(1, ["gh", "api"]), make_ctx())
     assert pr_gate.main() == 1
     assert repo.labelled() == [3]
@@ -2905,72 +3070,102 @@ def test_a_list_row_without_its_details_is_judged_from_the_pr_itself(
 def test_a_row_is_set_aside_only_on_what_it_says(monkeypatch):
     repo = Repo([open_pr(3), open_pr(5)]).install(monkeypatch)
     repo.listings = [
-        [
-            {"number": 3, "draft": None, "created_at": None, "base": None},
-            {"number": 5, "draft": True},
-        ]
+        reading(
+            [
+                {"number": 3, "draft": None, "created_at": None, "base": None},
+                {"number": 5, "draft": True},
+            ]
+        )
     ]
     assert pr_gate.main() == 0
     assert repo.labelled() == [3]
+
+
+def test_a_row_that_names_no_pr_stops_the_run_before_any_write(monkeypatch):
+    repo = Repo([open_pr(3)]).install(monkeypatch)
+    repo.listings = [reading([repo.prs[3][0], None])]
+    with pytest.raises(SystemExit, match="kept changing"):
+        pr_gate.main()
+    assert repo.calls == [] and repo.judged == []
 
 
 def rows(numbers):
     return [open_pr(n)[0] for n in numbers]
 
 
-def two_pages(monkeypatch, *listings):
-    numbers = sorted({n for listing in listings for n in listing})
+def listed(monkeypatch, *readings):
+    numbers = sorted({row["number"] for r in readings for row in r["rows"]})
     repo = Repo([open_pr(n) for n in numbers]).install(monkeypatch)
-    repo.listings = [rows(listing) for listing in listings]
+    repo.listings = list(readings)
     return repo
 
 
-def test_a_pr_that_slipped_between_two_pages_is_not_silently_missed(monkeypatch):
-    # 102 open PRs. One on the first page closed before the second page was
-    # fetched, so the first PR of that page moved onto the page already read.
-    full = list(range(1, 103))
-    missed = [n for n in full if n != 101]
-    repo = two_pages(monkeypatch, missed, [n for n in full if n != 50])
-    repo.listings.append(repo.listings[-1])
-    assert pr_gate.main() == 0
-    assert 101 in repo.labelled() and len(repo.labelled()) == 101
+FULL = list(range(1, 103))
+WITHOUT_2 = [n for n in FULL if n != 2]
 
 
-def test_a_pr_listed_twice_is_judged_once(monkeypatch):
-    # A PR opened between two pages pushes one row onto both.
-    full = list(range(1, 103))
-    repo = two_pages(monkeypatch, [*full, 100], full, full)
+def test_the_list_is_read_by_cursor_oldest_first(monkeypatch):
+    repo = listed(monkeypatch, reading(rows(FULL)))
     assert pr_gate.main() == 0
-    assert repo.labelled() == full
+    assert repo.listed == 1 and repo.labelled() == FULL
+
+
+def test_a_reading_that_misses_a_pr_the_count_includes_is_read_again(monkeypatch):
+    # 102 open PRs; the reading returns 101 of them and says there are 102.
+    repo = listed(monkeypatch, reading(rows(WITHOUT_2), total=102), reading(rows(FULL)))
+    assert pr_gate.main() == 0
+    assert repo.listed == 2
+    assert repo.labelled() == FULL  # #2 is reached, once
+
+
+def test_readings_that_agree_with_each_other_and_not_with_the_count_fail(monkeypatch):
+    # The same PR left out of every reading: two readings that match are
+    # not evidence that the list is whole.
+    repo = listed(monkeypatch, reading(rows(WITHOUT_2), total=102))
+    repo.prs[2] = open_pr(2)
+    with pytest.raises(SystemExit, match="kept changing"):
+        pr_gate.main()
+    assert repo.listed == pr_gate.LIST_READINGS
+    assert repo.calls == [] and repo.judged == [] and repo.detail_reads == []
+
+
+def test_a_count_that_moved_while_the_pages_were_read_is_read_again(monkeypatch):
+    # a PR closed or opened between two pages
+    repo = listed(
+        monkeypatch, reading(rows(FULL), total=[103, 102]), reading(rows(FULL))
+    )
+    assert pr_gate.main() == 0
+    assert repo.listed == 2
+
+
+def test_a_pr_listed_twice_is_not_judged_twice(monkeypatch):
+    repo = listed(monkeypatch, reading(rows([*FULL, 100])), reading(rows(FULL)))
+    assert pr_gate.main() == 0
+    assert repo.listed == 2 and repo.labelled() == FULL
+
+
+def test_a_short_list_is_checked_against_its_count_too(monkeypatch):
+    repo = listed(monkeypatch, reading(rows([3]), total=2), reading(rows([3, 4])))
+    assert pr_gate.main() == 0
+    assert repo.listed == 2 and repo.labelled() == [3, 4]
 
 
 def test_a_list_that_never_settles_stops_the_run_before_any_write(monkeypatch):
-    full = list(range(1, 103))
-    repo = two_pages(monkeypatch, full[:-1], full, full[:-2], full, full[:-1])
+    repo = listed(monkeypatch, reading(rows(FULL), total=[102, 101]))
     with pytest.raises(SystemExit, match="kept changing"):
         pr_gate.main()
+    assert repo.listed == pr_gate.LIST_READINGS
     assert repo.calls == [] and repo.judged == []
-
-
-def test_a_list_of_one_page_is_read_once(monkeypatch):
-    repo = Repo([open_pr(3)]).install(monkeypatch)
-    assert pr_gate.main() == 0
-    assert repo.listed == 1
-
-
-def test_a_list_that_fills_a_page_is_read_until_two_readings_agree(monkeypatch):
-    full = list(range(1, 101))
-    repo = two_pages(monkeypatch, full)
-    assert pr_gate.main() == 0
-    assert repo.listed == 2 and repo.labelled() == full
 
 
 def test_the_documents_say_how_the_daily_check_reads_its_list():
     design = " ".join((REPO / "design" / "contribution-gate.md").read_text().split())
     assert "Two rules for that run:" not in design
     assert "**A list that is whole, or a red run.**" in design
-    assert (
-        f"if {'four' if pr_gate.LIST_READINGS == 4 else '?'} readings never agree"
-        in design
-    )
-    assert "the whole run stops with no further write" in design
+    assert pr_gate.LIST_READINGS == 4
+    assert "The list is read up to four times" in design
+    assert "two readings in a row name the same" not in design
+    assert "equals the count of open PRs GitHub reports" in design
+    assert "stops there with an error and no further write" in design
+    script = " ".join((REPO / "pr-gate" / "pr_gate.py").read_text().split())
+    assert "until two readings name the same PRs" not in script
