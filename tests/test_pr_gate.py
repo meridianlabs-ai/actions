@@ -588,6 +588,36 @@ def test_close_comment_sends_readers_to_the_checks_before_filing(monkeypatch):
     assert "only if" in agent
 
 
+# Every place that tells someone to open a public issue also tells them a
+# suspected vulnerability does not go there.
+PRIVATE_ROUTE = "SECURITY.md"
+
+
+@pytest.mark.parametrize("name", ["ISSUE_TEMPLATE.md", "CONTRIBUTING.md", "AGENTS.md"])
+def test_policy_sends_a_suspected_vulnerability_to_private_reporting(name):
+    text = " ".join((REPO / "policy" / name).read_text().split())
+    assert "vulnerability" in text and PRIVATE_ROUTE in text
+    assert "public issue" in text
+
+
+def test_issue_template_says_so_before_it_asks_for_a_reproduction():
+    text = (REPO / "policy" / "ISSUE_TEMPLATE.md").read_text()
+    assert text.index(PRIVATE_ROUTE) < text.index("## Steps to reproduce")
+
+
+def test_agent_policy_puts_the_private_route_ahead_of_the_filing_checks():
+    text = (REPO / "policy" / "AGENTS.md").read_text()
+    filing = text.index("## Filing issues")
+    assert filing < text.index(PRIVATE_ROUTE, filing) < text.index("**No audits.**")
+
+
+def test_close_comment_does_not_send_a_vulnerability_to_a_public_issue():
+    body = " ".join(pr_gate.close_comment().split())
+    human, _, agent = body.partition("```agent-instructions")
+    for part in (human, agent):
+        assert "vulnerability" in part and PRIVATE_ROUTE in part
+
+
 def test_close_comment_and_policy_agree_on_what_reopening_needs():
     body = " ".join(pr_gate.close_comment().split())
     human, _, agent = body.partition("```agent-instructions")

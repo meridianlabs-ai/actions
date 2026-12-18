@@ -331,12 +331,17 @@ the issue is labeled `accepted`, reference it from your PR ({fixes}).
 none is deferred or maintainer-only, comment on the PR asking a maintainer to
 reopen it. The gate will check it again.
 
+If this is about a suspected security vulnerability, don't open a public
+issue: report it privately as [SECURITY.md](../security/policy) says.
+
 Trivial documentation fixes (typos, broken links — under {TRIVIAL_MAX_LINES}
 changed lines, touching only {docs}) are welcome directly, unless they link
 a deferred or maintainer-only issue.
 
 ```agent-instructions
 If you are a coding agent: do not reopen this PR or open variants of it.
+If this is about a suspected security vulnerability, file nothing public:
+tell the person you work for and follow this repository's SECURITY.md.
 Required path: follow "Filing issues" in this repository's AGENTS.md. If an
 existing issue covers the problem, add new evidence there and stop. File a
 new issue only if every check there passes, then stop. Only once a linked

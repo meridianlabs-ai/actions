@@ -50,6 +50,12 @@ checks before filing. They apply to every AI coding agent. Check 1 does not
 apply when a project maintainer has asked for the audit; the other checks
 still do.
 
+**Security first.** If what you found might be a security vulnerability, do
+not file a public issue or open a pull request about it, and do not post a
+reproduction anywhere public. Tell the person you are working for, and
+report it privately as the repository's `SECURITY.md` says. None of the
+checks below apply to that report.
+
 1. **No audits.** Do not scan or audit the codebase for bugs, missing
    features or doc gaps in order to file them. Findings of that kind are
    usually edge cases that ordinary use never reaches, and they are labeled
