@@ -2465,6 +2465,10 @@ class Repo:
         self.judged: list[int] = []
         self.fail_writes_for: set[int] = set()
         self.listed = 0
+        # successive answers to the open-PR listing; empty means every PR
+        self.listings: list[list[dict]] = []
+        # called with the PR's number before each read of one PR
+        self.before_detail = lambda number: None
 
     def install(
         self, monkeypatch, event="schedule", ref="refs/heads/main", dry_run="true"
@@ -2494,12 +2498,21 @@ class Repo:
         if path.startswith("repos/acme/widget/pulls?"):
             assert "state=open" in path and "--paginate" in args, args
             self.listed += 1
+            if self.listings:
+                rows = self.listings[0]
+                if len(self.listings) > 1:
+                    self.listings.pop(0)
+                return rows
             return [pr for pr, _ in self.prs.values()]
         number = int(path.split("/")[4])
         if path.endswith("/comments"):
             return []
         assert path == f"repos/acme/widget/pulls/{number}", args
-        return self.prs[number][0]
+        self.before_detail(number)
+        pr = self.prs[number][0]
+        if isinstance(pr, BaseException):
+            raise pr
+        return pr
 
     def gh(self, *args):
         number = int(next(a for a in args if a.startswith("repos/")).split("/")[4])
@@ -2827,3 +2840,137 @@ def test_the_last_read_of_the_labels_is_the_one_judged(monkeypatch):
         prs=(live(HEAD_SHA), live(HEAD_SHA, labels=["bug"])),
     )
     assert fake.closed
+
+
+# --- the daily check holds to the branch it verified, and to a whole list ---
+
+
+def rename_default_branch(repo, name):
+    for pr, _ in repo.prs.values():
+        pr["base"] = {"ref": name, "sha": "c" * 40, "repo": {"default_branch": name}}
+
+
+@BOTH_MODES
+def test_default_branch_renamed_after_the_list_stops_every_write(monkeypatch, dry_run):
+    # GitHub moves open PRs to the renamed branch. The run is still on the
+    # old one, with the old workflow file's settings.
+    repo = Repo([open_pr(3), open_pr(5)]).install(monkeypatch, dry_run=dry_run)
+    repo.listings = [[dict(pr) for pr, _ in repo.prs.values()]]
+    repo.before_detail = lambda number: rename_default_branch(repo, "trunk")
+    with pytest.raises(SystemExit, match="default branch"):
+        pr_gate.main()
+    assert repo.calls == [] and repo.judged == []
+
+
+def test_a_list_that_reports_another_default_branch_stops_the_run(monkeypatch):
+    repo = Repo([open_pr(3)]).install(monkeypatch)
+    rename_default_branch(repo, "trunk")
+    with pytest.raises(SystemExit, match="default branch"):
+        pr_gate.main()
+    assert repo.calls == [] and repo.judged == []
+
+
+def test_default_branch_changed_midway_stops_the_prs_still_to_come(monkeypatch):
+    repo = Repo([open_pr(3), open_pr(5)]).install(monkeypatch, dry_run="false")
+    repo.listings = [[dict(pr) for pr, _ in repo.prs.values()]]
+    repo.before_detail = lambda number: (
+        rename_default_branch(repo, "trunk") if number == 5 else None
+    )
+    with pytest.raises(SystemExit, match="default branch"):
+        pr_gate.main()
+    assert repo.closed() == [3]
+
+
+def test_a_list_row_without_its_details_is_judged_from_the_pr_itself(
+    monkeypatch, capsys
+):
+    # `draft` is optional in the list's schema.
+    repo = Repo(
+        [
+            open_pr(3),
+            open_pr(5, draft=True),
+            open_pr(7, created_at="2026-08-01T00:00:00Z"),
+        ]
+    ).install(monkeypatch)
+    repo.listings = [[{"number": 3}, {"number": 5}, {"number": 7}, {"number": 9}]]
+    repo.prs[9] = (subprocess.CalledProcessError(1, ["gh", "api"]), make_ctx())
+    assert pr_gate.main() == 1
+    assert repo.labelled() == [3]
+    out = capsys.readouterr().out
+    assert "#5: closed or a draft" in out and "#7: created" in out
+    assert "could not judge #9" in out
+    assert "daily check: judged 3 of 4 pull requests; could not judge #9" in out
+
+
+def test_a_row_is_set_aside_only_on_what_it_says(monkeypatch):
+    repo = Repo([open_pr(3), open_pr(5)]).install(monkeypatch)
+    repo.listings = [
+        [
+            {"number": 3, "draft": None, "created_at": None, "base": None},
+            {"number": 5, "draft": True},
+        ]
+    ]
+    assert pr_gate.main() == 0
+    assert repo.labelled() == [3]
+
+
+def rows(numbers):
+    return [open_pr(n)[0] for n in numbers]
+
+
+def two_pages(monkeypatch, *listings):
+    numbers = sorted({n for listing in listings for n in listing})
+    repo = Repo([open_pr(n) for n in numbers]).install(monkeypatch)
+    repo.listings = [rows(listing) for listing in listings]
+    return repo
+
+
+def test_a_pr_that_slipped_between_two_pages_is_not_silently_missed(monkeypatch):
+    # 102 open PRs. One on the first page closed before the second page was
+    # fetched, so the first PR of that page moved onto the page already read.
+    full = list(range(1, 103))
+    missed = [n for n in full if n != 101]
+    repo = two_pages(monkeypatch, missed, [n for n in full if n != 50])
+    repo.listings.append(repo.listings[-1])
+    assert pr_gate.main() == 0
+    assert 101 in repo.labelled() and len(repo.labelled()) == 101
+
+
+def test_a_pr_listed_twice_is_judged_once(monkeypatch):
+    # A PR opened between two pages pushes one row onto both.
+    full = list(range(1, 103))
+    repo = two_pages(monkeypatch, [*full, 100], full, full)
+    assert pr_gate.main() == 0
+    assert repo.labelled() == full
+
+
+def test_a_list_that_never_settles_stops_the_run_before_any_write(monkeypatch):
+    full = list(range(1, 103))
+    repo = two_pages(monkeypatch, full[:-1], full, full[:-2], full, full[:-1])
+    with pytest.raises(SystemExit, match="kept changing"):
+        pr_gate.main()
+    assert repo.calls == [] and repo.judged == []
+
+
+def test_a_list_of_one_page_is_read_once(monkeypatch):
+    repo = Repo([open_pr(3)]).install(monkeypatch)
+    assert pr_gate.main() == 0
+    assert repo.listed == 1
+
+
+def test_a_list_that_fills_a_page_is_read_until_two_readings_agree(monkeypatch):
+    full = list(range(1, 101))
+    repo = two_pages(monkeypatch, full)
+    assert pr_gate.main() == 0
+    assert repo.listed == 2 and repo.labelled() == full
+
+
+def test_the_documents_say_how_the_daily_check_reads_its_list():
+    design = " ".join((REPO / "design" / "contribution-gate.md").read_text().split())
+    assert "Two rules for that run:" not in design
+    assert "**A list that is whole, or a red run.**" in design
+    assert (
+        f"if {'four' if pr_gate.LIST_READINGS == 4 else '?'} readings never agree"
+        in design
+    )
+    assert "the whole run stops with no further write" in design

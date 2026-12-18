@@ -83,7 +83,13 @@ no further write; its number and the reason are printed, the run goes on to
 the next PR, and it ends red. And it acts only from the repository's default
 branch: on any other ref it stops before it reads a PR or writes anything,
 because a manual run uses the workflow file of the branch it was started
-from. A PR's own run and the daily check can judge the same PR at the same
+from. It holds to that branch: if the list or a PR later reports another
+default branch (a rename moves open PRs with it), the whole run stops with
+no further write. The list of open PRs is read a page at a time, so one
+that fills a page is read again until two readings name the same PRs, and
+the run stops before judging any if they never do. A row of the list sets a
+PR aside (draft, older, another branch) only on what the row says; a row
+missing a field is read as a PR of its own. A PR's own run and the daily check can judge the same PR at the same
 time; each decides again before every write. Both may then post the same
 comment, and when both take the label off, the second finds it gone and
 goes on. The PRs are judged oldest first: each costs several API requests,
@@ -175,6 +181,12 @@ DRY_RUN_LABEL = "gate-dry-run"
 # What starts a run. The first is about one PR; the other two judge every open
 # PR and are allowed only from the default branch (see sweep).
 PR_EVENT = "pull_request_target"
+# The open PRs are listed a page at a time, and a PR that closes or opens
+# between two pages moves a row across the boundary: one is missed, or seen
+# twice. A list that fills a page is therefore read until two readings in a
+# row name the same PRs, at most this many times.
+LIST_PAGE_SIZE = 100
+LIST_READINGS = 4
 SWEEP_EVENTS = ("schedule", "workflow_dispatch")
 # The identity the gate posts as: the workflow's GITHUB_TOKEN. A comment only
 # counts as the gate's own if this account posted it, so a marker pasted into
@@ -746,14 +758,38 @@ def check_settings() -> None:
             raise SystemExit(f"ACCEPTED_ISSUE_REPOS entry must be owner/name: {name!r}")
 
 
-def gate_one(repo: str, pr_number: int, dry_run: bool) -> None:
+class DefaultBranchMoved(SystemExit):
+    """The repository's default branch is no longer the one the run is on."""
+
+
+def hold_to_default_branch(pr: dict, default_branch: str | None) -> None:
+    """Stop a daily run whose branch is no longer the default one.
+
+    The run was allowed because it is on the default branch, with that
+    branch's workflow file and settings. GitHub moves open PRs to a renamed
+    default branch, so without this a run on the old branch would go on
+    judging PRs into the new one. Raised for the whole run, not for one PR.
+    """
+    reported = ((pr.get("base") or {}).get("repo") or {}).get("default_branch")
+    if default_branch is not None and reported not in (None, default_branch):
+        raise DefaultBranchMoved(
+            f"the default branch is now {reported!r}, not {default_branch!r}, "
+            "which this run was started on — stopping before any further write"
+        )
+
+
+def gate_one(
+    repo: str, pr_number: int, dry_run: bool, default_branch: str | None = None
+) -> None:
     """Judge one PR from what the API says about it now, and act on it.
 
     Nothing here comes from an event: the daily run and a PR's own run go
     through the same steps. Raises if anything cannot be read whole or a
-    write is refused, with no further write for this PR.
+    write is refused, with no further write for this PR. `default_branch` is
+    the branch a daily run verified it is on (see hold_to_default_branch).
     """
     before = live_pr(repo, pr_number)
+    hold_to_default_branch(before, default_branch)
     created_at = before["created_at"]
     if is_grandfathered(created_at):
         print(
@@ -841,6 +877,56 @@ def gate_one(repo: str, pr_number: int, dry_run: bool) -> None:
     print(f"closed #{pr_number}")
 
 
+def open_pr_rows(repo: str) -> list[dict]:
+    """Every open PR, one row each, oldest first.
+
+    A list shorter than a page was read in one request and is whole. A
+    longer one is read again until two readings in a row name the same PRs;
+    the later one is used, a number listed twice counting once. If the list
+    keeps changing the run stops before any PR is judged: a PR left out
+    would otherwise be missed with nothing in the log to show it.
+    """
+
+    def read() -> tuple[dict[int, dict], int]:
+        listed = gh_json(
+            f"repos/{repo}/pulls?state=open&per_page={LIST_PAGE_SIZE}", "--paginate"
+        )
+        return {row["number"]: row for row in listed}, len(listed)
+
+    rows, count = read()
+    if count >= LIST_PAGE_SIZE:
+        for _ in range(LIST_READINGS - 1):
+            again, count = read()
+            settled = set(again) == set(rows)
+            rows = again
+            if settled:
+                break
+        else:
+            raise SystemExit(
+                "the open pull requests kept changing while they were listed "
+                f"({LIST_READINGS} readings) — stopping before any is judged"
+            )
+    return [rows[number] for number in sorted(rows)]
+
+
+def set_aside(row: dict, default_branch: str) -> bool:
+    """True if a row of the list itself shows the gate does not apply.
+
+    A draft, a PR from before the start, a PR into another branch. Only on
+    what the row says: the list's schema makes these fields optional, and a
+    row without one is not set aside but read as a PR of its own, where
+    gate_one judges it from the full answer or reports that it could not.
+    """
+    hold_to_default_branch(row, default_branch)
+    if row.get("draft") is True:
+        return True
+    created_at = row.get("created_at")
+    if isinstance(created_at, str) and is_grandfathered(created_at):
+        return True
+    ref = (row.get("base") or {}).get("ref")
+    return isinstance(ref, str) and ref != default_branch
+
+
 def sweep(repo: str, dry_run: bool) -> int:
     """The daily check: judge every open PR. 1 if any could not be judged.
 
@@ -862,20 +948,17 @@ def sweep(repo: str, dry_run: bool) -> int:
             f"a run no pull request started acts only from the default branch "
             f"(refs/heads/{default_branch}); this one is on {ref!r}"
         )
-    # Drafts, PRs from before the start and PRs into another branch are set
-    # aside from the list; every other PR is read again, one at a time,
-    # before it is judged.
-    eligible = sorted(
-        pr["number"]
-        for pr in gh_json(f"repos/{repo}/pulls?state=open&per_page=100", "--paginate")
-        if not pr["draft"]
-        and not is_grandfathered(pr["created_at"])
-        and targets_default_branch(pr)
-    )
+    eligible = [
+        row["number"]
+        for row in open_pr_rows(repo)
+        if not set_aside(row, default_branch)
+    ]
     failed: list[int] = []
     for pr_number in eligible:
         try:
-            gate_one(repo, pr_number, dry_run)
+            gate_one(repo, pr_number, dry_run, default_branch)
+        except DefaultBranchMoved:
+            raise
         # Whatever went wrong with this PR, the next one is still judged.
         except (Exception, SystemExit) as error:  # noqa: BLE001
             # On one line, and with the two spellings of a workflow command

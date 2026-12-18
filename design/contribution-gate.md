@@ -514,7 +514,7 @@ rollout PR therefore installs the caller with both triggers
 (`pull_request_target` and a daily `schedule`, plus `workflow_dispatch`),
 in dry run, as the sample in `pr-gate/action.yml` shows.
 
-Two rules for that run:
+Three rules for that run:
 
 - **One PR's failure does not hide the others.** In the event-driven gate
   a failed lookup or an incomplete issue list stops the run, and the run
@@ -531,7 +531,19 @@ Two rules for that run:
   The scheduled and manual runs therefore stop, with nothing written,
   unless they run from the repository's default branch.
   (`pull_request_target` always uses the base branch's file, and the gate
-  already ignores PRs into any other branch.)
+  already ignores PRs into any other branch.) The run holds to the branch
+  it verified: GitHub moves open PRs to a renamed default branch, so if the
+  list or any PR read later reports a different default branch, the whole
+  run stops with no further write.
+- **A list that is whole, or a red run.** The open PRs are listed a page at
+  a time, and a PR that closes or opens between two pages moves a row
+  across the boundary, so one PR is missed or listed twice. A list that
+  fills a page is read again until two readings in a row name the same
+  PRs; if four readings never agree, the run stops before it judges any. A
+  row sets a PR aside (a draft, older than the start, into another branch)
+  only on what the row itself says. A row missing one of those fields is
+  read as a PR of its own, and if that read fails the PR is reported like
+  any other that could not be judged.
 
 The daily run can find PRs the trial never labelled: one that passed when
 it was opened and whose issue then lost `accepted` starts no run and
