@@ -152,8 +152,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   and the approval ping. A read
   that still fails after the check's retries withholds them too, and
   rerunning the normal workflow will not return that release. For Python
-  jobs that depend on these outputs, a maintainer publishes that version by
-  hand; a separate workflow that publishes on the release event has its own
+  jobs that depend on these outputs, follow the recovery rules under
+  "Publishing in the release run" in `README.md`; a separate workflow that publishes on the release event has its own
   run to check first. For VS Code, dispatch the release workflow from the
   default branch with `publish-tag`. The existing-tag check described above
   validates the supplied tag and requires a qualifying release PR for its

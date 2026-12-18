@@ -357,8 +357,8 @@ jobs:
       # never prints a rejected tag. Its reads are retried; if they still
       # fail, Release Please has already taken the pending label off the PR,
       # so rerunning this workflow will not return that release. For jobs
-      # that depend on these outputs, a maintainer publishes that version by
-      # hand; if a separate workflow publishes on the release event, check
+      # that depend on these outputs, follow the recovery rules under
+      # "Publishing in the release run" in README.md; if a separate workflow publishes on the release event, check
       # that run first.
       - name: Created release
         id: created
