@@ -8,9 +8,11 @@ There are two paths:
 
 - **Qualified contributors**: maintainers and collaborators (anyone with
   triage access or more to this repository) and accounts on the shared
-  roster at the pinned version of
-  [`meridianlabs-ai/actions`](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml) may open PRs directly. This repository
-  can add accounts in `.github/qualified.yml`.
+  roster at the pinned version of `meridianlabs-ai/actions`
+  ([latest roster](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml)) may open PRs directly. This repository
+  can add accounts in `.github/qualified.yml`. To check whether you
+  qualify here, find the SHA after `pr-gate@` in this repository's gate
+  workflow. Open `qualified.yml` in `meridianlabs-ai/actions` at that SHA.
 
 - **Everyone else**: Start from an open issue a maintainer has labeled `accepted`
   before writing code, and reference it from your PR (`Fixes #NNN`).

@@ -74,7 +74,10 @@ scripts. Caller examples are in each `action.yml` header comment.
   repo's copy of the text sits between the `BEGIN` and `END` shared text
   markers in its own file. Change the text here, not in the repo.
   `policy/ISSUE_TEMPLATE.md` is the issue template a repo copies to its
-  `.github/`; no check compares it.
+  `.github/`; no check compares it. The text is adapted from inspect_ai's.
+  When copying the shared policy or issue template, also copy
+  `pr-gate/LICENSE-inspect_ai` from the same commit to `LICENSE-inspect_ai`
+  in your repository's root.
 - **`policy-text-check/`** — composite action: a CI check that fails when the
   text between the markers in the repo's `CONTRIBUTING.md` or `AGENTS.md`
   differs from `policy/`, or when a file or its markers are missing.

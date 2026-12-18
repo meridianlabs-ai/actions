@@ -2130,8 +2130,25 @@ def test_policy_names_the_shared_roster_not_only_a_local_file():
     for name in ("CONTRIBUTING.md", "AGENTS.md"):
         text = " ".join((POLICY / name).read_text().split())
         assert "meridianlabs-ai/actions/blob/main/qualified.yml" in text, name
+        # that link is the newest list; the gate reads the one at its pin,
+        # so someone just added may not qualify here yet
+        assert "[latest roster](" in text, name
+        assert (
+            "To check whether you qualify here, find the SHA after `pr-gate@` "
+            "in this repository's gate workflow. Open `qualified.yml` in "
+            "`meridianlabs-ai/actions` at that SHA."
+        ) in text, name
         # the local file is optional, so the text does not link to it
         assert "](.github/qualified.yml)" not in text, name
+
+
+def test_readme_tells_a_repository_to_copy_the_licence_with_the_text():
+    readme = " ".join((REPO / "README.md").read_text().split())
+    assert (
+        "When copying the shared policy or issue template, also copy "
+        "`pr-gate/LICENSE-inspect_ai` from the same commit to "
+        "`LICENSE-inspect_ai` in your repository's root."
+    ) in readme
 
 
 def test_policy_states_the_stale_timing_the_action_uses():

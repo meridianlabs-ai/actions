@@ -10,8 +10,11 @@ report it privately as the repository's `SECURITY.md` says.
 
 1. **Accepted-issue check.** Is the account you are operating for a
    maintainer or collaborator (triage access or more to this repository),
-   or on the shared roster at the pinned version of [`meridianlabs-ai/actions`](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml)? This repository can
-   add accounts in `.github/qualified.yml`. If
+   or on the shared roster at the pinned version of `meridianlabs-ai/actions`
+   ([latest roster](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml))? This repository can
+   add accounts in `.github/qualified.yml`. To check whether you qualify
+   here, find the SHA after `pr-gate@` in this repository's gate workflow.
+   Open `qualified.yml` in `meridianlabs-ai/actions` at that SHA. If
    not, every non-trivial PR requires a linked issue labeled `accepted` by a
    maintainer; `good first issue` counts as `accepted`. This applies regardless of the account's merged-PR history and
    regardless of who filed the issue — an issue filed by the same account the

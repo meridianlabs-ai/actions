@@ -11,6 +11,11 @@ portions:
   policy/ISSUE_TEMPLATE.md  from its issue template
   stale-prs/action.yml      settings and messages from its stale workflow
 
+A repository that copies the shared policy text or the issue template keeps
+a copy of this file as LICENSE-inspect_ai in its root. There the text is
+between the shared-text markers of its CONTRIBUTING.md and AGENTS.md, and in
+its issue template.
+
 --------------------------------------------------------------------------------
 
 MIT License
