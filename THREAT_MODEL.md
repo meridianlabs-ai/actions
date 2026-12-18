@@ -210,7 +210,7 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   the App's token.
 - **A pull request the gate judges is untrusted, and the gate runs none of
   it.** `pr-gate/` runs in a caller's `pull_request_target` workflow, so its
-  job token can write to the caller's pull requests and issues while the
+  job token can write to the caller's pull requests while the
   pull request comes from anyone. The action executes only `pr_gate.py`
   from the commit the caller pinned. The caller's workflow checks nothing
   out; the gate reads the caller's `.github/qualified.yml` through the API,
@@ -225,7 +225,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   from the caller's own repository or one the caller names in
   `accepted-issue-repos`, because whoever can label there can pass or close
   a pull request here. The script comments, labels and
-  closes. Its token could also edit or relabel issues and pull requests; it
+  closes. Its token (`pull-requests: write`, `issues: read`) could also edit
+  or relabel pull requests, but cannot write to issues; it
   cannot merge or push. A bot is trusted only by its account id on the
   qualified list, never for being a bot. `qualified.yml` here is trusted
   as `main` is: a change to it is a reviewed pull request, and reaches a

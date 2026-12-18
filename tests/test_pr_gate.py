@@ -268,7 +268,10 @@ def test_usage_checks_nothing_out():
     assert job["permissions"] == {
         "contents": "read",
         "pull-requests": "write",
-        "issues": "write",
+        # read: the gate reads linked issues' labels and never writes to an
+        # issue; labelling, commenting on and closing a PR need only
+        # pull-requests: write
+        "issues": "read",
     }
     assert usage_workflow()["permissions"] == {}
 

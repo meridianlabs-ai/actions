@@ -27,7 +27,8 @@ description: >-
 #       permissions:
 #         contents: read
 #         pull-requests: write
-#         issues: write
+#         # read: the gate never writes to an issue
+#         issues: read
 #       steps:
 #         - uses: meridianlabs-ai/actions/pr-gate@<full commit SHA> # main
 #           with:
