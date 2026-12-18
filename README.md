@@ -21,6 +21,8 @@ After Release Please runs, both release-please workflows rename its hard-coded `
 
 Minimal caller examples are in each workflow's header comment.
 
+The `publish.yaml` setup above describes existing callers that publish on the release event. For new Python callers, publish in the same workflow when `release_created` is true and use the checked `tag_name`. Both release workflows stop before Release Please runs if they find a pending merged PR that the App did not open from this repository's release branch for the target branch; remove the `autorelease: pending` label from it to continue. Two pending release PRs at once also stop the run. Release Please makes its own selection, so a second check, after it runs, gates the release outputs and the approval ping. Callers that publish on the release event are outside that gate. The second check retries its reads. If they still fail, rerunning the normal workflow will not return that release. For Python jobs that depend on these outputs, a maintainer publishes that version by hand. If a separate workflow publishes on the release event, check that run first. For VS Code, dispatch the release workflow from the default branch with `publish-tag`. Both workflows need a release config with one package, at the root, and Release Please's default label, and immutable releases turned on.
+
 ## Python CI actions
 
 Two composite actions do the Python installs in CI. setup-uv holds the one uv

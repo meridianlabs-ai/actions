@@ -128,6 +128,43 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   was the branch's head when a Release Please PR merged. That PR was reviewed only
   as far as the branch's rules require review: `main` in inspect_vscode
   requires an approval.
+- **A merged PR's `autorelease: pending` label is not provenance.**
+  Release Please considers up to 200 merged PRs into the target branch, most
+  recently updated first. It selects pending PRs it can parse without
+  checking the author or head repository, and reads release metadata from
+  the selected PR's title and body. The workflow reads every PR in the
+  repository, oldest first, for pending merges into the target branch, and
+  counts each PR once. Before Release Please runs, both release
+  workflows, with or without `publish-tag`, fail the job unless the release
+  config holds one root package and the default label, the target branch's
+  name holds neither `--components--` nor `--groups--`, and at most one PR
+  is pending, one the Release Please App opened into the target branch from
+  this repository's `release-please--branches--<branch>` branch (the check
+  `publish-tag` uses for its commit). The pinned Release Please action has no input that names
+  the pull requests to release. When Release Please succeeds and reports a release, the
+  workflow checks it before passing it on: it is handed on only when it is the run's one release, of
+  the root package, published, immutable and the App's, its tag is a plain
+  release tag that points at the release's commit (GitHub keeps a tag that
+  already exists) and whose URL the release has, and that commit is the merge commit of the release PR
+  Release Please names, which must be such a pull request. If the action or
+  the check fails, the workflow withholds `release_created`, `tag_name`, the
+  Python workflow's `html_url` and `body` (read with the checked release),
+  and the approval ping. A read
+  that still fails after the check's retries withholds them too, and
+  rerunning the normal workflow will not return that release. For Python
+  jobs that depend on these outputs, a maintainer publishes that version by
+  hand; a separate workflow that publishes on the release event has its own
+  run to check first. For VS Code, dispatch the release workflow from the
+  default branch with `publish-tag`. The existing-tag check described above
+  validates the supplied tag and requires a qualifying release PR for its
+  commit. On a normal run, the created-release check verifies the specific
+  PR Release Please reports. It reads the tag from the API before passing it
+  to later steps and never prints a rejected tag. Release Please's messages
+  and step debug logs are outside that guarantee. The outputs gate only the callers' jobs that
+  read them: a caller workflow that publishes on the `release` event rather
+  than from these outputs is outside that gate until it moves to them. The
+  release PR was reviewed only as far as the target branch's rules require
+  review.
 - **A built docs site is repo output.** In `publish-docs.yml` the `build`
   job runs the calling repo's code at the release tag (its install, Quarto's
   pre- and post-render scripts, any executed cells), and the `deploy` job
@@ -276,6 +313,23 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   (`verbatim`), so plain words are shown as written and a bare URL is not
   made a link; callers must supply a trusted release URL for the
   separate full-release link, which is not converted.
+- The reusable release workflows (`release-please-python.yml`,
+  `release-please-vscode.yml`) fail before Release Please runs unless the
+  release config holds one root package and the default label and at most
+  one merged pull request into the target branch is labelled
+  `autorelease: pending`, opened by the Release Please App from this
+  repository's release branch. They output `release_created` and `tag_name` for a release Release
+  Please creates only when it is the run's one release, of the root package,
+  published, immutable and the App's, its tag is a plain
+  release tag (an optional component prefix that starts with a letter and
+  holds no period, an optional `v` and `X.Y.Z`, in letters, digits, periods
+  and hyphens only) that points at the release's commit, and that commit is
+  the merge commit of the release PR Release Please names, which must be
+  such a pull request. The Python workflow's `html_url` and `body` are empty
+  otherwise, its approval ping names only that checked tag, and the check
+  never prints a rejected tag.
+  A caller that publishes on the `release` event rather than from these
+  outputs is not covered by the second check.
 - The VS Code release workflow's `build` job, which runs the calling repo's
   code and its dependencies and produces the `.vsix` the `publish` job
   ships, holds only the read-only job token, persists no credential into
