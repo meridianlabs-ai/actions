@@ -381,7 +381,8 @@ Nine conditions on those PRs:
   moves it with dry run still on, and closing is enabled only after a
   daily run at that pin has been read. A scheduled run uses the default
   branch, so no run at the new pin exists until that PR has merged.
-- **The last look before enabling is a full run, not the label history.**
+- **The last look before enabling is a full run and the history since the
+  review.**
   The history misses a PR whose event run is still queued, one whose run
   ended green without writing (the gate leaves a PR alone when it or its
   target changed under the run), and a quiet PR whose issue lost `accepted`
@@ -391,8 +392,16 @@ Nine conditions on those PRs:
   green, with no PR skipped or left alone; if it does not, it is run again.
   Every PR it would close is read against the decisions already made, any
   addition merges first, and the check is run once more after an addition.
-  Gate runs still in progress for the repository are waited for. The
-  enabling PR links that run and merges right after it.
+  Gate runs still in progress for the repository are waited for.
+
+  The run does not replace the history. A PR flagged after the review and
+  then labelled `qualified` passes the run, and one closed or merged since
+  is not in it, yet each may belong to a regular contributor nobody has
+  decided about. So the review records the time it read up to, and the
+  label's history and the failed runs from that time to the start of the
+  final run are read together with the run's would-be closes, with the same
+  per-author decision. The enabling PR links the run and merges right
+  after it.
 
   What remains is the few minutes between that run and the merge. A PR
   opened in them by a regular contributor nobody has listed is closed with
