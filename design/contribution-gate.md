@@ -175,9 +175,6 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: actions/checkout@<sha>   # base branch: the repository's own qualified.yml
-        with:
-          persist-credentials: false
       - uses: meridianlabs-ai/actions/pr-gate@<full commit SHA> # main
         with:
           dry-run: "true"
@@ -185,8 +182,8 @@ jobs:
 ```
 
 **Security.** `pull_request_target` gives the job a write token, so the job
-never checks out or runs anything from the PR. The checkout is the base
-branch. The script reads API metadata only, takes the PR's number, author
+checks nothing out and runs nothing from the PR. The script reads API data
+only, takes the PR's number, author
 and dates through `env:`, and never passes the title or body through a
 shell. The action is pinned by commit SHA. `THREAT_MODEL.md` gets an entry
 for it.
@@ -195,7 +192,13 @@ for it.
 
 One list in this repository, seeded with the 45 account ids in inspect_ai's
 `.github/qualified.yml`. The gate reads it from its own commit, and adds the
-calling repository's `.github/qualified.yml` if there is one. Starting from
+calling repository's `.github/qualified.yml` if there is one. It reads that
+file through the API, from the default branch as it is at that moment, on
+every decision, including the one before each write. A checkout would hold
+the file as it was when the event was made, so an author a maintainer added
+while the run was queued would still be closed. If the file cannot be read
+(anything but the file or "not found"), the run stops with nothing written.
+The daily check reads it the same way. The shared list stays pinned. Starting from
 the whole inspect_ai list, not only the people who have contributed to each
 repository, is deliberate: the first weeks should not close a real
 contributor's PR.
