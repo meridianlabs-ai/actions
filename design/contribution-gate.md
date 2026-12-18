@@ -269,6 +269,13 @@ text, which maintainers cite when they label an issue `deferred`, and by an
 issue template (`policy/ISSUE_TEMPLATE.md`, copied into each repository's
 `.github/`) that asks what happened and how it was found.
 
+A suspected vulnerability is the exception to the public issue path. The
+template says so before it asks for a reproduction, and so do the shared
+contributor text, the agents' filing checks and the gate's close comment:
+nothing public, report it privately as the repository's `SECURITY.md`
+says. That only works where there is a private route (see the rollout
+conditions).
+
 ## Rollout
 
 Each repository gets one PR that adds the shared text between markers in
@@ -279,7 +286,7 @@ have closed. After a week, every PR the gate labeled in that week is read:
 a real contributor among them is added to a qualified list. A second PR then
 sets `dry-run: "false"`.
 
-Seven conditions on those PRs:
+Eight conditions on those PRs:
 
 - **The gate must be allowed to run.** GitHub's default policy can block
   `pull_request_target` workflows in public repositories, and an exception
@@ -350,6 +357,15 @@ Seven conditions on those PRs:
   repository has published (ts-mono's text asks for an issue only "for
   anything non-trivial", which the shared text replaces with the narrower
   docs exception); the PR description says what was compared.
+- **A private route for vulnerabilities exists before the template does.**
+  The shared text sends a suspected vulnerability to `SECURITY.md`. Six of
+  the sixteen repositories have one, with GitHub's private vulnerability
+  reporting switched on (inspect_scout, ts-mono, inspect_swe, inspect_flow,
+  inspect_viz, inspect_vscode). The other ten have neither. Their rollout
+  PR adds a `SECURITY.md`, and a repository admin switches private
+  reporting on before it merges; the PR description says both were
+  checked. A template that asks for reproduction steps does not land in a
+  repository with no private place to send one.
 - **What is enabled is what was tried.** The last dry run before closing
   is switched on uses the pin and the settings that will enforce. If the
   only change the trial calls for is adding people, the tested pin stays
