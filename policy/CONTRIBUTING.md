@@ -28,7 +28,9 @@ There are two paths:
   linked issue is accepted and none is deferred or maintainer-only, comment
   on the PR asking a maintainer to reopen it. The gate will check it again.
   **Exception:** trivial documentation fixes (typos, broken links — docs
-  files only, under 25 changed lines) are welcome directly. The gate
+  files only, under 25 changed lines) are welcome directly. Every file
+  must have at least one added or deleted line. For a rename, both paths
+  must count as docs. The gate
   checks a PR again whenever it is pushed to or edited. It checks PRs into
   the default branch only, because GitHub ignores `Fixes #NNN` on any other
   target; a maintainer handles the rest by hand.

@@ -236,6 +236,40 @@ def test_small_edit_outside_docs_prose_is_not_trivial(filename):
     assert v.verdict == "close" and v.tier == "needs-issue"
 
 
+def test_a_pure_rename_beside_a_small_docs_fix_is_not_trivial():
+    # docs/guied.qmd -> docs/guide.qmd with nothing else in it, plus a
+    # two-line README fix: the rename has no lines to measure.
+    files = [
+        {
+            "filename": "docs/guide.qmd",
+            "previous_filename": "docs/guied.qmd",
+            "status": "renamed",
+            "additions": 0,
+            "deletions": 0,
+        },
+        {"filename": "README.md", "additions": 1, "deletions": 1},
+    ]
+    assert not pr_gate.is_trivial(files)
+    assert pr_gate.decide(make_ctx(files=files)).tier == "needs-issue"
+
+
+TRIVIAL_FINE_PRINT = (
+    "Every file must have at least one added or deleted line. For a rename, "
+    "both paths must count as docs."
+)
+
+
+def test_every_statement_of_the_docs_exception_carries_its_fine_print():
+    texts = {
+        "CONTRIBUTING.md": (POLICY / "CONTRIBUTING.md").read_text(),
+        "AGENTS.md": (POLICY / "AGENTS.md").read_text(),
+        "gate header": pr_gate.__doc__,
+        "close comment": pr_gate.close_comment().partition("```agent-instructions")[0],
+    }
+    for where, text in texts.items():
+        assert TRIVIAL_FINE_PRINT in " ".join(text.split()), where
+
+
 def test_rename_from_code_into_docs_is_not_trivial():
     files = [
         {
@@ -723,6 +757,17 @@ def test_label_descriptions_say_what_the_gate_does_with_them():
         for l in json.loads((REPO / "labels.json").read_text())
     }
     assert "closed" in labels["deferred"] and labels["deferred"].startswith("Issues:")
+    # not every outside PR: a listed author's, or one a maintainer labelled
+    # `qualified`, passes a deferred or maintainer-only issue
+    for name in ("deferred", "maintainer-only"):
+        assert "unqualified PRs are closed" in labels[name], name
+        assert "outside" not in labels[name], name
+    for who in ({"author_id": 111222}, {"pr_labels": ["qualified"]}):
+        v = pr_gate.decide(make_ctx(linked_issues=[issue(["deferred"])], **who))
+        assert v.verdict == "pass"
+    assert pr_gate.decide(make_ctx(linked_issues=[issue(["deferred"])])).verdict == (
+        "close"
+    )
     assert "last" in labels["gate-dry-run"]  # the label is not taken off again
 
 

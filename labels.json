@@ -7,12 +7,12 @@
   {
     "name": "deferred",
     "color": "d93f0b",
-    "description": "Issues: not prioritized now; linked outside PRs are closed"
+    "description": "Issues: not prioritized now; linked unqualified PRs are closed"
   },
   {
     "name": "maintainer-only",
     "color": "5319E7",
-    "description": "Issues: wanted, but reserved for a maintainer"
+    "description": "Issues: reserved for a maintainer; linked unqualified PRs are closed"
   },
   {
     "name": "qualified",

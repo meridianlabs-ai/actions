@@ -38,6 +38,8 @@ report it privately as the repository's `SECURITY.md` says.
    link the two PRs in your description.
 4. **Trivial-fix exception.** Documentation-only fixes (typo, broken link;
    docs files only, under 25 changed lines) may be opened directly by anyone.
+   Every file must have at least one added or deleted line. For a rename,
+   both paths must count as docs.
 5. **Value re-evaluation.** Before opening any PR, objectively re-assess it:
    does it fix a demonstrated problem, with evidence (a reproduction or a
    failing test)? If the fix is unverified, do not open the PR. If the need
