@@ -286,7 +286,15 @@ Seven conditions on those PRs:
   a repository already has may cover only other workflow files. Before the
   trial is counted, the policy is checked for the new workflow file, an
   exception for that file is added where needed, and a PR from a fork is
-  seen to run the gate in dry run.
+  seen to be flagged by the gate in dry run. A green run is not enough: the
+  gate exits green without deciding for a PR opened before the cutoff, and
+  without writing for an author who qualifies. The PR that counts is opened
+  after the cutoff, from a fork, ready for review, into the default branch,
+  by an account that is neither team nor listed, changing a non-docs file
+  and linking no issue. A contributor's real PR that fits serves; a
+  maintainer's own account cannot open it, since team passes. It must receive `gate-dry-run`, get no comment and
+  stay open. That shows the workflow is allowed to run, that it reaches a
+  verdict, and that its token can write the label.
 
 - **The trial is seven days in which the gate can judge PRs.**
   `policy-start` and the stale closer's `start-date` are one UTC time, the
@@ -299,8 +307,8 @@ Seven conditions on those PRs:
   before the cutoff are exempt, so the trial is counted from it and not
   from the merge. `sync-labels` reads `labels.json` from its own pinned
   commit, so the first PR moves the `sync-labels` pin as well as the policy
-  check's. The seven days are counted from the latest of three moments: the
-  workflow seen running in dry run on a PR from a fork, the labels
+  check's. The seven days are counted from the latest of three moments: that
+  fork PR flagged in dry run, the labels
   (`gate-dry-run`, `qualified`, `maintainer-only`, `stale`) confirmed to
   exist in the repository, and `policy-start`.
 - **The list is every PR the gate flagged, not the ones still labeled.**
@@ -311,11 +319,14 @@ Seven conditions on those PRs:
   by the time the list is read. So the list comes from the label's history,
   not from a search for the label: every PR that had `gate-dry-run` applied
   since the cutoff (the repository's issue events, `labeled` with that
-  name), open, merged or closed, whether or not it still carries it. For
-  each, the question is the same: should this author be on a qualified
-  list. A PR that stopped being flagged because its issue was accepted
-  needs no addition; one that passed only through the `qualified` label
-  does. The week's failed gate runs are read as well: a PR the gate could
+  name), open, merged or closed, whether or not it still carries it. Every
+  one of them stays in the review, including a PR a maintainer has since
+  labelled `qualified`. Whether its author goes on a qualified list is a
+  separate decision, made for each author and written in the enabling PR:
+  the label vouches for one PR (a maintainer may vouch for a single
+  submodule update whose issue has closed), while a listing lets every
+  later PR by that account through without an issue and past both vetoes.
+  A regular contributor is listed; a one-off is not. The week's failed gate runs are read as well: a PR the gate could
   not judge has a red job and no label.
 - **The settings reproduce what the repository has published.** Where a
   repository already tells contributors what they may send without an
@@ -342,17 +353,26 @@ Seven conditions on those PRs:
   pin has to move, for instance to pick up a fix, the daily run is tried
   again in dry run at the new pin and its list read before closing is
   enabled: a newer revision can also remove someone or change a veto.
-- **The enabling PR carries the additions.** A person added to the shared
-  list reaches a repository only when its gate pin moves. The PR that sets
-  `dry-run: "false"` therefore also moves the gate pin to a commit that
-  holds every addition from that repository's trial, or adds them to the
-  repository's own `.github/qualified.yml`. Changing `dry-run` alone could
-  close that contributor's PR on their next push.
-- **Every caller's pin keeps moving.** Later additions to the shared list
-  reach a repository only through its pin. Fifteen of the sixteen
-  repositories have weekly Dependabot updates for GitHub Actions;
-  inspect-skills has no Dependabot configuration, so its first rollout PR
-  adds one (`github-actions`, weekly).
+- **The enabling PR changes `dry-run` and nothing else about the gate.**
+  It never moves the gate pin. The people the trial adds go in the
+  repository's own `.github/qualified.yml`, which the gate reads live from
+  the default branch; that PR merges first, or the enabling PR carries the
+  file. Changing `dry-run` alone could close that contributor's PR on
+  their next push. If the pin has to move before enabling, a PR of its own
+  moves it with dry run still on, and closing is enabled only after a
+  daily run at that pin has been read. A scheduled run uses the default
+  branch, so no run at the new pin exists until that PR has merged.
+- **Every caller's pin keeps moving, and after enabling a pin move is a
+  rule change.** Later additions to the shared list reach a repository
+  only through its pin. Fifteen of the sixteen repositories have weekly
+  Dependabot updates for GitHub Actions; inspect-skills has no Dependabot
+  configuration, so its first rollout PR adds one (`github-actions`,
+  weekly). Once a repository closes PRs, a pin move can close more: a
+  removal from the shared list or a new veto takes effect on the next run.
+  A change here that can turn a pass into a close says so in its title
+  and description, and whoever merges the pin update in a calling
+  repository reads what changed in `pr-gate/` and `qualified.yml` between
+  the two pins first.
 
 - **First:** inspect_petri, inspect_scout, ts-mono, inspect_swe,
   inspect_flow, inspect_ranges, petri_bloom, inspect_harbor.
@@ -385,6 +405,10 @@ checks:
   PR open with a red job. A maintainer sees it; the gate does not retry.
 - **Re-running an old run.** It uses the workflow file, pin and settings of
   the day it first ran.
+- **The stale closer's writes are first tried on day 60.** It has no dry
+  run, and no PR opened after `start-date` can be idle for 60 days before
+  then, so the trial shows only that it runs and lists. A maintainer
+  reads its first run that warns a PR.
 - **A scheduled workflow that GitHub switches off.** GitHub disables
   scheduled workflows in a public repository after 60 days without
   activity, which stops the stale closer in a quiet repository.
@@ -409,7 +433,9 @@ in dry run, and the sample above gains them in that follow-up.
 The daily run can find PRs the trial never labelled: one that passed when
 it was opened and whose issue then lost `accepted` starts no run and
 carries no label. So the daily run is itself tried first. Each repository
-has one successful daily run in dry run, and the list it labels is read
+has one successful daily run in dry run that judged at least one PR it
+should flag (the fork PR from the first condition, left open, serves), and
+the list it labels is read
 (from the label's history, as for the trial week, since the daily run also
 takes the label off),
 before the PR that enables closing is merged; anyone that review adds to a
