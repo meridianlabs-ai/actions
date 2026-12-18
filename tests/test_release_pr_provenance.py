@@ -834,11 +834,12 @@ def test_no_step_reads_release_pleases_tag_or_commit(kind):
 
 def test_python_outputs_and_ping_take_the_tag_from_the_checked_step():
     outputs = yaml.safe_load(WORKFLOWS["python"].read_text())["jobs"]["release-please"]["outputs"]
-    assert outputs["release_created"] == "${{ steps.created.outputs.release_created }}"
-    assert outputs["tag_name"] == "${{ steps.created.outputs.tag_name }}"
+    # The runner keeps a failed step's outputs, so each one also needs the step to have succeeded.
+    assert outputs["release_created"] == "${{ steps.created.outcome == 'success' && steps.created.outputs.release_created || '' }}"
+    assert outputs["tag_name"] == "${{ steps.created.outcome == 'success' && steps.created.outputs.tag_name || '' }}"
     # Release Please's URL holds the tag, so the URL and the notes come from the checked release's own read.
-    assert outputs["html_url"] == "${{ steps.created.outputs.html_url }}"
-    assert outputs["body"] == "${{ steps.created.outputs.body }}"
+    assert outputs["html_url"] == "${{ steps.created.outcome == 'success' && steps.created.outputs.html_url || '' }}"
+    assert outputs["body"] == "${{ steps.created.outcome == 'success' && steps.created.outputs.body || '' }}"
     assert step("python", NOTIFY)["env"]["TAG"] == "${{ steps.created.outputs.tag_name }}"
     order = names("python")
     assert order.index("created") < order.index(NOTIFY)
@@ -846,8 +847,8 @@ def test_python_outputs_and_ping_take_the_tag_from_the_checked_step():
 
 def test_vscode_normal_run_outputs_come_from_the_checked_step():
     outputs = yaml.safe_load(WORKFLOWS["vscode"].read_text())["jobs"]["release-please"]["outputs"]
-    assert outputs["release_created"] == "${{ steps.existing.outputs.release_created || steps.created.outputs.release_created }}"
-    assert outputs["tag_name"] == "${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}"
+    assert outputs["release_created"] == "${{ steps.existing.outputs.release_created || (steps.created.outcome == 'success' && steps.created.outputs.release_created || '') }}"
+    assert outputs["tag_name"] == "${{ steps.existing.outputs.tag_name || (steps.created.outcome == 'success' && steps.created.outputs.tag_name || '') }}"
     commit = step("vscode", "Release commit")["env"]
     assert commit["SHA"] == "${{ steps.existing.outputs.sha || steps.created.outputs.sha }}"
     assert commit["TAG"] == step("vscode", NOTIFY)["env"]["TAG"] == "${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}"

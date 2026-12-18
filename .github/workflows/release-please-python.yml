@@ -79,13 +79,15 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    # The runner keeps the outputs of a failed step, so each output also needs
+    # the Created release step to have succeeded.
     outputs:
-      release_created: ${{ steps.created.outputs.release_created }}
-      tag_name: ${{ steps.created.outputs.tag_name }}
+      release_created: ${{ steps.created.outcome == 'success' && steps.created.outputs.release_created || '' }}
+      tag_name: ${{ steps.created.outcome == 'success' && steps.created.outputs.tag_name || '' }}
       # The URL holds the tag, so it and the notes come from the release the
       # Created release step checked, in the same read.
-      html_url: ${{ steps.created.outputs.html_url }}
-      body: ${{ steps.created.outputs.body }}
+      html_url: ${{ steps.created.outcome == 'success' && steps.created.outputs.html_url || '' }}
+      body: ${{ steps.created.outcome == 'success' && steps.created.outputs.body || '' }}
     steps:
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token

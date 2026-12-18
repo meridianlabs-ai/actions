@@ -155,9 +155,11 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    # The runner keeps the outputs of a failed step, so the Created release
+    # step's outputs also need it to have succeeded.
     outputs:
-      release_created: ${{ steps.existing.outputs.release_created || steps.created.outputs.release_created }}
-      tag_name: ${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}
+      release_created: ${{ steps.existing.outputs.release_created || (steps.created.outcome == 'success' && steps.created.outputs.release_created || '') }}
+      tag_name: ${{ steps.existing.outputs.tag_name || (steps.created.outcome == 'success' && steps.created.outputs.tag_name || '') }}
       sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0

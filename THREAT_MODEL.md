@@ -141,8 +141,7 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   is pending, one the Release Please App opened into the target branch from
   this repository's `release-please--branches--<branch>` branch (the check
   `publish-tag` uses for its commit). The pinned Release Please action has no input that names
-  the pull requests to release, so a release it creates anyway is checked
-  after it runs. When Release Please succeeds and reports a release, the
+  the pull requests to release. When Release Please succeeds and reports a release, the
   workflow checks it before passing it on: it is handed on only when it is the run's one release, of
   the root package, published, immutable and the App's, its tag is a plain
   release tag that points at the release's commit (GitHub keeps a tag that
