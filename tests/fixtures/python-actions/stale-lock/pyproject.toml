@@ -2,7 +2,7 @@
 name = "ipd-stale"
 version = "0.0.1"
 description = "Fixture with a deliberately out-of-date uv.lock."
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = ["six==1.16.0", "iniconfig==2.0.0"]
 
 [build-system]
@@ -10,5 +10,8 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 # This table makes the fixture the uv config root, so uv does not walk up to
-# the repository root's [tool.uv] (and its exclude-newer) during the self-test.
+# the repository root's [tool.uv] during the self-test, and a change there does
+# not make uv.lock stale. It sets the root's cooldown itself, so a build of the
+# fixture takes hatchling from releases at least 7 days old.
 [tool.uv]
+exclude-newer = "7 days"

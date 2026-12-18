@@ -18,6 +18,14 @@ The rules:
   - requirements-file is not '-' (uv reads standard input).
   - an input applies only to the versions value its table row allows.
   - unlocked needs actions-cache none and project-uv-settings ignore.
+  - project-uv-settings ignore is only for unlocked, and for
+    hashed-requirements with package-format wheels-only. locked, and
+    hashed-requirements that may build, keep the project uv settings, so the
+    cooldown still holds back the build requirements uv resolves at install
+    time. A hashed wheels-only install resolves and builds nothing, so long as
+    its requirements file is a local UTF-8 file of pins and --hash=VALUE
+    (--no-binary <package> would build that package) and the job sets no uv
+    setting that brings in another file or a --no-binary.
   - unlocked with project-install skip installs at least one package and has
     no extras.
   - wheels-only is not for locked.
@@ -33,6 +41,7 @@ The rules:
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 VERSIONS_VALUES = ("locked", "hashed-requirements", "unlocked")
@@ -89,6 +98,43 @@ def items(value: str) -> list[str]:
 
 def is_local_path(item: str) -> bool:
     return item.startswith(("/", "./", "../")) or item in (".", "..")
+
+
+# uv settings from the environment that can make a hashed wheels-only install
+# build (a --no-binary setting, or a config, constraints or overrides file that
+# can hold one) or read requirements-file from another directory.
+UV_ENV_REFUSED_WITH_IGNORE = (
+    "UV_CONFIG_FILE",
+    "UV_CONSTRAINT",
+    "UV_OVERRIDE",
+    "UV_NO_BINARY",
+    "UV_NO_BINARY_PACKAGE",
+    "UV_WORKING_DIR",
+)
+
+
+def dash_line(path: str) -> int:
+    """Return the number of the first line of a requirements file that holds
+    text starting with '-' other than --hash=VALUE, or 0 if none does. Stop if
+    the file is missing or not UTF-8.
+
+    Each physical line is checked on its own, so an option is found wherever a
+    continuation puts it. uv reads a UTF-8 or a UTF-16 byte-order mark;
+    utf-8-sig drops the UTF-8 one, and a UTF-16 file is not UTF-8.
+    """
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        fail("requirements-file", f"'{path}' is not a readable file.")
+    except UnicodeDecodeError:
+        fail("requirements-file", f"'{path}' is not UTF-8.")
+    for number, text in enumerate(lines, 1):
+        # A comment starts at '#' at the line start or after whitespace.
+        text = re.sub(r"(^|\s)#.*", "", text)
+        if any(t.startswith("-") and not t.startswith("--hash=") for t in text.split()):
+            return number
+    return 0
 
 
 def main() -> None:
@@ -172,6 +218,37 @@ def main() -> None:
             )
         if v["project-install"] == "skip" and v["extras"].strip():
             fail("extras", "does not apply with versions: unlocked and project-install: skip.")
+
+    # locked, and hashed-requirements without wheels-only, still resolve build
+    # requirements (the project's build backend, a package with no wheel) at
+    # install time. The project uv settings, the cooldown among them, hold
+    # those back. A hashed wheels-only install (--no-deps, --only-binary :all:)
+    # resolves and builds nothing, and a hash pins every file it installs.
+    hashed_wheels = versions == "hashed-requirements" and v["package-format"] == "wheels-only"
+    if v["project-uv-settings"] == "ignore" and versions != "unlocked" and not hashed_wheels:
+        fail(
+            "project-uv-settings",
+            "ignore applies only to versions: unlocked, and to versions: hashed-requirements "
+            "with package-format: wheels-only.",
+        )
+    if v["project-uv-settings"] == "ignore" and hashed_wheels:
+        # An option in the file can undo wheels-only (--no-binary <package>
+        # builds that package) or bring in lines not checked here (-r, -c), and
+        # so can uv settings from the environment. The install step runs in
+        # project-dir, so the path is relative to it.
+        for name in UV_ENV_REFUSED_WITH_IGNORE:
+            if os.environ.get(name):
+                fail("project-uv-settings", f"ignore does not apply when the job sets {name}.")
+        if "://" in v["requirements-file"]:
+            fail("requirements-file", "must be a local file with project-uv-settings: ignore, not a URL.")
+        path = os.path.join(v["project-dir"], v["requirements-file"])
+        line = dash_line(path)
+        if line:
+            fail(
+                "requirements-file",
+                f"line {line} holds text that starts with '-'. With project-uv-settings: ignore, "
+                "use only pins and --hash=VALUE.",
+            )
 
     # script runs its own Python environment in the uv cache.
     if v["script"]:

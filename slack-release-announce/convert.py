@@ -13,6 +13,10 @@ output can contain is a link whose target is an http(s) URL free of `<`, `>`
 and `|`. A markdown link to anything else (`[x](!channel)`, `[x](@U123)`,
 `[x](javascript:...)`) is emitted as escaped text.
 
+The notes block also sets `verbatim: true`, which turns off Slack's automatic
+parsing: plain words are shown as written, so a bare URL or `#channel` is not
+made a link. Formatting and the explicit `<url|label>` links still render.
+
 Standard library only; tests/test_slack_release_announce.py imports it.
 """
 
@@ -82,7 +86,7 @@ def payload(title: str, release_url: str, release_body: str) -> dict:
     return {
         "blocks": [
             {"type": "header", "text": {"type": "plain_text", "text": title, "emoji": True}},
-            {"type": "section", "text": {"type": "mrkdwn", "text": section_text(release_body)}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": section_text(release_body), "verbatim": True}},
             {"type": "section", "text": {"type": "mrkdwn", "text": f"<{release_url}|View the full release>"}},
         ]
     }

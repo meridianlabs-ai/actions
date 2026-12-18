@@ -61,18 +61,25 @@ name: Release Please — VS Code extension (reusable)
 # job then also outputs that tag as created (after checking that it names an
 # immutable, published GitHub release the Release Please App created at the
 # tag's current commit, that the commit is the merge commit of a Release
-# Please PR the App opened into the run's release branch, which must be
-# protected, and that this run created no other), and the build job checks out
-# the tag's commit, as it does for a release this run creates. The caller must
-# turn on immutable releases; a release published before that passes only once
-# it is republished (set it to draft and publish it). Leave it empty for normal
-# runs. A hotfix tag is retried from its hotfix branch, which must be
-# protected for the retry to pass.
+# Please PR the App opened into the default branch, which must be protected,
+# and that this run created no other), and the build job checks out the tag's
+# commit, as it does for a release this run creates. The caller must turn on
+# immutable releases; a release published before that passes only once it is
+# republished (set it to draft and publish it). Leave it empty for normal
+# runs.
+#
+# Releases, normal runs and publish-tag retries alike, run only from the
+# repository's default branch: a run on any other branch, or on a tag, fails
+# before Release Please runs. Dispatch a publish-tag retry from the default
+# branch. The default is the one the run's event recorded when the run
+# started, so a rerun keeps the default it started with. A hotfix release from
+# another branch needs this check widened in a PR here and the caller's
+# publish environment's deployment branch policy widened in its settings.
 #
 # Caller (in a consuming repo, .github/workflows/release.yml):
 #   name: Release
 #   on:
-#     push: { branches: [main] }
+#     push: { branches: [main] } # the repository's default branch
 #     workflow_dispatch:
 #       inputs:
 #         publish-tag:
@@ -123,10 +130,6 @@ on:
         description: "Space/comma-separated GitHub logins to @-mention in the Slack approval ping (resolved via slack-ids.json). Optional."
         type: string
         default: ""
-      target-branch:
-        description: "Branch Release Please manages. Leave empty for the default branch (normal releases); set to a maintenance branch (e.g. hotfix/1.4.x) to cut a hotfix release from a released tag."
-        type: string
-        default: ""
       publish-tag:
         description: "Build and output an EXISTING release tag (e.g. v1.2.3) for the caller's publish job, to publish a release that never reached the marketplaces. Leave empty for normal runs."
         type: string
@@ -140,7 +143,7 @@ on:
         required: false # if set, posts a Slack ping to a dedicated approvals channel when a release awaits publish approval
     outputs:
       release_created:
-        description: "'true' when this run created a release (or `publish-tag` named one); the caller's publish job runs only then."
+        description: "True when the newly created release passes the created-release check or the supplied `publish-tag` passes the existing-tag check; the caller's publish job runs only then."
         value: ${{ jobs.release-please.outputs.release_created }}
       tag_name:
         description: "The release tag the caller's publish job passes to vscode-publish as `tag`."
@@ -152,9 +155,11 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    # The runner keeps the outputs of a failed step, so the Created release
+    # step's outputs also need it to have succeeded.
     outputs:
-      release_created: ${{ steps.existing.outputs.release_created || steps.release.outputs.release_created }}
-      tag_name: ${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}
+      release_created: ${{ steps.existing.outputs.release_created || (steps.created.outcome == 'success' && steps.created.outputs.release_created || '') }}
+      tag_name: ${{ steps.existing.outputs.tag_name || (steps.created.outcome == 'success' && steps.created.outputs.tag_name || '') }}
       sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -167,6 +172,85 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      # Releases run only from the repository's default branch, normal runs
+      # and publish-tag retries alike. Whoever starts the run chooses its ref,
+      # so the full ref (github.ref) must be refs/heads/<default branch>: a
+      # run on any other branch, or on a tag with the default branch's name,
+      # fails here, before Release Please runs or publish-tag writes an
+      # output, whether or not that branch is protected. The default is the
+      # one the run's event recorded when the run started, so a rerun keeps
+      # the default it started with. The errors never print a value that
+      # failed its shape check, so a value with a line break cannot become a
+      # workflow command. The output delimiter contains a colon, which no
+      # branch name can.
+      - name: Release branch
+        id: branch
+        env:
+          RUN_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
+          LC_ALL: C
+        run: |
+          if [ -z "$DEFAULT_BRANCH" ]; then
+            echo "::error::could not determine the repository's default branch"
+            exit 1
+          fi
+          if [ "$RUN_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::releases run only from the repository's default branch; this run's ref is another branch or a tag"
+            exit 1
+          fi
+          RELEASE_BRANCH="$DEFAULT_BRANCH"
+          if ! [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$RELEASE_BRANCH" == *..* ]]; then
+            echo "::error::the repository's default branch name is not supported: it must start with an ASCII letter or digit and contain only ASCII letters, digits, periods, underscores, slashes and hyphens"
+            exit 1
+          fi
+          { echo "name<<END:"; echo "$RELEASE_BRANCH"; echo "END:"; } >> "$GITHUB_OUTPUT"
+          echo "Release branch: $RELEASE_BRANCH"
+
+      # The release PR checks (.github/scripts/release-pr-provenance.sh), from
+      # this workflow's own commit, so a change on actions main reaches a
+      # caller only when its pin moves.
+      - name: Fetch release PR checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-pr-provenance.sh
+          sparse-checkout-cone-mode: false
+          path: _meridian_release_checks
+
+      # Release Please considers up to 200 merged PRs into the target branch,
+      # most recently updated first. It selects pending PRs it can parse
+      # without checking the author or head repository. The workflow reads
+      # every PR, oldest first, for pending merges, and fails before Release
+      # Please runs unless its config has one root package and the default
+      # label, and at most one PR is pending, a release PR the Release Please
+      # App opened from this repository's release-please branch for the
+      # target branch. An empty
+      # ref makes actions/checkout fetch the default branch, so the step first
+      # requires the checks' checkout to be the workflow's own commit; the
+      # later steps that source them run only after this one passed.
+      - name: Pending release PRs
+        id: release-prs
+        env:
+          CHECKS_SHA: ${{ job.workflow_sha }}
+          CONFIG_FILE: ${{ inputs.config-file }}
+          RELEASE_BRANCH: ${{ steps.branch.outputs.name }}
+          RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Bash's [A-Za-z] ranges follow the locale; in C they match ASCII only.
+          LC_ALL: C
+        run: |
+          head="$(git -C _meridian_release_checks rev-parse HEAD)"
+          if [ -z "$CHECKS_SHA" ] || [ "$head" != "$CHECKS_SHA" ]; then
+            echo "::error::checked out $head, not the workflow commit '$CHECKS_SHA'"
+            exit 1
+          fi
+          . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
+          check_pending_release_prs
+
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
         with:
@@ -177,14 +261,10 @@ jobs:
           # strategy, include-v-in-tag, changelog-sections).
           config-file: ${{ inputs.config-file }}
           manifest-file: ${{ inputs.manifest-file }}
-          # Default to the branch the run was triggered from (github.ref_name):
-          # push to main → main; a workflow_dispatch from a maintenance branch →
-          # that branch. This keeps the Release Please target on the run's
-          # branch, so a hotfix is driven solely by the "Use workflow from"
-          # branch selector — no separate input to mismatch. The build checks
-          # out the commit Release Please releases (the Release commit step).
-          # The target-branch input remains an optional explicit override.
-          target-branch: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          # The default branch the Release branch step checked. The build
+          # checks out the commit Release Please releases (the Release commit
+          # step).
+          target-branch: ${{ steps.branch.outputs.name }}
 
       # Release Please's changelog template hard-codes "### ⚠ BREAKING CHANGES"
       # (no config option changes it) and rewrites the release PR on every
@@ -192,18 +272,22 @@ jobs:
       # body, which becomes the GitHub Release notes when the PR is merged, and
       # in the newest section of CHANGELOG.md on its branch. Changes nothing
       # when the heading is absent or already renamed. The commit is made with
-      # the App token, so it starts the release PR's pull_request checks. A
-      # failure must not block a release, so the step continues on error; the
-      # next run renames what it missed.
+      # the App token, so it starts the release PR's pull_request checks. It
+      # writes only to a release PR the App opened, and only when the branch
+      # head and every commit the PR adds over the target came from the App's
+      # own pushes (Release Please's and this step's), by the branch's
+      # activity record. A failure must not block a release, so the step
+      # continues on error; the next run renames what it missed.
       - name: Rename the breaking changes heading
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
           REPO: ${{ github.repository }}
-          TARGET_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          TARGET_BRANCH: ${{ steps.branch.outputs.name }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, re, subprocess, sys, tempfile
+          import base64, json, os, re, subprocess, sys, tempfile, time, urllib.parse
 
           HEADING_RE = re.compile(r"^### \u26a0 BREAKING CHANGES(?=\r?$)", re.MULTILINE)
           HEADING = "### Breaking Changes"
@@ -236,11 +320,62 @@ jobs:
               return changelog[: starts[0]] + rename(changelog[starts[0] : end]) + changelog[end:]
 
 
-          def release_prs(repo, target):
-              """Open release PRs on `target` from this repository's Release Please branches."""
-              prs = json.loads(gh("pr", "list", "--repo", repo, "--base", target, "--state", "open", "--label", "autorelease: pending", "--limit", "100", "--json", "number,body,headRefName,isCrossRepository"))
+          def release_prs(repo, target, app):
+              """Open release PRs on `target` that the App opened from this repository's Release Please branches."""
+              prs = json.loads(gh("pr", "list", "--repo", repo, "--base", target, "--state", "open", "--label", "autorelease: pending", "--limit", "100", "--json", "number,body,headRefName,isCrossRepository,author"))
               branch = f"release-please--branches--{target}"
-              return [pr for pr in prs if not pr["isCrossRepository"] and (pr["headRefName"] == branch or pr["headRefName"].startswith(branch + "--components--"))]
+              # gh names a GitHub App's bot account app/<slug>; no user login contains a slash.
+              opened_by_app = lambda pr: pr["author"].get("is_bot") is True and pr["author"].get("login") == f"app/{app}"
+              return [pr for pr in prs if opened_by_app(pr) and not pr["isCrossRepository"] and (pr["headRefName"] == branch or pr["headRefName"].startswith(branch + "--components--"))]
+
+
+          def quoted(name):
+              """A branch or ref name as one REST path segment or query value: every reserved character, / too, encoded."""
+              return urllib.parse.quote(name, safe="")
+
+
+          def branch_head(repo, branch):
+              return gh("api", f"repos/{repo}/branches/{quoted(branch)}", "--jq", ".commit.sha").strip()
+
+
+          def app_pushes(repo, branch, head, author):
+              """The commits the App's own pushes put on `branch` back from `head`, or None.
+
+              Reads the branch's activity record newest first. The newest update must have
+              produced `head`, each older one must end where the newer one began, and each
+              must be the App's, back to the App's force push or creation of the branch.
+              Release Please force-pushes a fresh commit on the target branch, and this
+              step's createCommitOnBranch is a push on top of it. A branch creation adds no
+              commit of the App's. The activity record identifies who pushed.
+              """
+              read = lambda: json.loads(gh("api", f"repos/{repo}/activity?ref={quoted(f'refs/heads/{branch}')}&per_page=100"))
+              # Newest first. A walk that runs past these 100 entries fails.
+              activity = read()
+              if not activity or activity[0]["after"] != head:
+                  # GitHub can take a moment to record Release Please's push.
+                  time.sleep(5)
+                  activity = read()
+              pushed, sha = set(), head
+              for update in activity:
+                  if update["after"] != sha or (update.get("actor") or {}).get("login") != author:
+                      return None
+                  if update["activity_type"] == "branch_creation":
+                      return pushed
+                  if update["activity_type"] not in ("push", "force_push"):
+                      return None
+                  pushed.add(sha)
+                  if update["activity_type"] == "force_push":
+                      return pushed
+                  sha = update["before"]
+              return None
+
+
+          def added_commits(repo, target, head):
+              """The commits `head` has that `target` lacks, or None when GitHub lists only some."""
+              base = branch_head(repo, target)
+              compare = json.loads(gh("api", f"repos/{repo}/compare/{base}...{head}", "--jq", "{ahead_by, commits: [.commits[].sha]}"))
+              # The comparison lists at most 250 commits.
+              return set(compare["commits"]) if compare["ahead_by"] == len(compare["commits"]) else None
 
 
           def read_changelog(repo, sha):
@@ -253,13 +388,26 @@ jobs:
               return base64.b64decode(gh("api", f"repos/{repo}/git/blobs/{blob}", "--jq", ".content")).decode("utf-8")
 
 
-          def fix(repo, pr):
+          def fix(repo, target, author, pr):
               branch = pr["headRefName"]
-              head = gh("api", f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha").strip()
+              head = branch_head(repo, branch)
               changelog = read_changelog(repo, head)
               if changelog is None:
-                  print(f"{branch} has no {CHANGELOG}")
-              elif (renamed := rename_newest_section(changelog)) != changelog:
+                  # The PR's number, not its branch: this runs before the provenance check.
+                  print(f"#{pr['number']} has no {CHANGELOG}")
+              renamed = None if changelog is None else rename_newest_section(changelog)
+              body = rename(pr["body"])
+              if renamed == changelog and body == pr["body"]:
+                  return
+              # The head and every commit the PR adds over the target must come from the App's pushes.
+              # The writes below rely on this one check: the step does not read the PR or the
+              # target again, because GitHub offers no condition on either for a write.
+              pushed = app_pushes(repo, branch, head, author)
+              added = added_commits(repo, target, head) if pushed else None
+              if not added or head not in added or not added <= pushed:
+                  print(f"Skipped #{pr['number']}: its commits are not shown to come from the Release Please App's pushes")
+                  return
+              if renamed != changelog:
                   commit = {
                       "branch": {"repositoryNameWithOwner": repo, "branchName": branch},
                       # A push after the head was read fails the commit instead of being overwritten.
@@ -269,18 +417,29 @@ jobs:
                   }
                   gh("api", "graphql", payload={"query": CREATE_COMMIT, "variables": {"input": commit}})
                   print(f"Renamed the heading in {CHANGELOG} on {branch}")
-              if (body := rename(pr["body"])) != pr["body"]:
+              if body != pr["body"]:
                   gh("api", "-X", "PATCH", f"repos/{repo}/pulls/{pr['number']}", payload={"body": body})
                   print(f"Renamed the heading in the body of #{pr['number']}")
 
 
           def main():
-              repo, target = os.environ["REPO"], os.environ["TARGET_BRANCH"]
-              prs = release_prs(repo, target)
+              repo, target, author = os.environ["REPO"], os.environ["TARGET_BRANCH"], os.environ["RELEASE_AUTHOR"]
+              # The App's bot account, from the token step's app-slug output.
+              if not re.fullmatch(r"[a-z0-9][a-z0-9-]*\[bot\]", author):
+                  print("::error::the Release Please App's bot account is not known; the token step gave no app-slug")
+                  sys.exit(1)
+              prs = release_prs(repo, target, author.removesuffix("[bot]"))
               if not prs:
                   print(f"No open release PR on {target}")
               for pr in prs:
-                  fix(repo, pr)
+                  try:
+                      fix(repo, target, author, pr)
+                  except subprocess.CalledProcessError as e:
+                      if "--input" in e.cmd:
+                          raise
+                      # A lookup before the check: its URL and GitHub's message can name an unverified branch.
+                      print(f"::error::#{pr['number']}: a GitHub {e.cmd[2].split('?')[0].split('/')[3]} lookup failed")
+                      sys.exit(1)
 
 
           if __name__ == "__main__":
@@ -290,6 +449,35 @@ jobs:
                   print(f"::error::{' '.join(e.cmd)} failed: {(e.stderr or '').strip()}")
                   sys.exit(1)
           PY
+
+      # The releases this run created, if any. Release Please picks the PRs
+      # it releases itself, so this checks what it created: one release, of
+      # the root package. Its tag and commit are read from the API by the
+      # check, not from Release Please's outputs, so a tag reaches no step's
+      # environment before it passes: the release must be published,
+      # immutable and the App's, its tag a plain release tag (nothing Slack
+      # mrkdwn reads) that points at the release's commit, and that commit the
+      # merge commit of the release PR Release Please released. The job's
+      # release_created and tag_name outputs come from this step. The check
+      # never prints a rejected tag. Its reads are retried; if they still
+      # fail, Release Please has already taken the pending label off the PR,
+      # so rerunning the normal workflow will not return that release:
+      # dispatch it from the default branch with publish-tag instead.
+      - name: Created release
+        id: created
+        if: ${{ steps.release.outputs.releases_created == 'true' }}
+        env:
+          PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+          RELEASE_PR: ${{ steps.release.outputs.prNumber }}
+          RELEASE_BRANCH: ${{ steps.branch.outputs.name }}
+          RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          LC_ALL: C
+        run: |
+          . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
+          check_created_release
 
       # publish-tag: hand an existing release tag to the build and the caller's
       # publish job. Anyone with contents: write can create or move a tag and
@@ -303,23 +491,25 @@ jobs:
       #   old mutable release edited and republished, so the checks below
       #   bound what gets built;
       # - that commit reachable from the branch Release Please manages in this
-      #   run, which must be a protected branch;
+      #   run, the default branch (the Release branch step), which must be a
+      #   protected branch;
       # - that commit the merge commit of a merged PR into that branch that the
       #   Release Please App opened from its release branch, so a commit from
       #   inside a merged PR's history, or any other reviewed commit, is
       #   refused.
-      # The tag and the branch are caller inputs: each is validated against a
-      # shape that starts with a letter or digit, and reaches gh only inside an
-      # API path. The build checks out the commit checked here. The job summary
+      # The tag is the caller's publish-tag input; the branch is the default
+      # branch from the run's event, which the Release branch step checked the
+      # run's ref against. Each is validated against a shape that starts with
+      # a letter or digit, and reaches gh only inside an API path. The build checks out the commit checked here. The job summary
       # names the tag, the commit, the branch and the release PR; the approval
-      # ping names the tag and the commit.
+      # ping names the tag, the commit and the branch.
       - name: Existing release tag
         id: existing
         if: ${{ inputs.publish-tag != '' }}
         env:
           PUBLISH_TAG: ${{ inputs.publish-tag }}
           RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
-          RELEASE_BRANCH: ${{ inputs.target-branch != '' && inputs.target-branch || github.ref_name }}
+          RELEASE_BRANCH: ${{ steps.branch.outputs.name }}
           RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -373,16 +563,10 @@ jobs:
           # history, or any reviewed commit, is on it too. The commit must be
           # the merge commit of a merged PR into the branch that the Release
           # Please App opened from this repository's
-          # release-please--branches--<branch> head (plain, --components-- or
-          # --groups--, the forms Release Please 17 names).
-          pr=""
-          prefix="release-please--branches--$RELEASE_BRANCH"
-          while read -r number author merge_sha base head_repo head_ref; do
-            if [ "$author" = "$RELEASE_AUTHOR" ] && [ "$merge_sha" = "$sha" ] && [ "$base" = "$RELEASE_BRANCH" ] && [ "$head_repo" = "$GH_REPO" ] \
-                && { [ "$head_ref" = "$prefix" ] || [[ "$head_ref" == "$prefix--components--"* || "$head_ref" == "$prefix--groups--"* ]]; }; then
-              pr="$number"
-            fi
-          done < <(gh api "repos/$GH_REPO/commits/$sha/pulls?per_page=100" --jq '.[] | select(.merged_at != null) | "\(.number) \(.user.login) \(.merge_commit_sha) \(.base.ref) \(.head.repo.full_name // "-") \(.head.ref)"' || true)
+          # release-please--branches--<branch> head (release_pr_of_commit in
+          # .github/scripts/release-pr-provenance.sh).
+          . _meridian_release_checks/.github/scripts/release-pr-provenance.sh
+          pr="$(release_pr_of_commit "$sha")" || true
           if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
             echo "::error::publish-tag '$PUBLISH_TAG' points at $sha, which is not the merge commit of a Release Please PR into $RELEASE_BRANCH"
             exit 1
@@ -396,23 +580,22 @@ jobs:
           echo "Publishing existing release \`$PUBLISH_TAG\` at \`$sha\`, on \`$RELEASE_BRANCH\`, merged in #$pr." >> "$GITHUB_STEP_SUMMARY"
 
       # The commit the build checks out and the ping names: the publish-tag's
-      # commit, or the one Release Please released in this run (its `sha`
-      # output, the release's target_commitish). Not github.sha: a push that
+      # commit, or the one Release Please released in this run (the Created
+      # release step's `sha`, the release's target_commitish). Not github.sha: a push that
       # carries the release PR's merge and later commits, or a dispatch from a
       # branch that has moved on, runs at a later commit, and building it would
       # publish code the tag doesn't contain. GitHub keeps a tag that already
       # exists when a release is created for it, so the step also requires the
       # tag to point at that commit. The commit must also be the run's commit
-      # or an ancestor of it: the publish environment's branch rule checks the
-      # run's branch, and a target-branch override could otherwise release
-      # another branch's code. No continue-on-error: an empty `sha` output
+      # or an ancestor of it, since the publish environment's branch rule
+      # checks the run's branch. No continue-on-error: an empty `sha` output
       # would make the build check out the triggering commit.
       - name: Release commit
         id: commit
         if: ${{ steps.release.outputs.release_created == 'true' || steps.existing.outputs.release_created == 'true' }}
         env:
-          SHA: ${{ steps.existing.outputs.sha || steps.release.outputs.sha }}
-          TAG: ${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}
+          SHA: ${{ steps.existing.outputs.sha || steps.created.outputs.sha }}
+          TAG: ${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_SHA: ${{ github.sha }}
@@ -459,8 +642,9 @@ jobs:
       # one, @-mentioning the approvers, so the publish awaiting approval is
       # noticed (GitHub's own deployment-review notifications are unreliable —
       # e.g. suppressed for the actor who triggered the run). The message names
-      # the commit the build checks out. No-ops if the webhook secret is unset.
-      # A failed or stalled ping must not block the release.
+      # the commit the build checks out and the release branch. No-ops if the
+      # webhook secret is unset. A failed or stalled ping must not block the
+      # release.
       - name: Notify Slack — release awaiting publish approval
         continue-on-error: true
         if: ${{ steps.release.outputs.release_created == 'true' || steps.existing.outputs.release_created == 'true' }}
@@ -469,8 +653,9 @@ jobs:
           APPROVERS: ${{ inputs.approvers }}
           MAP_SHA: ${{ job.workflow_sha }}
           REPO: ${{ github.repository }}
-          TAG: ${{ steps.existing.outputs.tag_name || steps.release.outputs.tag_name }}
+          TAG: ${{ steps.existing.outputs.tag_name || steps.created.outputs.tag_name }}
           SHA: ${{ steps.commit.outputs.sha }}
+          BRANCH: ${{ steps.branch.outputs.name }}
           # This run contains the gated publish job, so deep-link straight to it.
           ACTIONS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -493,7 +678,7 @@ jobs:
               fi
             done
           fi
-          text=":rocket: *${REPO}* ${TAG} release (commit ${SHA:0:12}) — Marketplace publish is *awaiting approval*.${mentions} Review: ${ACTIONS_URL}"
+          text=":rocket: *${REPO}* ${TAG} release (commit ${SHA:0:12} on \`${BRANCH}\`) — Marketplace publish is *awaiting approval*.${mentions} Review: ${ACTIONS_URL}"
           curl -sf --max-time 30 -X POST -H 'Content-type: application/json' \
             --data "$(jq -n --arg t "$text" '{text: $t}')" \
             "$SLACK_APPROVALS_WEBHOOK_URL"

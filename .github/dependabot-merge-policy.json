@@ -1,0 +1,8 @@
+{
+  "allow": {
+    "uv": ["patch", "minor", "major"],
+    "pip": ["patch", "minor", "major"],
+    "npm_and_yarn": ["patch", "minor", "major"]
+  },
+  "always_ask": []
+}

@@ -4,36 +4,40 @@
 For each repository the `meridian-dependabot-merger` GitHub App is installed
 on (or each `--repo`), the job reads the default branch's rules and the
 repository's settings. It skips the repository when the rules require no
-status checks or no approval, when an approval rule neither dismisses stale
-approvals nor requires approval of the last push, when branches must be up to
-date before merging, when it has a merge queue, or when auto-merge or
-squash merging is off. Otherwise it makes sure the `no-auto-merge` label exists, and looks at
+status checks, no approval or no block on non-fast-forward updates, when an
+approval rule neither dismisses stale approvals nor requires approval of the
+last push, when branches must be up to date before merging, when it has a
+merge queue, or when squash merging is off. Otherwise it makes sure the `no-auto-merge` label exists, and looks at
 every open PR that `dependabot[bot]` opened against the default branch. A PR
 is left alone when:
 
   - it closed while the job worked through earlier PRs;
   - it carries the `no-auto-merge` label;
   - anyone but Dependabot pushed to its branch, by the branch's activity
-    record, or its head moved while the job read it;
-  - the App already approved its current head and auto-merge is on;
-  - the policy file (.github/dependabot-merge-policy.yml) does not allow
+    record;
+  - the merge into the default branch would bring in any commit but its
+    head, the one commit the activity record shows a Dependabot push
+    produced, or the head is a merge commit: by GitHub's comparison of the
+    default branch with the head;
+  - its required checks have not all passed yet: a later run looks again;
+  - the policy file (.github/dependabot-merge-policy.json) does not allow
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
-    block of the commit messages, and a package in `always_ask` never
-    merges.
+    block of the head commit's message, and a package in `always_ask` never
+    merges. A block not in the shape Dependabot writes is not read.
 
 Any other PR is approved at its head commit, unless the App already approved
-that commit. If auto-merge is already on (Dependabot rebased a PR the job
-approved, and the rules dismissed that approval), that is all. Otherwise the
-job then merges it (squash, pinned to that commit) when every required check
-has already passed, or turns on auto-merge (pinned to that commit) when not.
-The job never updates a branch and does nothing about a failed check. Two
-refusals of that last write are logged as skips, not errors: a merge refused
-for merge conflicts with the base (Dependabot rebases the PR), and auto-merge refused because the checks passed meanwhile
-(the next run merges the PR).
+that commit, and merged (squash, pinned to that commit). So an eligible PR
+merges on the first run after its checks pass. The job never turns on
+auto-merge, never updates a branch and does nothing about a failed check.
+A merge refused for merge conflicts with the base is logged as a skip, not
+an error: Dependabot rebases the PR, and a later run merges it.
 
 Without `--live` (the default) the job writes nothing: it logs every
 decision and every write it would make. Every write goes through `write()`.
+
+The job runs this script with the runner's own Python while it holds the
+App's token, so it uses the standard library only.
 """
 
 import argparse
@@ -46,12 +50,10 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
 DEPENDABOT = "dependabot[bot]"
 APP_BOT = "meridian-dependabot-merger[bot]"
 OPT_OUT_LABEL = "no-auto-merge"
-POLICY_PATH = Path(__file__).resolve().parents[1] / "dependabot-merge-policy.yml"
+POLICY_PATH = Path(__file__).resolve().parents[1] / "dependabot-merge-policy.json"
 BUMPS = {
     "version-update:semver-patch": "patch",
     "version-update:semver-minor": "minor",
@@ -61,6 +63,13 @@ BUMPS = {
 PASSING = frozenset({"success", "neutral", "skipped"})
 BRANCH_RE = re.compile(r"dependabot/([^/]+)/")
 METADATA_RE = re.compile(r"^---\n(updated-dependencies:\n.*?)^\.\.\.$", re.M | re.S)
+# One line of that block as Dependabot writes it: `- key: value` starts an
+# entry, `  key: value` continues it, and the value is plain or quoted without
+# escapes. Any other line (YAML flow syntax, escapes, comments) is not read.
+METADATA_LINE_RE = re.compile(
+    r"(- |  )([a-z][a-z-]*): "
+    r"(?:([A-Za-z0-9][A-Za-z0-9_.:/@+~-]*(?:\[[A-Za-z0-9_.,-]+\])?)|\"([^\"\\]*)\"|'([^']*)')"
+)
 
 log_lines: list[str] = []
 
@@ -118,7 +127,7 @@ def normalized(name: str) -> str:
 
 
 def load_policy(text: str) -> Policy:
-    data = yaml.safe_load(text)
+    data = json.loads(text)
     if not isinstance(data, dict) or set(data) != {"allow", "always_ask"}:
         raise ValueError("policy: the keys must be allow and always_ask")
     allow, always_ask = data["allow"] or {}, data["always_ask"] or []
@@ -135,11 +144,25 @@ def load_policy(text: str) -> Policy:
     )
 
 
-def updated_dependencies(message: str) -> list[dict] | None:
+def updated_dependencies(message: str) -> list[dict[str, str]] | None:
     """The `updated-dependencies` entries of a Dependabot commit message, or
-    None unless the message has exactly one such block."""
+    None unless the message has exactly one such block, every line of it in
+    the shape Dependabot writes, and every entry names its dependency."""
     blocks = METADATA_RE.findall(message)
-    return yaml.safe_load(blocks[0])["updated-dependencies"] if len(blocks) == 1 else None
+    if len(blocks) != 1:
+        return None
+    entries: list[dict[str, str]] = []
+    for line in blocks[0].splitlines()[1:]:
+        m = METADATA_LINE_RE.fullmatch(line)
+        if not m or (m[1] == "  " and not entries):
+            return None
+        if m[1] == "- ":
+            entries.append({})
+        key, value = m[2], next(v for v in m.groups()[2:] if v is not None)
+        if key in entries[-1]:
+            return None
+        entries[-1][key] = value
+    return entries if entries and all("dependency-name" in e for e in entries) else None
 
 
 def pushed_only_by_dependabot(activity: list[dict], sha: str) -> bool:
@@ -168,34 +191,36 @@ def approved_at(reviews: list[dict], sha: str) -> bool:
     )
 
 
-def skip_reason(
-    pr: dict, commits: list[dict], activity: list[dict], reviews: list[dict], policy: Policy
-) -> str | None:
-    """Why the job leaves this PR alone, or None when it acts on it."""
+def skip_reason(pr: dict, compare: dict, activity: list[dict], policy: Policy) -> str | None:
+    """Why the job leaves this PR alone, or None when it acts on it. `compare`
+    is GitHub's comparison of the default branch with the PR's head."""
     sha = pr["head"]["sha"]
     if OPT_OUT_LABEL in (label["name"] for label in pr["labels"]):
         return f"labeled {OPT_OUT_LABEL}"
     if not pushed_only_by_dependabot(activity, sha):
         pushers = sorted({(a.get("actor") or {}).get("login") or "unknown" for a in activity})
         return f"branch not pushed only by Dependabot (pushed by: {', '.join(pushers) or 'nobody'})"
-    if not commits or commits[-1]["sha"] != sha:
-        return "head moved while the job read it"
-    # Without auto-merge on, an approved PR gets the merge or auto-merge step
-    # again: that step may have failed on the run that approved it.
-    if pr["auto_merge"] and approved_at(reviews, sha):
-        return "already approved at this head, auto-merge on"
+    # A squash merge into the default branch brings in every commit the head
+    # has that the branch lacks. Only the head is shown to be Dependabot's, by
+    # the push that produced it: an earlier commit has only its message, which
+    # any committer can write. One commit ahead with one parent means the head
+    # sits directly on the default branch, which only moves forward, so a
+    # default branch that moved on since still qualifies.
+    ahead = compare["commits"]
+    if compare["ahead_by"] != 1 or [c["sha"] for c in ahead] != [sha]:
+        return (
+            f"the merge would bring in {compare['ahead_by']} commits, "
+            "not only Dependabot's head commit"
+        )
+    if len(ahead[0]["parents"]) != 1:
+        return "the head commit is a merge commit"
     branch = BRANCH_RE.match(pr["head"]["ref"])
     if not branch:
         return f"no dependency type in branch {pr['head']['ref']}"
-    blocks = [updated_dependencies(c["commit"]["message"]) for c in commits]
-    if None in blocks:
-        return "a commit has no updated-dependencies block"
-    reasons = [
-        reason
-        for block in blocks
-        for dep in block
-        if (reason := dependency_reason(dep, branch.group(1), policy))
-    ]
+    deps = updated_dependencies(ahead[0]["commit"]["message"])
+    if deps is None:
+        return "the head commit has no readable updated-dependencies block"
+    reasons = [reason for dep in deps if (reason := dependency_reason(dep, branch.group(1), policy))]
     return "; ".join(reasons) or None
 
 
@@ -249,17 +274,17 @@ def approve(repo: str, n: int, sha: str, live: bool) -> None:
     )
 
 
-def write_or_skip(live: bool, repo: str, n: int, error: str, reason: str, description: str, *args: str) -> None:
-    """write(), except that GitHub refusing it with exactly `error` as gh's
-    whole error output logs the PR as skipped, for `reason`, instead of
-    failing the run: the PR or its base changed after the job read it, and a
-    later run sees the change."""
-    try:
-        write(live, description, *args)
-    except GhError as e:
-        if e.stderr != error:
-            raise
-        log(f"{repo}#{n} skip: {reason}")
+def commit_checks(repo: str, sha: str) -> tuple[list[dict], list[dict]]:
+    """The check runs and commit statuses reported on one commit."""
+    runs = [
+        r
+        for page in gh_pages(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
+        for r in page["check_runs"]
+    ]
+    statuses = [
+        s for page in gh_pages(f"repos/{repo}/commits/{sha}/status?per_page=100") for s in page["statuses"]
+    ]
+    return runs, statuses
 
 
 def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bool) -> None:
@@ -273,7 +298,7 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         log(f"{repo}#{n} skip: base changed to {pr['base']['ref']}")
         return
     sha = pr["head"]["sha"]
-    commits = [c for page in gh_pages(f"repos/{repo}/pulls/{n}/commits?per_page=100") for c in page]
+    compare = gh_json("api", f"repos/{repo}/compare/{urllib.parse.quote(branch)}...{sha}?per_page=2")
     reviews = [r for page in gh_pages(f"repos/{repo}/pulls/{n}/reviews?per_page=100") for r in page]
     ref = urllib.parse.quote(f"refs/heads/{pr['head']['ref']}", safe="/")
     activity = [
@@ -281,54 +306,35 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         for page in gh_pages(f"repos/{repo}/activity?ref={ref}&per_page=100")
         for a in page
     ]
-    reason = skip_reason(pr, commits, activity, reviews, policy)
+    reason = skip_reason(pr, compare, activity, policy)
     if reason:
         log(f"{repo}#{n} skip: {reason}")
         return
-    if pr["auto_merge"]:
-        log(f"{repo}#{n} act: auto-merge already on, approval only")
-        approve(repo, n, sha, live)
+    # Approve and merge only once the checks pass; a later hourly run looks at
+    # a PR still waiting.
+    runs, statuses = commit_checks(repo, sha)
+    if not checks_passed(required, runs, statuses):
+        log(f"{repo}#{n} skip: required checks not all passed yet")
         return
-    runs = [
-        r
-        for page in gh_pages(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
-        for r in page["check_runs"]
-    ]
-    statuses = [
-        s for page in gh_pages(f"repos/{repo}/commits/{sha}/status?per_page=100") for s in page["statuses"]
-    ]
-    passed = checks_passed(required, runs, statuses)
+    # An approved PR gets the merge again: it may have failed on the run that
+    # approved it.
     approved = approved_at(reviews, sha)
-    log(
-        f"{repo}#{n} act: required checks {'passed' if passed else 'not all passed yet'}"
-        + (", already approved" if approved else "")
-    )
+    log(f"{repo}#{n} act: required checks passed" + (", already approved" if approved else ""))
     if not approved:
         approve(repo, n, sha, live)
-    if passed:
-        write_or_skip(
+    try:
+        write(
             live,
-            repo,
-            n,
-            "gh: Pull Request has merge conflicts (HTTP 405)",
-            "merge conflicts with the base; waits for Dependabot to rebase",
             f"squash-merge {repo}#{n} at {sha[:10]}",
             "api", "-X", "PUT", f"repos/{repo}/pulls/{n}/merge",
             "-f", f"sha={sha}", "-f", "merge_method=squash",
         )
-    else:
-        write_or_skip(
-            live,
-            repo,
-            n,
-            "gh: Pull request Pull request is in clean status",
-            "checks passed since they were read; the next run merges it",
-            f"enable auto-merge (squash) on {repo}#{n} at {sha[:10]}",
-            "api", "graphql",
-            "-f", "query=mutation($pr:ID!,$sha:GitObjectID!){enablePullRequestAutoMerge("
-            "input:{pullRequestId:$pr,mergeMethod:SQUASH,expectedHeadOid:$sha}){clientMutationId}}",
-            "-f", f"pr={pr['node_id']}", "-f", f"sha={sha}",
-        )
+    except GhError as e:
+        # gh's whole error output, as the live runs logged it; any other
+        # refusal, including one that contains this text, fails the run.
+        if e.stderr != "gh: Pull Request has merge conflicts (HTTP 405)":
+            raise
+        log(f"{repo}#{n} skip: merge conflicts with the base; waits for Dependabot to rebase")
 
 
 def repo_skip_reason(info: dict, rules: list[dict], required) -> str | None:
@@ -345,6 +351,10 @@ def repo_skip_reason(info: dict, rules: list[dict], required) -> str | None:
         return "branches must be up to date before merging"
     if any(r["type"] == "merge_queue" for r in rules):
         return "merge queue"
+    # A Dependabot commit judged to sit on the default branch stays on it only
+    # while the branch moves forward.
+    if not any(r["type"] == "non_fast_forward" for r in rules):
+        return f"no rule blocks non-fast-forward updates to {info['default_branch']}"
     # Otherwise the App's approval would still count after someone else pushed.
     # An approval required by classic branch protection is not in the rules,
     # so a repository needs its approval rule in a ruleset.
@@ -353,9 +363,7 @@ def repo_skip_reason(info: dict, rules: list[dict], required) -> str | None:
         return "no ruleset requires an approval"
     if not all(p["dismiss_stale_reviews_on_push"] or p["require_last_push_approval"] for p in approval_rules):
         return "an approval rule neither dismisses stale approvals nor requires approval of the last push"
-    # Otherwise an approved PR could never merge, and later runs leave it alone.
-    if info.get("allow_auto_merge") is False:
-        return "Allow auto-merge is off"
+    # Otherwise an approved PR could never merge.
     if info.get("allow_squash_merge") is False or any(
         "squash" not in p.get("allowed_merge_methods", ["squash"]) for p in pr_rules
     ):
@@ -373,8 +381,8 @@ def handle_repo(repo: str, policy: Policy, live: bool) -> bool:
     if reason:
         log(f"{repo} skip: {reason}")
         return True
-    if "allow_auto_merge" not in info or "allow_squash_merge" not in info:
-        log(f"{repo}: this token cannot read Allow auto-merge or squash merging; not checked")
+    if "allow_squash_merge" not in info:
+        log(f"{repo}: this token cannot read whether squash merging is allowed; not checked")
     ensure_label(repo, live)
     prs = [
         pr

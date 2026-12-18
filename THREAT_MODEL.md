@@ -49,7 +49,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   from inspect_ai's uv.lock at the tested commit, and the inspect_swe
   nightly installs its dev closure from inspect_swe's uv.lock; either way the
   closure is code this repository does not review, and these jobs execute
-  it. Their job token is
+  it. The inspect_ai suites also run the two Docker images that inspect_ai
+  pins by digest for its litellm-proxy tests, and those tests pass the
+  provider keys to the LiteLLM container. Their job token is
   declared read-only in the workflow (`permissions: contents: read`, with
   `actions: read` only on the jobs that read this repository's run data),
   so its reach does not depend on the repository's default token setting;
@@ -105,17 +107,64 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   workflow_dispatch rebuild and publish an existing release tag; it is
   validated as a tag shape, must name an immutable, published release the
   Release Please App created at the tag's current commit, that commit must be
-  the merge commit of a Release Please PR into the run's release branch,
-  which must be protected, and it goes through the same environment
-  approval. Immutability stops later edits to a release published while the
-  setting is on, and the author check a release made by hand. Neither stops
+  the merge commit of a Release Please PR into the default branch, which
+  must be protected, and it goes through the same environment approval. The
+  run's ref is chosen by whoever starts the run, so every run, with or
+  without `publish-tag`, fails before Release Please runs unless its full
+  ref is the default branch recorded in the triggering event
+  (`refs/heads/<default>`, so a tag of the same name is refused). A rerun
+  keeps that recorded default, so after the repository changes its default
+  branch, a rerun of an earlier run still checks against the old one.
+  Someone who can push workflow files to another branch could still call an older
+  pin of this workflow from it; the caller's publish environment, whose
+  deployment branch policy allows only the default branch, is what stops
+  that branch from publishing. Immutability stops later edits to a release
+  published while the setting is on, and the author check a release made by
+  hand. Neither stops
   a release made by a workflow that reads the App key, which is an org
   secret, or a release published before the setting, edited and published
   again. The merge-commit check is the bound for all of these: the commit
   must be the merge of a PR the App opened from its release branch, so it
   was the branch's head when a Release Please PR merged. That PR was reviewed only
   as far as the branch's rules require review: `main` in inspect_vscode
-  requires an approval, and a hotfix branch may not.
+  requires an approval.
+- **A merged PR's `autorelease: pending` label is not provenance.**
+  Release Please considers up to 200 merged PRs into the target branch, most
+  recently updated first. It selects pending PRs it can parse without
+  checking the author or head repository, and reads release metadata from
+  the selected PR's title and body. The workflow reads every PR in the
+  repository, oldest first, for pending merges into the target branch, and
+  counts each PR once. Before Release Please runs, both release
+  workflows, with or without `publish-tag`, fail the job unless the release
+  config holds one root package and the default label, the target branch's
+  name holds neither `--components--` nor `--groups--`, and at most one PR
+  is pending, one the Release Please App opened into the target branch from
+  this repository's `release-please--branches--<branch>` branch (the check
+  `publish-tag` uses for its commit). The pinned Release Please action has no input that names
+  the pull requests to release. When Release Please succeeds and reports a release, the
+  workflow checks it before passing it on: it is handed on only when it is the run's one release, of
+  the root package, published, immutable and the App's, its tag is a plain
+  release tag that points at the release's commit (GitHub keeps a tag that
+  already exists) and whose URL the release has, and that commit is the merge commit of the release PR
+  Release Please names, which must be such a pull request. If the action or
+  the check fails, the workflow withholds `release_created`, `tag_name`, the
+  Python workflow's `html_url` and `body` (read with the checked release),
+  and the approval ping. A read
+  that still fails after the check's retries withholds them too, and
+  rerunning the normal workflow will not return that release. For Python
+  jobs that depend on these outputs, a maintainer publishes that version by
+  hand; a separate workflow that publishes on the release event has its own
+  run to check first. For VS Code, dispatch the release workflow from the
+  default branch with `publish-tag`. The existing-tag check described above
+  validates the supplied tag and requires a qualifying release PR for its
+  commit. On a normal run, the created-release check verifies the specific
+  PR Release Please reports. It reads the tag from the API before passing it
+  to later steps and never prints a rejected tag. Release Please's messages
+  and step debug logs are outside that guarantee. The outputs gate only the callers' jobs that
+  read them: a caller workflow that publishes on the `release` event rather
+  than from these outputs is outside that gate until it moves to them. The
+  release PR was reviewed only as far as the target branch's rules require
+  review.
 - **A built docs site is repo output.** In `publish-docs.yml` the `build`
   job runs the calling repo's code at the release tag (its install, Quarto's
   pre- and post-render scripts, any executed cells), and the `deploy` job
@@ -129,15 +178,48 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   checks.** The Dependabot merge job (`dependabot-merge.yml`) acts on every
   repository the GitHub App `meridian-dependabot-merger` is installed on.
   It trusts that App and accounts with write access. It reads a PR's
-  author, branch name, commit messages, push record and checks, and trusts
-  nothing else in the PR's content. Its rules are in
+  author, branch name, push record and checks, GitHub's comparison of the
+  default branch with the head, and the head commit's message, and trusts
+  nothing else in the PR's content. Its approval is the one a writer lacks
+  to merge alone, so a writer retargeting a Dependabot PR onto the default
+  branch from a branch with other commits is within what it defends.
+  Rewinding the default branch is not: the job serves only repos that block
+  non-fast-forward updates to it, so that needs an actor on that rule's
+  bypass list, which enrolling a repo assumes names only actors who can
+  bypass the approval rule too (decision: Ransom, 2026-12-11). Its
+  rules are in
   [`design/dependabot-merge.md`](design/dependabot-merge.md).
+- **The inspect_ai fork sync's key is as safe as `main` here.** The
+  sync job (`inspect-ai-fork-sync.yml`) holds the key of the GitHub App
+  `meridian-inspect-sync`, which is installed only on the fork
+  meridianlabs-ai/inspect_ai. After the fork's cutover, the App is the
+  only bypass actor of the fork's "Sync branch updates" ruleset, which
+  blocks updates to `main`, and "Sync branch integrity", which blocks
+  deletion and force-push, has no bypass actors, so GitHub refuses a
+  non-fast-forward update even from the App. Until then the fork's admins
+  can bypass both. Its token has
+  Contents and Workflows write on the fork. The key is a secret of the `inspect-ai-fork-sync` environment,
+  which only `main` here may use, so anyone who can change `main` here can
+  run code with it. So can anyone who can change the environment's
+  settings: a repository admin can widen its deployment-branch policy. Moving the job here takes the key out of reach of the
+  upstream workflows the fork merged and of the fork's admins only once the
+  fork's `upstream-sync` environment is deleted and the App key it holds is
+  revoked; until then the fork's old key still works. Deleting the key
+  stops new tokens only: an installation token the old workflow minted
+  before then can still act as the App until it is revoked or expires,
+  one hour after minting. The move is only as
+  strong as the rules on `main` here and the control of who administers
+  this repository. The job trusts
+  upstream's `main` (see "Upstream `main` is trusted"): whatever commit it
+  fetches becomes the fork's `main`, as long as that is a fast-forward.
 - **The Claude GitHub App is trusted nowhere, and a job that runs untrusted
-  code never holds `id-token: write`.** The App is installed on the
-  repositories Claude Security scans and is not suspended between scans
-  (decision: Ransom, 2026-12-01). While it is installed, any job there with
-  `id-token: write` can exchange its OIDC token at Anthropic's endpoint for
-  an installation token with Contents, Pull requests and Workflows write.
+  code never holds `id-token: write`.** The App is installed only on the
+  repositories Claude Security scans, because its hosted scanner needs the
+  App to read a repository (decision: Ransom, 2026-10-05), and it is not
+  suspended between scans (decision: Ransom, 2026-12-01). While it is
+  installed, any job there with `id-token: write` can exchange its OIDC
+  token at Anthropic's endpoint for an installation token with Contents,
+  Pull requests and Workflows write.
   GitHub cannot limit the audiences a job requests, and the exchange checks
   only that the actor has write access. The scanner only reads, so any
   push, comment, label, review or PR by `claude[bot]` is unexpected.
@@ -212,9 +294,42 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   restores and saves no Actions cache. Only the `deploy` job holds
   `pages: write` and `id-token: write`, and it runs no step but
   `actions/deploy-pages`.
+- The release workflows' "Rename the breaking changes heading" step writes
+  with the Release Please App's token only to an open release PR that the
+  App opened from the calling repository's release branch, and only when the
+  branch's activity record shows that the head and every commit the PR adds
+  over the target came from the App's own pushes, back to its last force
+  push or creation of the branch. Commit authors and signatures are not
+  used: they do not show who pushed. The commit is made only if the branch
+  is still at the checked head. The step does not check the PR or the
+  target again between that check and its writes, because GitHub offers no
+  condition on either for a write: a PR closed, retargeted or edited, or a
+  target moved, in those seconds still gets the rename. The step never
+  edits a PR opened by another account. It can
+  retry an App-opened PR once GitHub shows the required activity
+  (`tests/test_release_notes_heading.py`).
 - The release-note converter escapes Slack control syntax and emits only
-  `http(s)` links; callers must supply a trusted release URL for the
+  `http(s)` links, and the notes go to Slack with automatic parsing off
+  (`verbatim`), so plain words are shown as written and a bare URL is not
+  made a link; callers must supply a trusted release URL for the
   separate full-release link, which is not converted.
+- The reusable release workflows (`release-please-python.yml`,
+  `release-please-vscode.yml`) fail before Release Please runs unless the
+  release config holds one root package and the default label and at most
+  one merged pull request into the target branch is labelled
+  `autorelease: pending`, opened by the Release Please App from this
+  repository's release branch. They output `release_created` and `tag_name` for a release Release
+  Please creates only when it is the run's one release, of the root package,
+  published, immutable and the App's, its tag is a plain
+  release tag (an optional component prefix that starts with a letter and
+  holds no period, an optional `v` and `X.Y.Z`, in letters, digits, periods
+  and hyphens only) that points at the release's commit, and that commit is
+  the merge commit of the release PR Release Please names, which must be
+  such a pull request. The Python workflow's `html_url` and `body` are empty
+  otherwise, its approval ping names only that checked tag, and the check
+  never prints a rejected tag.
+  A caller that publishes on the `release` event rather than from these
+  outputs is not covered by the second check.
 - The VS Code release workflow's `build` job, which runs the calling repo's
   code and its dependencies and produces the `.vsix` the `publish` job
   ships, holds only the read-only job token, persists no credential into
@@ -266,25 +381,52 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   (`tests/test_dependabot_merge.py`; the environment's branch policy is a
   repository setting).
 - The Dependabot merge job approves and merges only what the policy in
-  `.github/dependabot-merge-policy.yml` allows, pinned to the head commit
-  it checked. It merges only once the repository's required checks pass,
-  itself or through auto-merge (`tests/test_dependabot_merge.py`).
+  `.github/dependabot-merge-policy.json` allows, pinned to the head commit
+  it checked. It approves and merges only once the repository's required
+  checks have passed, and never turns on auto-merge
+  (`tests/test_dependabot_merge.py`).
+- The Dependabot merge job acts only on a PR that targets the default
+  branch and whose merge into it brings in only Dependabot's commit: the
+  head, produced by Dependabot's push, one commit ahead of the default
+  branch with one parent (`tests/test_dependabot_merge.py`). A retargeted
+  PR is judged by the same rule. It serves only repos that block
+  non-fast-forward updates to the default branch, so that commit's parent
+  stays on it. GitHub's approve call pins the head, not the base: a person
+  who retargets the PR onto another protected branch in the seconds between
+  the job's read and its approval could have that approval count there,
+  bringing default-branch commits, which are trusted, into that branch.
+- The Dependabot merge job, which holds the `meridian-dependabot-merger` App
+  key and token, runs only first-party code: `actions/checkout`,
+  `actions/create-github-app-token`, and its script on the runner's Python
+  with the standard library, with no site packages or startup hooks
+  (`python3 -I -S`). No setup action, package install or cache
+  (`tests/test_dependabot_merge.py`). This supersedes the exception that let
+  it install and run PyYAML and the setup actions after its move from
+  `meridianlabs-ai/agents` (decision: Eric, 2026-12-09; superseded:
+  Ransom, 2026-12-11).
+- The inspect_ai fork sync's App key is a secret of the
+  `inspect-ai-fork-sync` environment, which only `main` may use, and the
+  sync job refuses to start in any other repository or on any other ref.
+  That job runs only first-party code: `actions/create-github-app-token`
+  and git in plain shell, with no checkout, setup action, package install
+  or cache. The token is minted for the fork alone with Contents and
+  Workflows write, and git reads it only through a step-scoped credential
+  helper keyed to the server URL. The mint action tries to revoke the
+  token when the job ends; if that fails, it stays valid until it expires,
+  one hour after minting. The job only fast-forwards the fork's
+  `main` to the commit it fetched from upstream's `main`: the push is never
+  forced and nothing is merged, so a fork `main` with a commit upstream
+  lacks fails the run. Its Slack report runs in a separate job without the
+  key (`tests/test_inspect_ai_fork_sync.py`; the environment's branch
+  policy is a repository setting).
 
 ## By design, not a finding
 
 - The merge job's App has no Workflows permission, so it cannot merge a
   change under `.github/workflows/`, and the policy leaves out GitHub
   Actions updates.
-- The App is never installed on this repository: the job would then merge
-  bumps of the code it runs with its own token.
-- The Dependabot merge job (`dependabot-merge.yml`) installs and runs
-  third-party code in the job that holds the `meridian-dependabot-merger`
-  App key: PyYAML from `uv.lock`, and the `actions/setup-python` and
-  `astral-sh/setup-uv` actions. This is a deliberate exception to the rule
-  in `AGENTS.md` that keeps write credentials out of a job that runs
-  third-party code. The job is a straight move from
-  `meridianlabs-ai/agents`, where it ran the same way until agents#236
-  (decision: Eric, 2026-12-09).
+- The App is never installed on this repository: its token could then
+  change the job's own code.
 
 ## Adding or changing a workflow here
 
