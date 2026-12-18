@@ -8,14 +8,17 @@ There are two paths:
   [`meridianlabs-ai/actions`](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml) may open PRs directly. This repository
   can add accounts in `.github/qualified.yml`.
 
-- **Everyone else**: start from an issue a maintainer has labeled `accepted`
+- **Everyone else**: Start from an open issue a maintainer has labeled `accepted`
   before writing code, and reference it from your PR (`Fixes #NNN`).
   `good first issue` counts as `accepted`. This
   applies regardless of your contribution history here, and regardless of
   who filed the issue — what matters is that a maintainer has accepted it.
   Link an open, accepted issue in this repository or in another repository
   the project explicitly allows. PRs that aren't linked to one are
-  closed automatically, with a comment explaining the way forward. Once a
+  closed automatically, with a comment explaining the way forward. The gate
+  counts open issues and issues closed since the PR opened. It ignores
+  issues closed before the PR opened, including their `deferred` and
+  `maintainer-only` labels. Once a
   linked issue is accepted and none is deferred or maintainer-only, comment
   on the PR asking a maintainer to reopen it. The gate will check it again.
   **Exception:** trivial documentation fixes (typos, broken links — docs

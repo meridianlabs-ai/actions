@@ -189,9 +189,13 @@ def is_team(permission: dict) -> bool:
     role itself), `permission` (the base level, which reports triage as read
     and maintain as write) and `user.permissions` (one flag per level, which
     GitHub's documented example leaves out and which is what tells for a
-    custom role). An answer that names no qualifying level and is not a plain
-    read or none settles nothing: SystemExit, so that an unexpected answer is
-    never a reason to close. A lookup that fails raises in fetch_ctx.
+    custom role). The author is not team only when the answer says so
+    outright: the base level is read or none, and either the role is the
+    standard read or none, or the triage flag is present and false. A custom
+    role can inherit triage and still report a base of read, so without that
+    flag it is unsettled. Anything unsettled is a SystemExit, so that an
+    unexpected answer is never a reason to close. A lookup that fails raises
+    in fetch_ctx.
     """
     held = (permission.get("user") or {}).get("permissions") or {}
     if (
@@ -200,7 +204,10 @@ def is_team(permission: dict) -> bool:
         or any(held.get(name) is True for name in TEAM_PERMISSIONS)
     ):
         return True
-    if permission.get("permission") in ("read", "none"):
+    plain = ("read", "none")
+    if permission.get("permission") in plain and (
+        permission.get("role_name") in plain or held.get("triage") is False
+    ):
         return False
     raise SystemExit(f"permission lookup settled nothing: {permission!r}")
 

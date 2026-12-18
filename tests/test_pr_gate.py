@@ -586,6 +586,16 @@ def test_close_comment_names_the_other_repositories_whose_issues_count(monkeypat
     assert "`Fixes owner/repo#NNN`" in human
 
 
+def test_policy_says_which_closed_issues_still_count():
+    text = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
+    assert (
+        "The gate counts open issues and issues closed since the PR opened. It "
+        "ignores issues closed before the PR opened, including their `deferred` "
+        "and `maintainer-only` labels."
+    ) in text
+    assert "Start from an open issue" in text
+
+
 def test_policy_says_an_issue_elsewhere_can_count():
     sentence = (
         "Link an open, accepted issue in this repository or in another "
@@ -645,6 +655,7 @@ def test_pr_created_at_policy_start_is_not_grandfathered():
 # --- fetch layer: linked issues carry their repository ---
 
 
+BOTH_MODES = pytest.mark.parametrize("dry_run", ["true", "false"])
 LEGACY = {"none": "none", "read": "read", "triage": "read", "write": "write"}
 LEGACY |= {"maintain": "write", "admin": "admin"}
 
@@ -708,6 +719,17 @@ def test_a_custom_role_counts_by_what_it_grants():
     assert pr_gate.is_team(answer) is False
 
 
+def custom_role_without(what):
+    """A custom role that may inherit triage: GitHub reports its base as read."""
+    answer = permission("triage")
+    answer["role_name"] = "release-helper"
+    if what == "flags":
+        del answer["user"]["permissions"]
+    else:
+        del answer["user"]["permissions"]["triage"]
+    return answer
+
+
 @pytest.mark.parametrize(
     "answer",
     [
@@ -715,6 +737,18 @@ def test_a_custom_role_counts_by_what_it_grants():
         {"user": None},
         {"permission": None, "user": {"permissions": None}},
         {"permission": "something-new", "role_name": "something-new"},
+        custom_role_without("flags"),
+        custom_role_without("triage flag"),
+        {"permission": "read"},  # neither a role nor the flags
+    ],
+    ids=[
+        "empty",
+        "no-user",
+        "nulls",
+        "unknown",
+        "custom-no-flags",
+        "custom-no-triage",
+        "bare-read",
     ],
 )
 def test_an_answer_that_settles_nothing_stops_the_run(answer):
@@ -775,6 +809,28 @@ def test_live_pr_by_another_account_stops_the_run(monkeypatch):
     monkeypatch.setattr(pr_gate, "gh", fake.gh)
     gate_env(monkeypatch, make_ctx(), "opened", "false")
     with pytest.raises(SystemExit, match="account"):
+        pr_gate.main()
+    assert fake.calls == []
+
+
+@BOTH_MODES
+@pytest.mark.parametrize("what", ["flags", "triage flag"])
+def test_a_custom_role_that_may_hold_triage_stops_the_run_without_a_write(
+    monkeypatch, dry_run, what
+):
+    fake = FakeGitHub(make_ctx(), [])
+
+    def gh_json(*args):
+        if args[0].endswith("/permission"):
+            return custom_role_without(what)
+        return (
+            fake.gh_json(*args) if args[0].endswith("/pulls/42") else no_issues(*args)
+        )
+
+    monkeypatch.setattr(pr_gate, "gh_json", gh_json)
+    monkeypatch.setattr(pr_gate, "gh", fake.gh)
+    gate_env(monkeypatch, make_ctx(), "opened", dry_run)
+    with pytest.raises(SystemExit, match="permission"):
         pr_gate.main()
     assert fake.calls == []
 
@@ -1264,9 +1320,6 @@ def test_pass_verdict_does_not_close(monkeypatch):
     assert fake.posted_comments == []
     assert not fake.closed
     assert fake.labels_added == []
-
-
-BOTH_MODES = pytest.mark.parametrize("dry_run", ["true", "false"])
 
 
 @BOTH_MODES
