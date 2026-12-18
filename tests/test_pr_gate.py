@@ -1747,7 +1747,37 @@ def test_an_incomplete_recheck_stops_before_the_close(monkeypatch):
     gate_env(monkeypatch, make_ctx(), "opened", "false")
     with pytest.raises(SystemExit):
         pr_gate.main()
+    # the comment went out before the lookup failed, and it stays
+    assert len(fake.posted_comments) == 1
     assert not fake.closed
+    assert not [c for c in fake.calls if "PATCH" in c]
+
+
+def test_a_failed_lookup_is_not_said_to_leave_nothing_written():
+    # A lookup can fail after the comment is posted: the promise is no
+    # further writes, and the comment stays on the open PR.
+    texts = {
+        name: " ".join((REPO / name).read_text().split())
+        for name in (
+            "THREAT_MODEL.md",
+            "pr-gate/pr_gate.py",
+            "design/contribution-gate.md",
+        )
+    }
+    threat = texts["THREAT_MODEL.md"]
+    assert (
+        "If a permission lookup fails, the job stops without further writes. "
+        "A comment already posted remains on the open PR." in threat
+    )
+    assert "a lookup that fails ends the job with nothing written" not in threat
+    script = texts["pr-gate/pr_gate.py"]
+    assert "nothing written" not in script
+    assert script.count("without further writes") >= 3
+    design = texts["design/contribution-gate.md"]
+    assert "and nothing is written" not in design
+    assert "the run stops with nothing written" not in design
+    assert 'Every "stop with nothing written"' not in design
+    assert "It writes nothing more if the verdict is no longer the same" in design
 
 
 def test_an_unchanged_pr_is_read_again_just_before_it_is_closed(monkeypatch):

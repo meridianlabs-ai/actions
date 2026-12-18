@@ -169,8 +169,8 @@ def parse_qualified(text: str) -> set[int]:
     lines and whole-line comments, the file is the line `users:` followed
     by `  - <digits>` lines and nothing else: two spaces, no leading zero,
     and no tab anywhere in the file. Lines end in a newline, with or without
-    a carriage return before it. Any other line raises ValueError, so the run stops with
-    nothing written. A line skipped in silence would be a person closed in
+    a carriage return before it. Any other line raises ValueError, so the run stops
+    without further writes. A line skipped in silence would be a person closed in
     silence, and a line read more loosely than YAML reads it would be an
     account qualified that the file does not list.
     """
@@ -453,7 +453,7 @@ def local_qualified(repo: str) -> str | None:
     made, so an author a maintainer added while the run was queued would
     still be closed; it would also put a working copy in a
     pull_request_target job, which this needs none of. If the answer is
-    anything but the file or "not found", the run stops with nothing written.
+    anything but the file or "not found", the run stops without further writes.
     """
     result = subprocess.run(
         [
@@ -497,7 +497,7 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     # bot) qualifies this way, by account id, and no other bot is exempt.
     author_is_team = False
     if author_id not in qualified_users:
-        # Fails closed: an error here raises and the run ends with nothing written.
+        # Fails closed: an error here raises and the run ends without further writes.
         permission = gh_json(f"repos/{repo}/collaborators/{author}/permission")
         if (permission.get("user") or {}).get("id") != author_id:
             # A login can pass to another account after a rename.

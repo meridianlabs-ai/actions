@@ -132,7 +132,7 @@ What differs from inspect_ai's copy:
   permission or the per-level flags, whichever it carries, and one that
   names no qualifying level and is not a plain read or none stops the run.
   The lookup fails closed: if it errors, the job fails
-  and nothing is written. The organization's base permission is none, so a
+  without further writes; a comment already posted stays on the open PR. The organization's base permission is none, so a
   member with no access to a repository is not team there; they are on the
   shared list or get the `qualified` label. The lookup uses the author's
   login as it is now, not the one in the event, and stops the run if the
@@ -159,7 +159,7 @@ What differs from inspect_ai's copy:
 - **The gate decides again before every write**, in both modes, including
   between its comment and the close. It fetches the linked issues and their
   labels afresh, in the repository and in any named one, and reads the PR
-  again. It writes nothing if the verdict is no longer the same (a
+  again. It writes nothing more if the verdict is no longer the same (a
   maintainer accepted the issue meanwhile, which starts no run of its own),
   if the recheck is incomplete, or if the PR was closed, made a draft,
   pushed to, edited, retargeted or endorsed, or no longer targets the
@@ -231,7 +231,7 @@ file through the API, from the default branch as it is at that moment, on
 every decision, including the one before each write. A checkout would hold
 the file as it was when the event was made, so an author a maintainer added
 while the run was queued would still be closed. If the file cannot be read
-(anything but the file or "not found"), the run stops with nothing written.
+(anything but the file or "not found"), the run stops without further writes.
 The daily check reads it the same way. The shared list stays pinned. Starting from
 the whole inspect_ai list, not only the people who have contributed to each
 repository, is deliberate: the first weeks should not close a real
@@ -449,7 +449,7 @@ checks:
   takes effect at the PR's next push, edit or reopen. The dry-run label is
   not taken off when a PR later passes, so the labelled PRs are read
   against their current state at the end of the trial.
-- **A run that keeps failing.** Every "stop with nothing written" leaves the
+- **A run that keeps failing.** Every stop on a failed read leaves the
   PR open with a red job. A maintainer sees it; the gate does not retry.
 - **Re-running an old run.** It uses the workflow file, pin and settings of
   the day it first ran.

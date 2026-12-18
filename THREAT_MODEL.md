@@ -219,7 +219,8 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   the changed files' names and line counts, labels, the author's permission,
   and the linked issues' state, labels and repositories. Whether the author is team comes from a lookup of what the
   account holds on the repository now, never from the event's author
-  association, and a lookup that fails ends the job with nothing written.
+  association. If a permission lookup fails, the job stops without further
+  writes. A comment already posted remains on the open PR.
   The pull request's title and body never reach a shell, and
   the author, number and dates arrive through `env:`. A label counts only
   from the caller's own repository or one the caller names in
