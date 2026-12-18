@@ -90,7 +90,20 @@ keeps that push from finding the scout PR unlinked. Both PRs link the same
 issue; the ts-mono one writes `Fixes meridianlabs-ai/inspect_scout#882`,
 which counts because ts-mono names inspect_scout in `accepted-issue-repos`.
 The close comment in a repository with named repositories lists them and
-shows that form. `good first issue` counts
+shows that form.
+
+That covers a pair opened before either merges. ts-mono's submodule guide
+also describes the other order, which inspect_scout#478 followed: merge the
+ts-mono PR, then open the parent PR that pins it. By then the issue is
+closed, and it was closed before the parent PR existed, so it grants
+nothing. Two ways through, both stated in the rollout PRs' repository text:
+
+- open and link both PRs before the first one merges; or
+- ask a maintainer to label the later PR `qualified` while it is still a
+  draft. This is also the way when the only issue lives in ts-mono, whose
+  labels the parent repository does not count.
+
+`good first issue` counts
 as `accepted`, as in inspect_ai, both for the repository's own issues and
 for those of a repository named in `accepted-issue-repos`: it is a label a
 maintainer applies to invite a fix, and the shared text says so. Qualified
@@ -189,7 +202,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      issues: write
+      issues: read        # the gate never writes to an issue
     steps:
       - uses: meridianlabs-ai/actions/pr-gate@<full commit SHA> # main
         with:
@@ -261,7 +274,7 @@ have closed. After a week, the labeled PRs are read: a real contributor
 among them is added to a qualified list. A second PR then sets
 `dry-run: "false"`.
 
-Four conditions on those PRs:
+Five conditions on those PRs:
 
 - **The gate must be allowed to run.** GitHub's default policy can block
   `pull_request_target` workflows in public repositories, and an exception
@@ -279,6 +292,13 @@ Four conditions on those PRs:
   workflow seen running in dry run on a PR from a fork, the labels
   (`gate-dry-run`, `qualified`, `maintainer-only`, `stale`) confirmed to
   exist in the repository, and `policy-start`.
+- **What is enabled is what was tried.** The last dry run before closing
+  is switched on uses the pin and the settings that will enforce. If the
+  only change the trial calls for is adding people, the tested pin stays
+  and their ids go in the repository's own `.github/qualified.yml`. If the
+  pin has to move, for instance to pick up a fix, the daily run is tried
+  again in dry run at the new pin and its list read before closing is
+  enabled: a newer revision can also remove someone or change a veto.
 - **The enabling PR carries the additions.** A person added to the shared
   list reaches a repository only when its gate pin moves. The PR that sets
   `dry-run: "false"` therefore also moves the gate pin to a commit that
@@ -336,7 +356,12 @@ judges every open PR opened since the start date from its live state, takes
 the reason for the close, not on the event. With that in place the gate no
 longer depends on the event's payload at all. It is separate from this
 design so that the first version can be tried in dry run as it is, and it
-lands before any repository sets `dry-run: "false"`.
+lands before the first rollout PR. A scheduled workflow runs from the
+default branch, so a repository cannot gain the daily run by moving a pin:
+its caller workflow needs the `schedule` trigger. Every repository's first
+rollout PR therefore installs the caller with both triggers
+(`pull_request_target` and a daily `schedule`, plus `workflow_dispatch`),
+in dry run, and the sample above gains them in that follow-up.
 
 The daily run can find PRs the trial never labelled: one that passed when
 it was opened and whose issue then lost `accepted` starts no run and
