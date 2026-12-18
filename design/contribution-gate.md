@@ -398,9 +398,11 @@ Nine conditions on those PRs:
   then labelled `qualified` passes the run, and one closed or merged since
   is not in it, yet each may belong to a regular contributor nobody has
   decided about. So the review records the time it read up to, and the
-  label's history and the failed runs from that time to the start of the
-  final run are read together with the run's would-be closes, with the same
-  per-author decision. The enabling PR links the run and merges right
+  label's history and the failed runs from that time are read together
+  with the run's would-be closes, with the same per-author decision. They
+  are read last, once the final run and every gate run being waited for
+  have finished, so that a label one of those runs applies is in what is
+  read. The enabling PR links the run and merges right
   after it.
 
   What remains is the few minutes between that run and the merge. A PR
