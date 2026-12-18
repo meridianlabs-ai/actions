@@ -679,8 +679,15 @@ def still_as_decided(
     after this one, which decides; this run may have mixed old and new
     inputs. The PR may also have been closed or made a draft. A recheck that
     cannot be completed raises, and nothing more is written.
+
+    The PR's labels are judged as the last read of the PR shows them, in
+    both directions: `qualified` applied since the labels were fetched stops
+    a close, and `qualified` taken off stops the removal of the dry-run
+    label from a PR that passed only by it. Taking a label off starts no
+    run, so nothing else would put the flag back before the next daily check.
     """
-    now = decide(fetch_ctx(repo, pr_number, before["user"]["login"], author_id))
+    ctx = fetch_ctx(repo, pr_number, before["user"]["login"], author_id)
+    now = decide(ctx)
     if now != verdict:
         print(
             f"now {now.verdict} ({now.tier}), not what this run decided — leaving it alone"
@@ -694,8 +701,13 @@ def still_as_decided(
     ):
         print("PR changed, closed or became a draft during this run — leaving it alone")
         return False
-    if verdict.verdict == "close" and has_label(after, "qualified"):
-        print("labelled `qualified` during this run — leaving it alone")
+    last_labels = [label["name"].lower() for label in after["labels"]]
+    final = decide({**ctx, "pr_labels": last_labels})
+    if final != verdict:
+        print(
+            f"with the PR's labels as last read, {final.verdict} ({final.tier}) — "
+            "leaving it alone"
+        )
         return False
     return True
 

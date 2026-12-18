@@ -2795,3 +2795,35 @@ def test_the_documents_state_the_daily_checks_limits():
     assert "the worst case is the same comment posted twice" not in design
     script = " ".join((REPO / "pr-gate" / "pr_gate.py").read_text().split())
     assert "the worst case is the same comment posted twice" not in script
+
+
+@BOTH_MODES
+def test_endorsement_withdrawn_at_the_last_read_keeps_the_dry_run_label(
+    monkeypatch, dry_run
+):
+    # `qualified` is the only reason the PR passes. Both reads of the labels
+    # saw it; the PR as last read no longer carries it. Taking a label off
+    # starts no run, so the flag must stay for the PR that now fails.
+    endorsed = make_ctx(pr_labels=["qualified"])
+    first = live(HEAD_SHA, labels=["gate-dry-run", "qualified"])
+    last = live(HEAD_SHA, labels=["gate-dry-run"])
+    fake = run_gate(monkeypatch, endorsed, dry_run=dry_run, prs=(first, last))
+    assert fake.ctx_reads == 2
+    assert fake.calls == []
+
+
+def test_the_last_read_of_the_labels_is_the_one_judged(monkeypatch):
+    # the same rule the other way: a label only the last read shows
+    fake = run_gate(
+        monkeypatch,
+        make_ctx(),
+        prs=(live(HEAD_SHA), live(HEAD_SHA, labels=["Qualified"])),
+    )
+    assert fake.calls == []
+    # and a label that changes nothing about the verdict is no reason to stop
+    fake = run_gate(
+        monkeypatch,
+        make_ctx(),
+        prs=(live(HEAD_SHA), live(HEAD_SHA, labels=["bug"])),
+    )
+    assert fake.closed
