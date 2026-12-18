@@ -298,12 +298,13 @@ compare_status() {
 # tag, so this is what keeps a commit the branch never held from being
 # published. On the branch means the run's commit (RUN_SHA, github.sha) or an
 # ancestor of it, or, when the run is on a branch (RUN_REF, github.ref, is
-# refs/heads/<branch>), an ancestor of that branch's current head: Release
+# refs/heads/<branch>), an ancestor of the current head of the branch of that
+# name (not one GitHub redirects the name to): Release
 # Please reads the branch's head, not the run's commit, so a run queued
 # behind a later push can create the release of that newer merge. A failed
 # lookup has its own error, since re-running the job is its fix.
 release_commit() {
-  local tag="$1" release sha encoded tagged status branch head
+  local tag="$1" release sha encoded tagged status branch head name
   if ! release="$(published_release "$tag")"; then
     echo "::error::no published release has the release tag; re-run if GitHub's API failed"
     return 1
@@ -333,8 +334,18 @@ release_commit() {
     fi
     branch="${RUN_REF#refs/heads/}"
     encoded="$(jq -rn --arg b "$branch" '$b | @uri')"
-    if ! head="$(gh api "repos/$GH_REPO/branches/$encoded")" || ! head="$(jq -r '.commit.sha // ""' <<< "$head")" \
-        || ! [[ "$head" =~ ^[0-9a-f]{40}$ ]] || ! status="$(compare_status "$sha" "$head")"; then
+    if ! head="$(gh api "repos/$GH_REPO/branches/$encoded")" || ! name="$(jq -r '.name // ""' <<< "$head")"; then
+      echo "::error::could not look up the run's branch $branch; re-run if GitHub's API failed"
+      return 1
+    fi
+    # GitHub answers a renamed branch's old name with the new branch, which
+    # the environment's rule for the run's branch does not cover.
+    if [ "$name" != "$branch" ]; then
+      echo "::error::the run's branch $branch no longer exists under that name"
+      return 1
+    fi
+    if ! head="$(jq -r '.commit.sha // ""' <<< "$head")" || ! [[ "$head" =~ ^[0-9a-f]{40}$ ]] \
+        || ! status="$(compare_status "$sha" "$head")"; then
       echo "::error::could not compare $sha with the head of the run's branch $branch; re-run if GitHub's API failed"
       return 1
     fi

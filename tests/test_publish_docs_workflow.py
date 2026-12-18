@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import subprocess
+import urllib.parse
 from pathlib import Path
 from typing import NamedTuple
 
@@ -80,6 +81,7 @@ def run_check_ref(
     compare: str | None = "identical",
     failing: tuple[str, ...] = (),
     branches: dict[str, str] | None = None,
+    branch_names: dict[str, str] | None = None,
     head_compare: str | None = None,
     checks_sha: str | None = None,
     script: str | None = None,
@@ -93,7 +95,9 @@ def run_check_ref(
     with the run's commit RUN_SHA (None: the comparison 404s). A release
     records TAG_SHA as its target_commitish unless its body says otherwise.
     gh prints what it serves for a path starting with one of `failing` and
-    then fails. `branches` maps a URL-encoded branch to its head commit, and
+    then fails. `branches` maps a URL-encoded branch to its head commit; its
+    lookup answers with the decoded name unless `branch_names` maps it to
+    another (GitHub answers a renamed branch's old name with the new one). And
     `head_compare` is the status comparing TAG_SHA with HEAD_SHA (None: the
     comparison 404s). `checks_sha` overrides job.workflow_sha. `script` runs
     another step that reads the same environment (build-python-dist.yml's
@@ -106,7 +110,8 @@ def run_check_ref(
     paths.update({f"repos/{REPO}/commits/refs/tags/{t}": {"sha": sha} for t, sha in commits.items()})
     if compare is not None:
         paths[f"repos/{REPO}/compare/{TAG_SHA}...{RUN_SHA}"] = {"status": compare}
-    paths.update({f"repos/{REPO}/branches/{b}": {"commit": {"sha": sha}} for b, sha in (branches or {}).items()})
+    names = {b: urllib.parse.unquote(b) for b in branches or {}} | (branch_names or {})
+    paths.update({f"repos/{REPO}/branches/{b}": {"name": names[b], "commit": {"sha": sha}} for b, sha in (branches or {}).items()})
     if head_compare is not None:
         paths[f"repos/{REPO}/compare/{TAG_SHA}...{HEAD_SHA}"] = {"status": head_compare}
     served = tmp_path / "releases.json"
@@ -268,18 +273,22 @@ def test_a_tag_input_newer_than_a_run_that_is_not_on_a_branch_is_refused(tmp_pat
     assert result.output == ""
 
 
+LOOKUP_FAILED = "could not look up the run's branch main; re-run if GitHub's API failed"
+COMPARE_FAILED = f"could not compare {TAG_SHA} with the head of the run's branch main"
+
+
 @pytest.mark.parametrize(
-    ("branches", "head_compare", "failing"),
+    ("branches", "head_compare", "failing", "error"),
     [
-        ({}, "ahead", ()),
-        ({"main": "main"}, "ahead", ()),
-        ({"main": HEAD_SHA}, None, ()),
-        ({"main": HEAD_SHA}, "ahead", ("branches/",)),
-        ({"main": HEAD_SHA}, "ahead", (f"compare/{TAG_SHA}...{HEAD_SHA}",)),
+        ({}, "ahead", (), LOOKUP_FAILED),
+        ({"main": HEAD_SHA}, "ahead", ("branches/",), LOOKUP_FAILED),
+        ({"main": "main"}, "ahead", (), COMPARE_FAILED),
+        ({"main": HEAD_SHA}, None, (), COMPARE_FAILED),
+        ({"main": HEAD_SHA}, "ahead", (f"compare/{TAG_SHA}...{HEAD_SHA}",), COMPARE_FAILED),
     ],
-    ids=["no branch", "no head", "no comparison", "failed branch lookup", "failed comparison"],
+    ids=["no branch", "failed branch lookup", "no head", "no comparison", "failed comparison"],
 )
-def test_a_failed_branch_lookup_is_refused(tmp_path, branches, head_compare, failing):
+def test_a_failed_branch_lookup_is_refused(tmp_path, branches, head_compare, failing, error):
     result = run_check_ref(
         tmp_path,
         "refs/heads/main",
@@ -291,7 +300,25 @@ def test_a_failed_branch_lookup_is_refused(tmp_path, branches, head_compare, fai
         failing=failing,
     )
     assert result.returncode == 1
-    assert f"could not compare {TAG_SHA} with the head of the run's branch main" in result.stdout
+    assert error in result.stdout
+    assert result.output == ""
+
+
+def test_a_branch_lookup_that_answers_for_another_branch_is_refused(tmp_path):
+    # GitHub answers a renamed branch's old name with the new branch, which the
+    # environment's rule for the run's branch does not cover.
+    result = run_check_ref(
+        tmp_path,
+        "refs/heads/master",
+        {"0.2.72": {"tag_name": "0.2.72", "draft": False}},
+        tag="0.2.72",
+        compare="behind",
+        branches={"master": HEAD_SHA},
+        branch_names={"master": "main"},
+        head_compare="ahead",
+    )
+    assert result.returncode == 1
+    assert "the run's branch master no longer exists under that name" in result.stdout
     assert result.output == ""
 
 

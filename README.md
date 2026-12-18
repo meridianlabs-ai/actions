@@ -25,9 +25,13 @@ The `publish.yaml` setup above describes existing callers that publish on the re
 
 ### Publishing in the release run
 
-A Python repo can publish the release in the Release run that creates it. The run calls `release-please-python.yml`, then `build-python-dist.yml` and `publish-docs.yml`, each with `tag: ${{ needs.release-please.outputs.tag_name }}`, and its own PyPI publish job. Gate every job after Release Please on `${{ needs.release-please.outputs.release_created }}`. The header comment of each workflow has the caller's jobs.
+A Python repo can publish the release in the Release run that creates it. The run calls `release-please-python.yml`, then `build-python-dist.yml` and `publish-docs.yml`, each with `tag: ${{ needs.release-please.outputs.tag_name }}`, and its own PyPI publish job. Gate every job after Release Please on both outputs: `${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}`. Without a tag, the build is of the run's commit, unchecked. The header comment of each workflow has the caller's jobs.
+
+Pin all three workflows to the same commit of this repository, one that has these checks. The release check behind the outputs, the build's `tag` input and the docs' branch rule work together. Moving one pin keeps the others' older behavior.
 
 The run's commit is not always the release's. Release Please releases the head of the branch, so a run that waited behind a later push can release that push's merge. With `tag`, the build and the docs check out the commit the release recorded. They refuse it unless the tag still points at it and it is on the run's branch, and the build fails unless the wheel and sdist carry the tag's version. A failed approval ping does not stop the release. The caller needs no check of its own.
+
+The approval ping comes from the release-please job. To keep it, remove `approval-ping: false` from that job if it has it, and pass it `approvers` and the `SLACK_APPROVALS_WEBHOOK_URL` secret.
 
 #### Moving from an `on: release` publish workflow
 
@@ -35,22 +39,29 @@ Before you merge:
 
 1. On PyPI, add a trusted publisher for the release workflow file (for example `release.yaml`) and the `pypi` environment. Keep the old one for now.
 2. Make sure the repo has immutable releases turned on. The release workflows refuse a release that is not immutable.
-3. Stop new releases: merge no release PR and dispatch no Release run. Let running Release runs finish, and let any waiting run of the old publish workflow finish or cancel it.
+3. In the migration PR, delete the old publish workflow, or at least its `release` trigger. Otherwise it can still build and try to publish each release the Release run publishes.
+4. Stop new releases: merge no release PR and dispatch no Release run. A Release run that is already queued, even one for an ordinary push, runs the old workflow file and can release a merged release PR. Wait until no Release run is queued or running. If a merged release PR still has the `autorelease: pending` label, let a Release run release it first.
+5. Let every waiting run of the old publish workflow publish its release. The new workflow never publishes a release made before the switch, so cancel a run only when its release is already on PyPI.
 
 When you merge:
 
-4. In Settings, Environments, allow the branch `main` in `pypi` and in `github-pages`. The publish and docs jobs now run on `main`, and GitHub checks the run's branch, not the tag. Keep the required reviewers.
-
-After you merge:
-
-5. On PyPI, remove the trusted publisher for the old workflow file.
-6. Remove the tag rules from `pypi` and `github-pages`. Releases can start again.
+6. On PyPI, remove the trusted publisher for the old workflow file.
+7. Then, in Settings, Environments, allow the branch `main` in `pypi` and in `github-pages`, and remove their tag rules. The publish and docs jobs now run on `main`, and GitHub checks the run's branch, not the tag. Keep the required reviewers.
+8. Check again that no Release run or old publish run from before the merge is queued or waiting. Then releases can start again.
 
 #### Recovery
 
-- If a build, publish or docs job failed, use "Re-run failed jobs" on the Release run. The rerun keeps the release-please job's outputs, so it builds and publishes the same release, from the same commit. "Re-run all jobs" does not work: Release Please finds the release already made and reports none, so every later job is skipped.
-- A rerun of the publish job uploads the artifact the build made, so PyPI may already have some of its files. PyPI accepts a file it already has with the same content. It refuses a file with the same name and other content ("File already exists"). That means another build of this version reached PyPI. Stop and find out which build it was; do not upload over it.
-- A maintainer may upload by hand only when the release checks could not finish: the Created release step failed because it could not read the release from GitHub after its retries. Rerunning does not help then, because Release Please has already taken the pending label off the release PR. Before uploading, check by hand that the release is immutable and was made by the Release Please App, that its tag points at the commit it recorded, and that this commit is the merge commit of the App's release PR. Build from that commit with only the release tag. Never upload by hand after a check refused the release, the release commit or the built version.
+- If a build, publish or docs job failed, use "Re-run failed jobs" on the Release run. The rerun keeps the release-please job's outputs, so it builds and publishes the same release, from the same commit. The jobs after the failed one run again too. "Re-run all jobs" cannot recover this release. It runs Release Please against the current branch and may create and publish a different pending release.
+- The publish job uploads the artifact its run's build uploaded. If that artifact has expired or was deleted, re-run the build job, which also re-runs the publish job. The new build may not be byte for byte the same as one PyPI already has.
+- PyPI may already have some of the files. It accepts a file it already has with the same content. It refuses a file with the same name and other content ("File already exists"). That means another build of this version reached PyPI. Stop and find out which build it was; do not upload over it.
+- The docs deploy uses a Pages artifact that GitHub keeps for one day. After that, re-run the docs build job. Deploys do not check release order, so a retried deploy of an older release replaces the site of a newer one. That includes a docs job that runs again because a job before it was retried. Before retrying, check which release's docs should be live.
+- A maintainer may upload to PyPI by hand only when the release checks could not finish: the Created release step failed because one of its reads (the release, the commit of its tag, or the release PR) still failed after its retries. Rerunning does not help then, because Release Please has already taken the pending label off the release PR. Never upload by hand after a check refused the release, its commit or the built version. Before uploading, check each of these, and stop if any fails or cannot be checked:
+  - Release Please created one release in that run, of the root package (`paths_released` is `["."]`). The Created release step's log shows its `RELEASE_ID` and `RELEASE_PR`.
+  - That release is published, immutable and made by the Release Please App. Its tag is a plain release tag such as `v1.2.3`, and its URL is that tag's.
+  - The tag points at the commit the release recorded, and that commit is the merge commit of pull request `RELEASE_PR`.
+  - The App opened that pull request from this repository's `release-please--branches--<branch>` branch into the branch the run released.
+  - The commit is an ancestor of the head of the branch the `pypi` environment admits.
+  - A build of that commit, with no tag but the release's, gives a wheel and an sdist whose names and metadata carry the tag's version.
 
 ## Python CI actions
 

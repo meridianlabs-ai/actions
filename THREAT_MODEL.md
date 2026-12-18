@@ -281,8 +281,9 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   Slack token is in the `report` job, which reads nothing from `check` but
   its result.
 - The docs publish workflow deploys only from the tag of a published,
-  non-draft release: the first step of its `build` job refuses any other
-  ref before the checkout. When a caller passes `tag`, that step takes the
+  non-draft release: its `build` job's release check, run after fetching
+  the shared script and before checking out the caller, refuses any other
+  ref. When a caller passes `tag`, that step takes the
   commit the release recorded and refuses unless the tag still points at it
   and it is on the run's branch: the run's commit, an ancestor of it, or an
   ancestor of the branch's current head. The `github-pages` environment

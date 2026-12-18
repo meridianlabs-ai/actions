@@ -49,16 +49,18 @@ name: Build Python dist (reusable)
 # `release: published`.
 #
 # Caller:
-#   # Gate both jobs on the release-please output, and pass its tag to the
-#   # build. A job reads only the outputs of the jobs in its own `needs:`, so
-#   # the publish job needs both jobs; with `needs: build` alone its `if:`
-#   # reads the release-please output as empty and the publish is skipped.
+#   # Gate both jobs on the release-please outputs, and pass its tag to the
+#   # build. Require the tag as well as release_created: the build without a
+#   # tag is of the run's commit, unchecked. A job reads only the outputs of
+#   # the jobs in its own `needs:`, so the publish job needs both jobs; with
+#   # `needs: build` alone its `if:` reads the release-please outputs as empty
+#   # and the publish is skipped.
 #   # README.md says how to move a caller to this from `on: release`, and
 #   # how to recover a release whose build or publish failed.
 #   jobs:
 #     build:
 #       needs: release-please
-#       if: ${{ needs.release-please.outputs.release_created }}
+#       if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
 #       permissions: { contents: read }
 #       uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@<commit SHA on main> # main
 #       with:
@@ -66,7 +68,7 @@ name: Build Python dist (reusable)
 #         python-version: "3.12"
 #     publish:
 #       needs: [release-please, build]
-#       if: ${{ needs.release-please.outputs.release_created }}
+#       if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
 #       runs-on: ubuntu-latest
 #       timeout-minutes: 15
 #       permissions: { id-token: write }
@@ -214,8 +216,12 @@ jobs:
           [wheel], [sdist] = wheels, sdists
 
 
-          def metadata_version(text):
-              return email.parser.HeaderParser().parsestr(text)["Version"]
+          def metadata_version(text, what):
+              versions = email.parser.HeaderParser().parsestr(text).get_all("Version") or []
+              if len(versions) != 1:
+                  print(f"::error::{what} must have one Version header, and has {len(versions)}")
+                  sys.exit(1)
+              return versions[0]
 
 
           def only(found, what):
@@ -227,10 +233,10 @@ jobs:
 
           with zipfile.ZipFile(dist / wheel) as z:
               member = only([n for n in z.namelist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)], "the wheel")
-              wheel_meta = metadata_version(z.read(member).decode("utf-8"))
+              wheel_meta = metadata_version(z.read(member).decode("utf-8"), "the wheel's metadata")
           with tarfile.open(dist / sdist) as t:
               member = only([m for m in t.getmembers() if m.isfile() and re.fullmatch(r"[^/]+/PKG-INFO", m.name)], "the sdist")
-              sdist_meta = metadata_version(t.extractfile(member).read().decode("utf-8"))
+              sdist_meta = metadata_version(t.extractfile(member).read().decode("utf-8"), "the sdist's metadata")
           found = {
               "the wheel's metadata": wheel_meta,
               "the wheel's file name": wheel.split("-")[1] if wheel.count("-") >= 4 else None,

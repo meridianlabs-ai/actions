@@ -91,6 +91,8 @@ def test_the_checkout_takes_the_release_commit_alone_with_a_tag_and_every_tag_wi
     assert checkout["ref"] == "${{ steps.release.outputs.sha }}"
     # `false || 0` is 0; `cond && 0 || 1` would always be 1.
     assert checkout["fetch-depth"] == "${{ inputs.tag != '' && 1 || 0 }}"
+    # Fetching tags at depth 1 would bring back every tag on the release commit.
+    assert "fetch-tags" not in checkout
     assert checkout["lfs"] == "${{ inputs.lfs }}"
 
 
@@ -188,6 +190,13 @@ def test_the_release_check_is_publish_docs_check():
     assert step("Check the built versions")["env"] == {"VERSION": "${{ steps.release.outputs.version }}"}
 
 
+def test_checks_from_another_commit_are_not_run(tmp_path):
+    result = run_release(tmp_path, "0.2.72", checks_sha="d" * 40)
+    assert result.returncode == 1
+    assert "not the workflow commit 'dddd" in result.stdout
+    assert result.output == ""
+
+
 def run_release(tmp_path: Path, tag: str, **kwargs):
     return run_check_ref(tmp_path, "refs/heads/main", {tag.replace("/", "%2F"): {"tag_name": tag, "draft": False}}, tag=tag, script=step("Release commit")["run"], **kwargs)
 
@@ -225,17 +234,31 @@ def test_a_tag_that_is_not_a_plain_release_tag_is_refused_unprinted(tmp_path, ta
     assert result.output == ""
 
 
-def dist_files(tmp_path: Path, wheel: str = "pkg-1.2.3", sdist: str = "pkg-1.2.3", wheel_meta: str = "1.2.3", sdist_meta: str = "1.2.3") -> Path:
-    """A dist/ with a wheel `<wheel>-py3-none-any.whl` and an sdist `<sdist>.tar.gz`, each with its metadata's Version."""
+def dist_files(
+    tmp_path: Path,
+    wheel: str = "pkg-1.2.3",
+    sdist: str = "pkg-1.2.3",
+    wheel_meta: str = "1.2.3",
+    sdist_meta: str = "1.2.3",
+    wheel_metadata: tuple[str, ...] = ("pkg-x.dist-info/METADATA",),
+    sdist_metadata: tuple[str, ...] = ("PKG-INFO",),
+) -> Path:
+    """A dist/ with a wheel `<wheel>-py3-none-any.whl` and an sdist `<sdist>.tar.gz`.
+
+    The wheel holds a metadata file at each of `wheel_metadata`, and the sdist one at `<sdist>/<path>` for each of
+    `sdist_metadata`. Each has Version `wheel_meta` or `sdist_meta`; a value with a line break gives several headers.
+    """
     dist = tmp_path / "dist"
     dist.mkdir()
     if wheel:
         with zipfile.ZipFile(dist / f"{wheel}-py3-none-any.whl", "w") as z:
             z.writestr("pkg/__init__.py", "")
-            z.writestr("pkg-x.dist-info/METADATA", f"Metadata-Version: 2.4\nName: pkg\nVersion: {wheel_meta}\n\nlong description\nVersion: 9.9.9\n")
+            for member in wheel_metadata:
+                z.writestr(member, f"Metadata-Version: 2.4\nName: pkg\nVersion: {wheel_meta}\n\nlong description\nVersion: 9.9.9\n")
     if sdist:
         with tarfile.open(dist / f"{sdist}.tar.gz", "w:gz") as t:
-            for name, text in ((f"{sdist}/PKG-INFO", f"Metadata-Version: 2.4\nName: pkg\nVersion: {sdist_meta}\n"), (f"{sdist}/src/pkg.egg-info/PKG-INFO", "Version: 9.9.9\n")):
+            members = [(f"{sdist}/{path}", f"Metadata-Version: 2.4\nName: pkg\nVersion: {sdist_meta}\n") for path in sdist_metadata]
+            for name, text in (*members, (f"{sdist}/src/pkg.egg-info/PKG-INFO", "Version: 9.9.9\n")):
                 data = text.encode()
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
@@ -277,11 +300,39 @@ def test_a_build_of_another_version_is_refused(tmp_path, files, version, error):
     assert "the build is not of version" in result.stdout or "dist/ must hold" in result.stdout
 
 
-def test_a_dist_with_another_file_is_refused(tmp_path):
-    (dist_files(tmp_path) / "pkg-1.2.3-py3-none-manylinux_2_17_x86_64.whl").write_bytes(b"")
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        ("pkg-1.2.3-py3-none-manylinux_2_17_x86_64.whl", "holds 3 files: 2 wheels, 1 sdists"),
+        ("pkg-1.2.3.zip", "holds 3 files: 1 wheels, 1 sdists"),
+    ],
+)
+def test_a_dist_with_another_file_is_refused(tmp_path, extra, error):
+    (dist_files(tmp_path) / extra).write_bytes(b"")
     result = check_versions(tmp_path)
     assert result.returncode == 1
-    assert "dist/ must hold one wheel and one sdist, and holds 3 files: 2 wheels, 1 sdists" in result.stdout
+    assert f"dist/ must hold one wheel and one sdist, and {error}" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("files", "error"),
+    [
+        ({"wheel_metadata": ()}, "the wheel must hold one metadata file, and holds 0"),
+        ({"wheel_metadata": ("pkg-x.dist-info/METADATA", "pkg-y.dist-info/METADATA")}, "the wheel must hold one metadata file, and holds 2"),
+        ({"sdist_metadata": ()}, "the sdist must hold one metadata file, and holds 0"),
+        ({"sdist_metadata": ("PKG-INFO", "PKG-INFO")}, "the sdist must hold one metadata file, and holds 2"),
+        ({"wheel_meta": "1.2.3\nVersion: 1.2.4"}, "the wheel's metadata must have one Version header, and has 2"),
+        ({"sdist_meta": "1.2.3\nVersion: 1.2.4"}, "the sdist's metadata must have one Version header, and has 2"),
+    ],
+    ids=["no wheel metadata", "two wheel metadata", "no sdist metadata", "two sdist metadata", "two wheel versions", "two sdist versions"],
+)
+def test_metadata_that_does_not_name_one_version_is_refused(tmp_path, files, error):
+    # The first metadata file and the first Version header are the tag's, so
+    # only the count refuses these.
+    dist_files(tmp_path, **files)
+    result = check_versions(tmp_path)
+    assert result.returncode == 1
+    assert error in result.stdout
 
 
 def test_every_action_is_pinned_by_commit():
@@ -303,7 +354,8 @@ def caller_template() -> dict:
 
 def test_the_caller_template_publishes_only_the_artifact_this_run_built():
     jobs = caller_template()["jobs"]
-    created = "${{ needs.release-please.outputs.release_created }}"
+    # The tag too: without it the build is of the run's commit, unchecked.
+    created = "${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}"
     assert jobs["build"]["permissions"] == {"contents": "read"}
     assert jobs["build"]["uses"].startswith("meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@")
     assert (jobs["build"]["needs"], jobs["build"]["if"]) == ("release-please", created)
