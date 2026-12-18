@@ -12,6 +12,7 @@ import ast
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -445,9 +446,13 @@ class FakeGH:
     def __init__(self, reads):
         self.reads = reads
         self.calls = []
+        # (args, stderr): GitHub refuses the call holding those args, and gh prints stderr.
+        self.refusal = None
 
     def __call__(self, *args):
         self.calls.append(args)
+        if self.refusal and set(self.refusal[0]) <= set(args):
+            raise dm.GhError(args, self.refusal[1])
         if "-X" in args or args[:2] == ("api", "graphql"):
             return "{}"
         path = args[-1]
@@ -626,6 +631,47 @@ def test_one_failed_pr_does_not_stop_the_others(fake):
     assert not dm.handle_repo(REPO, POLICY, live=True)
     assert any(c[-1] == f"repos/{REPO}/pulls/2/reviews?per_page=100" for c in f.calls)
     assert f"::error::{REPO}#1: 422" in dm.log_lines
+
+
+MERGE = ("api", "-X", "PUT", f"repos/{REPO}/pulls/822/merge")
+# gh's whole error output, as the live run logged it after "gh <args>: "
+# (run 48528133704, inspect_swe#320).
+CONFLICT = "gh: Pull Request has merge conflicts (HTTP 405)"
+CODE_OWNERS = "gh: Waiting on code owner review. (HTTP 405)"
+# Another refusal whose text holds the whole conflict one.
+COMPOUND = CODE_OWNERS + "\n" + CONFLICT
+
+
+@pytest.mark.parametrize(
+    "stderr, skip",
+    [
+        (CONFLICT, "merge conflicts with the base; waits for Dependabot to rebase"),
+        # Every other refusal still fails the run.
+        (CODE_OWNERS, None),
+        (COMPOUND, None),
+    ],
+)
+def test_merge_refusals(fake, monkeypatch, stderr, skip):
+    f = fake(prs=[pr(), pr(number=823)])
+    f.refusal = (MERGE, stderr)
+    monkeypatch.setattr(dm, "installation_repos", lambda: [REPO])
+    assert dm.main(["--live"]) == (0 if skip else 1)
+    errors = [line for line in dm.log_lines if line.startswith("::error::")]
+    assert len(errors) == (0 if skip else 1)
+    assert all(e.startswith(f"::error::{REPO}#822: gh api ") and e.endswith(f": {stderr}") for e in errors)
+    assert (f"{REPO}#822 skip: {skip}" in dm.log_lines) == bool(skip)
+    # PR 822 was approved first; PR 823 still gets the merge.
+    assert any(c[3] == f"repos/{REPO}/pulls/822/reviews" for c in f.writes)
+    assert any(c[3] == f"repos/{REPO}/pulls/823/merge" for c in f.writes)
+
+
+def test_gh_error_keeps_whole_stderr(monkeypatch):
+    failed = subprocess.CompletedProcess([], 1, stdout="", stderr=CONFLICT + "\n")
+    monkeypatch.setattr(dm.subprocess, "run", lambda *a, **kw: failed)
+    with pytest.raises(dm.GhError) as e:
+        dm.gh("api", "-X", "PUT", f"repos/{REPO}/pulls/822/merge", "-f", "merge_method=squash")
+    assert e.value.stderr == CONFLICT
+    assert str(e.value) == f"gh api -X PUT repos/{REPO}/pulls/822/merge: {CONFLICT}"
 
 
 # --- the workflow ----------------------------------------------------------

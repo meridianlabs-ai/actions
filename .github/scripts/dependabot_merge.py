@@ -30,6 +30,8 @@ Any other PR is approved at its head commit, unless the App already approved
 that commit, and merged (squash, pinned to that commit). So an eligible PR
 merges on the first run after its checks pass. The job never turns on
 auto-merge, never updates a branch and does nothing about a failed check.
+A merge refused for merge conflicts with the base is logged as a skip, not
+an error: Dependabot rebases the PR, and a later run merges it.
 
 Without `--live` (the default) the job writes nothing: it logs every
 decision and every write it would make. Every write goes through `write()`.
@@ -77,10 +79,18 @@ def log(line: str) -> None:
     log_lines.append(line)
 
 
+class GhError(RuntimeError):
+    """A failed `gh` call. `stderr` is gh's whole error output, stripped."""
+
+    def __init__(self, args: tuple[str, ...], stderr: str):
+        super().__init__(f"gh {' '.join(args[:4])}: {stderr[:400]}")
+        self.stderr = stderr
+
+
 def gh(*args: str) -> str:
     res = subprocess.run(["gh", *args], capture_output=True, text=True)
     if res.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:4])}: {res.stderr.strip()[:400]}")
+        raise GhError(args, res.stderr.strip())
     return res.stdout
 
 
@@ -312,12 +322,19 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
     log(f"{repo}#{n} act: required checks passed" + (", already approved" if approved else ""))
     if not approved:
         approve(repo, n, sha, live)
-    write(
-        live,
-        f"squash-merge {repo}#{n} at {sha[:10]}",
-        "api", "-X", "PUT", f"repos/{repo}/pulls/{n}/merge",
-        "-f", f"sha={sha}", "-f", "merge_method=squash",
-    )
+    try:
+        write(
+            live,
+            f"squash-merge {repo}#{n} at {sha[:10]}",
+            "api", "-X", "PUT", f"repos/{repo}/pulls/{n}/merge",
+            "-f", f"sha={sha}", "-f", "merge_method=squash",
+        )
+    except GhError as e:
+        # gh's whole error output, as the live runs logged it; any other
+        # refusal, including one that contains this text, fails the run.
+        if e.stderr != "gh: Pull Request has merge conflicts (HTTP 405)":
+            raise
+        log(f"{repo}#{n} skip: merge conflicts with the base; waits for Dependabot to rebase")
 
 
 def repo_skip_reason(info: dict, rules: list[dict], required) -> str | None:
