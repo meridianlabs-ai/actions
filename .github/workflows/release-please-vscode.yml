@@ -272,18 +272,22 @@ jobs:
       # body, which becomes the GitHub Release notes when the PR is merged, and
       # in the newest section of CHANGELOG.md on its branch. Changes nothing
       # when the heading is absent or already renamed. The commit is made with
-      # the App token, so it starts the release PR's pull_request checks. A
-      # failure must not block a release, so the step continues on error; the
-      # next run renames what it missed.
+      # the App token, so it starts the release PR's pull_request checks. It
+      # writes only to a release PR the App opened, and only when the branch
+      # head and every commit the PR adds over the target came from the App's
+      # own pushes (Release Please's and this step's), by the branch's
+      # activity record. A failure must not block a release, so the step
+      # continues on error; the next run renames what it missed.
       - name: Rename the breaking changes heading
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_AUTHOR: ${{ steps.app-token.outputs.app-slug }}[bot]
           REPO: ${{ github.repository }}
           TARGET_BRANCH: ${{ steps.branch.outputs.name }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, re, subprocess, sys, tempfile
+          import base64, json, os, re, subprocess, sys, tempfile, time, urllib.parse
 
           HEADING_RE = re.compile(r"^### \u26a0 BREAKING CHANGES(?=\r?$)", re.MULTILINE)
           HEADING = "### Breaking Changes"
@@ -316,11 +320,62 @@ jobs:
               return changelog[: starts[0]] + rename(changelog[starts[0] : end]) + changelog[end:]
 
 
-          def release_prs(repo, target):
-              """Open release PRs on `target` from this repository's Release Please branches."""
-              prs = json.loads(gh("pr", "list", "--repo", repo, "--base", target, "--state", "open", "--label", "autorelease: pending", "--limit", "100", "--json", "number,body,headRefName,isCrossRepository"))
+          def release_prs(repo, target, app):
+              """Open release PRs on `target` that the App opened from this repository's Release Please branches."""
+              prs = json.loads(gh("pr", "list", "--repo", repo, "--base", target, "--state", "open", "--label", "autorelease: pending", "--limit", "100", "--json", "number,body,headRefName,isCrossRepository,author"))
               branch = f"release-please--branches--{target}"
-              return [pr for pr in prs if not pr["isCrossRepository"] and (pr["headRefName"] == branch or pr["headRefName"].startswith(branch + "--components--"))]
+              # gh names a GitHub App's bot account app/<slug>; no user login contains a slash.
+              opened_by_app = lambda pr: pr["author"].get("is_bot") is True and pr["author"].get("login") == f"app/{app}"
+              return [pr for pr in prs if opened_by_app(pr) and not pr["isCrossRepository"] and (pr["headRefName"] == branch or pr["headRefName"].startswith(branch + "--components--"))]
+
+
+          def quoted(name):
+              """A branch or ref name as one REST path segment or query value: every reserved character, / too, encoded."""
+              return urllib.parse.quote(name, safe="")
+
+
+          def branch_head(repo, branch):
+              return gh("api", f"repos/{repo}/branches/{quoted(branch)}", "--jq", ".commit.sha").strip()
+
+
+          def app_pushes(repo, branch, head, author):
+              """The commits the App's own pushes put on `branch` back from `head`, or None.
+
+              Reads the branch's activity record newest first. The newest update must have
+              produced `head`, each older one must end where the newer one began, and each
+              must be the App's, back to the App's force push or creation of the branch.
+              Release Please force-pushes a fresh commit on the target branch, and this
+              step's createCommitOnBranch is a push on top of it. A branch creation adds no
+              commit of the App's. The activity record identifies who pushed.
+              """
+              read = lambda: json.loads(gh("api", f"repos/{repo}/activity?ref={quoted(f'refs/heads/{branch}')}&per_page=100"))
+              # Newest first. A walk that runs past these 100 entries fails.
+              activity = read()
+              if not activity or activity[0]["after"] != head:
+                  # GitHub can take a moment to record Release Please's push.
+                  time.sleep(5)
+                  activity = read()
+              pushed, sha = set(), head
+              for update in activity:
+                  if update["after"] != sha or (update.get("actor") or {}).get("login") != author:
+                      return None
+                  if update["activity_type"] == "branch_creation":
+                      return pushed
+                  if update["activity_type"] not in ("push", "force_push"):
+                      return None
+                  pushed.add(sha)
+                  if update["activity_type"] == "force_push":
+                      return pushed
+                  sha = update["before"]
+              return None
+
+
+          def added_commits(repo, target, head):
+              """The commits `head` has that `target` lacks, or None when GitHub lists only some."""
+              base = branch_head(repo, target)
+              compare = json.loads(gh("api", f"repos/{repo}/compare/{base}...{head}", "--jq", "{ahead_by, commits: [.commits[].sha]}"))
+              # The comparison lists at most 250 commits.
+              return set(compare["commits"]) if compare["ahead_by"] == len(compare["commits"]) else None
 
 
           def read_changelog(repo, sha):
@@ -333,13 +388,26 @@ jobs:
               return base64.b64decode(gh("api", f"repos/{repo}/git/blobs/{blob}", "--jq", ".content")).decode("utf-8")
 
 
-          def fix(repo, pr):
+          def fix(repo, target, author, pr):
               branch = pr["headRefName"]
-              head = gh("api", f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha").strip()
+              head = branch_head(repo, branch)
               changelog = read_changelog(repo, head)
               if changelog is None:
-                  print(f"{branch} has no {CHANGELOG}")
-              elif (renamed := rename_newest_section(changelog)) != changelog:
+                  # The PR's number, not its branch: this runs before the provenance check.
+                  print(f"#{pr['number']} has no {CHANGELOG}")
+              renamed = None if changelog is None else rename_newest_section(changelog)
+              body = rename(pr["body"])
+              if renamed == changelog and body == pr["body"]:
+                  return
+              # The head and every commit the PR adds over the target must come from the App's pushes.
+              # The writes below rely on this one check: the step does not read the PR or the
+              # target again, because GitHub offers no condition on either for a write.
+              pushed = app_pushes(repo, branch, head, author)
+              added = added_commits(repo, target, head) if pushed else None
+              if not added or head not in added or not added <= pushed:
+                  print(f"Skipped #{pr['number']}: its commits are not shown to come from the Release Please App's pushes")
+                  return
+              if renamed != changelog:
                   commit = {
                       "branch": {"repositoryNameWithOwner": repo, "branchName": branch},
                       # A push after the head was read fails the commit instead of being overwritten.
@@ -349,18 +417,29 @@ jobs:
                   }
                   gh("api", "graphql", payload={"query": CREATE_COMMIT, "variables": {"input": commit}})
                   print(f"Renamed the heading in {CHANGELOG} on {branch}")
-              if (body := rename(pr["body"])) != pr["body"]:
+              if body != pr["body"]:
                   gh("api", "-X", "PATCH", f"repos/{repo}/pulls/{pr['number']}", payload={"body": body})
                   print(f"Renamed the heading in the body of #{pr['number']}")
 
 
           def main():
-              repo, target = os.environ["REPO"], os.environ["TARGET_BRANCH"]
-              prs = release_prs(repo, target)
+              repo, target, author = os.environ["REPO"], os.environ["TARGET_BRANCH"], os.environ["RELEASE_AUTHOR"]
+              # The App's bot account, from the token step's app-slug output.
+              if not re.fullmatch(r"[a-z0-9][a-z0-9-]*\[bot\]", author):
+                  print("::error::the Release Please App's bot account is not known; the token step gave no app-slug")
+                  sys.exit(1)
+              prs = release_prs(repo, target, author.removesuffix("[bot]"))
               if not prs:
                   print(f"No open release PR on {target}")
               for pr in prs:
-                  fix(repo, pr)
+                  try:
+                      fix(repo, target, author, pr)
+                  except subprocess.CalledProcessError as e:
+                      if "--input" in e.cmd:
+                          raise
+                      # A lookup before the check: its URL and GitHub's message can name an unverified branch.
+                      print(f"::error::#{pr['number']}: a GitHub {e.cmd[2].split('?')[0].split('/')[3]} lookup failed")
+                      sys.exit(1)
 
 
           if __name__ == "__main__":
