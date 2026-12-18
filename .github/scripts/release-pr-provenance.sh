@@ -102,8 +102,11 @@ check_pending_release_prs() {
   fi
   local config
   if ! config="$(gh api "repos/$GH_REPO/contents/$CONFIG_FILE?ref=$RELEASE_BRANCH" \
-      --jq '.content | gsub("\n"; "") | @base64d | fromjson | ((.packages | keys) == ["."]) and ((has("label") | not) or .label == "'"$PENDING_LABEL"'")')" \
-      || [ "$config" != "true" ]; then
+      --jq '.content | gsub("\n"; "") | @base64d | fromjson | ((.packages | keys) == ["."]) and ((has("label") | not) or .label == "'"$PENDING_LABEL"'")')"; then
+    echo "::error::could not read or parse the release config for $RELEASE_BRANCH"
+    return 1
+  fi
+  if [ "$config" != "true" ]; then
     echo "::error::the release config must hold one package, at the root (\".\"), and keep Release Please's default label"
     return 1
   fi
@@ -200,7 +203,7 @@ check_created_release() {
     return 1
   fi
   if [ "$draft" != "false" ] || [ "$immutable" != "true" ]; then
-    echo "::error::release $RELEASE_ID is a draft or mutable; turn on immutable releases for this repository"
+    echo "::error::could not confirm that release $RELEASE_ID is published and immutable"
     return 1
   fi
   if [ "$author" != "$RELEASE_AUTHOR" ] || ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then

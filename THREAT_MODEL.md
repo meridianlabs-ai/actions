@@ -142,13 +142,15 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   this repository's `release-please--branches--<branch>` branch (the check
   `publish-tag` uses for its commit). The pinned Release Please action has no input that names
   the pull requests to release, so a release it creates anyway is checked
-  after it runs: it is handed on only when it is the run's one release, of
+  after it runs. When Release Please succeeds and reports a release, the
+  workflow checks it before passing it on: it is handed on only when it is the run's one release, of
   the root package, published, immutable and the App's, its tag is a plain
   release tag that points at the release's commit (GitHub keeps a tag that
   already exists) and whose URL the release has, and that commit is the merge commit of the release PR
-  Release Please names, which must be such a pull request. Otherwise the job
-  withholds `release_created`, `tag_name`, the Python workflow's `html_url`
-  and `body` (read with the checked release), and the approval ping. A read
+  Release Please names, which must be such a pull request. If the action or
+  the check fails, the workflow withholds `release_created`, `tag_name`, the
+  Python workflow's `html_url` and `body` (read with the checked release),
+  and the approval ping. A read
   that still fails after the check's retries withholds them too, and
   rerunning the normal workflow will not return that release. For Python
   jobs that depend on these outputs, a maintainer publishes that version by

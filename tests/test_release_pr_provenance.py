@@ -408,21 +408,31 @@ def test_a_config_file_that_is_not_a_plain_path_is_refused_unprinted(tmp_path, c
         config(packages={".": {}, "packages/other": {}}),
         config(packages={"packages/one": {}}),
         config(packages={}),
-        {"content": base64.b64encode(b"not json").decode()},
-        {"message": "Not Found"},
     ],
-    ids=["other-label", "extra-label", "two-packages", "one-package-not-at-root", "no-package", "not-json", "missing"],
+    ids=["other-label", "extra-label", "two-packages", "one-package-not-at-root", "no-package"],
 )
 def test_a_release_config_these_checks_do_not_cover_is_refused(tmp_path, cfg):
     # The label check assumes Release Please's default label, and its outputs describe one root release.
     run = run_pending(tmp_path, [[release_pr()]], cfg=cfg)
     refused(run, "the release config must hold one package, at the root")
+    assert "could not read or parse" not in run.log
     assert len(run.gh_calls) == 1
 
 
-def test_a_release_config_lookup_that_fails_after_printing_is_refused(tmp_path):
-    run = run_pending(tmp_path, [[release_pr()]], cfg={"FAIL_AFTER": config()})
-    refused(run, "the release config must hold one package, at the root")
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        {"content": base64.b64encode(b"not json").decode()},
+        {"message": "Not Found"},
+        {"FAIL_AFTER": config()},
+    ],
+    ids=["not-json", "missing", "fails-after-printing"],
+)
+def test_a_release_config_that_cannot_be_read_says_so(tmp_path, cfg):
+    run = run_pending(tmp_path, [[release_pr()]], cfg=cfg)
+    refused(run, f"could not read or parse the release config for {BRANCH}")
+    assert "must hold one package" not in run.log
+    assert len(run.gh_calls) == 1
 
 
 @pytest.mark.parametrize("checks_sha", ["", "c" * 40], ids=["empty", "other-commit"])
@@ -623,10 +633,10 @@ def test_a_tag_that_ends_in_a_line_break_is_not_shortened_into_a_plain_one(tmp_p
         (created_api(pr=release_pr(number=251)), f"release {RELEASE_ID} is of {MERGE_SHA}, which is not the merge commit"),
         (created_api(author="someone"), f"release {RELEASE_ID} was not created by {APP} at a commit"),
         (created_api(target="main"), f"release {RELEASE_ID} was not created by {APP} at a commit"),
-        (created_api(draft=True), f"release {RELEASE_ID} is a draft or mutable"),
-        (created_api(immutable=False), f"release {RELEASE_ID} is a draft or mutable"),
-        (created_api(immutable=None), f"release {RELEASE_ID} is a draft or mutable"),
-        ({**created_api(), f"releases/{RELEASE_ID}": {k: v for k, v in created_api()[f"releases/{RELEASE_ID}"].items() if k not in ("draft", "immutable")}}, f"release {RELEASE_ID} is a draft or mutable"),
+        (created_api(draft=True), f"could not confirm that release {RELEASE_ID} is published and immutable"),
+        (created_api(immutable=False), f"could not confirm that release {RELEASE_ID} is published and immutable"),
+        (created_api(immutable=None), f"could not confirm that release {RELEASE_ID} is published and immutable"),
+        ({**created_api(), f"releases/{RELEASE_ID}": {k: v for k, v in created_api()[f"releases/{RELEASE_ID}"].items() if k not in ("draft", "immutable")}}, f"could not confirm that release {RELEASE_ID} is published and immutable"),
         (created_api(html_url=f"https://github.com/{REPO}/releases/tag/untagged-0123"), f"the URL of release {RELEASE_ID} is not that of its tag"),
         (created_api(html_url=f"https://github.com/{REPO}/releases/tag/V0.7.2"), f"the URL of release {RELEASE_ID} is not that of its tag"),
         ({}, f"could not read release {RELEASE_ID}"),
