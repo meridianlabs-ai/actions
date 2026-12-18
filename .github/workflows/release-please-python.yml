@@ -17,6 +17,22 @@ name: Release Please — Python package (reusable)
 # meridianlabs-ai/actions/slack-approval-ping composite action (so it deep-links
 # to the actual paused run).
 #
+# The App key: the release-please job runs in the caller's `release-please`
+# environment and reads RELEASE_PLEASE_APP_PRIVATE_KEY (and
+# SLACK_APPROVALS_WEBHOOK_URL, if set) from it. Set up the environment as
+# README.md says: deployment branches limited to the release branch
+# ("Selected branches and tags", the default branch), no required reviewers
+# (the job runs on every push), and the key held only there. A release from
+# any other branch is refused by the environment until that branch is added
+# to its deployment branches. Before adding a hotfix branch, protect it like
+# the release branch, and remove its deployment rule once the hotfix is
+# released; the release runbook covers the rest. The caller still
+# passes the secrets, by name or with `secrets: inherit`; GitHub gives this
+# job the environment's value. After every caller has moved, follow the
+# README's sequence: remove the other copies of the key, rotate it and revoke
+# the old one. The App ID is not secret and can stay a repository or
+# organization secret.
+#
 # Caller (retrofit style — publish in the same run):
 #   jobs:
 #     release-please:
@@ -24,7 +40,8 @@ name: Release Please — Python package (reusable)
 #       uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@<commit SHA on main> # main
 #       with: { approvers: "login1 login2" }
 #       # Name the secrets, not `secrets: inherit`, which would hand this
-#       # workflow every repository and organization secret.
+#       # workflow every repository and organization secret. The key and the
+#       # webhook come from the `release-please` environment.
 #       secrets:
 #         RELEASE_PLEASE_APP_ID: ${{ secrets.RELEASE_PLEASE_APP_ID }}
 #         RELEASE_PLEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
@@ -76,6 +93,9 @@ on:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    # The caller's environment, whose branch policy admits only the release
+    # branch, holds the App key; see the header.
+    environment: release-please
     permissions:
       contents: write
       pull-requests: write
