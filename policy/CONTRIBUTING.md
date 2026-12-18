@@ -13,7 +13,8 @@ There are two paths:
   `good first issue` counts as `accepted`. This
   applies regardless of your contribution history here, and regardless of
   who filed the issue — what matters is that a maintainer has accepted it.
-  PRs that aren't linked to an open, accepted issue in this repository are
+  Link an open, accepted issue in this repository or in another repository
+  the project explicitly allows. PRs that aren't linked to one are
   closed automatically, with a comment explaining the way forward. Once a
   linked issue is accepted and none is deferred or maintainer-only, comment
   on the PR asking a maintainer to reopen it. The gate will check it again.

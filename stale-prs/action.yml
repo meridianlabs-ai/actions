@@ -26,9 +26,6 @@ inputs:
       PRs created at or before this are never marked stale. ISO 8601 UTC: the day
       the calling repo adopts the rule, so its older PRs are handled by hand.
     required: true
-  github-token:
-    description: "Token with pull-requests: write and issues: write on the calling repo."
-    default: ${{ github.token }}
 
 runs:
   using: composite
@@ -43,7 +40,6 @@ runs:
       run: python3 "$GITHUB_ACTION_PATH/check_start_date.py"
     - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
       with:
-        repo-token: ${{ inputs.github-token }}
         days-before-issue-stale: -1
         days-before-issue-close: -1
         # Otherwise a comment on an issue that carries `stale` removes the

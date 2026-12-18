@@ -23,10 +23,12 @@ accepted fix there would look unlinked. Passes a PR if ANY of:
      is_docs_file) and the total diff is < 25 lines               (trivial)
   5. a linked closing issue is labeled `accepted` (or
      `good first issue`, which implies accepted)                  (issue-approved)
-Only open issues that live in the PR's base repository (GH_REPO), or in a
+Only issues that live in the PR's base repository (GH_REPO), or in a
 repository the caller names in ACCEPTED_ISSUE_REPOS, count for check 5 and
 the vetoes (all four labels: `accepted`, `good first issue`, `deferred`,
-`maintainer-only`). A closed issue grants nothing and vetoes nothing: a closing reference can point at an issue in any
+`maintainer-only`), and only while open or if closed since the PR was
+opened (paired fixes: the first merge closes the issue both PRs link). An
+issue closed before the PR existed grants nothing and vetoes nothing: a closing reference can point at an issue in any
 repository, and labels there are applied by that repository's maintainers,
 not ours, so foreign labels neither grant acceptance nor force deferral. A
 caller names only repositories whose labels its own maintainers apply.
@@ -96,6 +98,8 @@ from typing import Any, NamedTuple
 # Repository permissions that make an author team. `pull` is not one: on a
 # public repository everyone holds it.
 TEAM_PERMISSIONS = ("triage", "push", "maintain", "admin")
+TEAM_ROLES = ("triage", "write", "maintain", "admin")
+TEAM_BASE_PERMISSIONS = ("write", "admin")
 TRIVIAL_MAX_LINES = 25
 # The gate reads only the first page of changed files. Each file of a trivial
 # PR has a changed line, so a full page of at least TRIVIAL_MAX_LINES files
@@ -179,12 +183,26 @@ def is_team(permission: dict) -> bool:
     permission: what the account holds on the repository now, whether through
     the organization, a team or a direct invitation. The pull_request event's
     `author_association` is not used: it is fixed when the event is made, so
-    a queued or re-run job would still see a removed collaborator as one. An
-    answer without the permissions is not team; a lookup that fails raises
-    in fetch_ctx and stops the run before any write.
+    a queued or re-run job would still see a removed collaborator as one.
+
+    The answer says it three ways, and any one is enough: `role_name` (the
+    role itself), `permission` (the base level, which reports triage as read
+    and maintain as write) and `user.permissions` (one flag per level, which
+    GitHub's documented example leaves out and which is what tells for a
+    custom role). An answer that names no qualifying level and is not a plain
+    read or none settles nothing: SystemExit, so that an unexpected answer is
+    never a reason to close. A lookup that fails raises in fetch_ctx.
     """
     held = (permission.get("user") or {}).get("permissions") or {}
-    return any(held.get(name) is True for name in TEAM_PERMISSIONS)
+    if (
+        permission.get("role_name") in TEAM_ROLES
+        or permission.get("permission") in TEAM_BASE_PERMISSIONS
+        or any(held.get(name) is True for name in TEAM_PERMISSIONS)
+    ):
+        return True
+    if permission.get("permission") in ("read", "none"):
+        return False
+    raise SystemExit(f"permission lookup settled nothing: {permission!r}")
 
 
 def is_docs_file(filename: str) -> bool:
@@ -270,11 +288,16 @@ def close_comment() -> str:
     """The close message. Machine-readable block last (vLLM pattern)."""
     headline = f"**Thanks for your interest in {PROJECT_NAME} — closing this PR under our contribution policy.**"
     docs = ", ".join(f"`{glob}`" for glob in DOCS_GLOBS)
+    where, fixes = "in this repository", "`Fixes #NNN`"
+    if ACCEPTED_ISSUE_REPOS:
+        others = " or ".join(f"`{name}`" for name in sorted(ACCEPTED_ISSUE_REPOS))
+        where = f"in this repository, or in {others},"
+        fixes = "`Fixes #NNN`, or `Fixes owner/repo#NNN` for an issue elsewhere"
     return f"""{COMMENT_MARKER}
 {headline}
 
 This repository asks contributors who aren't on our qualified roster to start
-from an open issue in this repository that a maintainer has labeled
+from an open issue {where} that a maintainer has labeled
 `accepted`, instead of an unsolicited PR — whether or not you've contributed here before, and whoever filed the
 issue. Reviewing a PR is time-consuming; agreeing on a direction in an issue
 first is much easier. This policy spends review time on work the project has
@@ -286,7 +309,7 @@ agreed it wants, and spares you writing code we can't merge.
 meets it and no existing issue covers it, [open an issue](../issues/new)
 describing it with evidence (a reproduction or failing test helps a lot); if
 an issue exists, add your evidence there. Maintainers triage frequently; if
-the issue is labeled `accepted`, reference it from your PR (`Fixes #NNN`).
+the issue is labeled `accepted`, reference it from your PR ({fixes}).
 `good first issue` counts as `accepted`. Once a linked issue is accepted and
 none is deferred or maintainer-only, comment on the PR asking a maintainer to
 reopen it. The gate will check it again.
@@ -433,10 +456,12 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
     query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) {
+          createdAt
           closingIssuesReferences(first: 100) {
             pageInfo { hasNextPage }
             nodes {
               state
+              closedAt
               repository { nameWithOwner }
               labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
             }
@@ -455,22 +480,27 @@ def fetch_ctx(repo: str, pr_number: int, author: str, author_id: int) -> dict:
         "-F",
         f"number={pr_number}",
     )
-    references = data["data"]["repository"]["pullRequest"]["closingIssuesReferences"]
+    pull_request = data["data"]["repository"]["pullRequest"]
+    references = pull_request["closingIssuesReferences"]
     # A label the gate did not read could pass or close the PR, so it decides
     # nothing on a partial answer.
     if references["pageInfo"]["hasNextPage"] or any(
         issue["labels"]["pageInfo"]["hasNextPage"] for issue in references["nodes"]
     ):
         raise SystemExit("more linked issues or labels than one page — not deciding")
-    # Only open issues count: a closed one is settled, and an old accepted
-    # issue would otherwise pass whoever links it.
+    # An issue counts while it is open, and after that only if it was closed
+    # since this PR was opened: with paired fixes (ts-mono, then the
+    # repository that pins it) the first merge closes the issue both link.
+    # One closed before the PR existed is settled, and an old accepted issue
+    # would otherwise pass whoever links it. ISO 8601 UTC compares as text.
+    opened = pull_request["createdAt"]
     linked_issues = [
         {
             "repo": issue["repository"]["nameWithOwner"],
             "labels": [label["name"] for label in issue["labels"]["nodes"]],
         }
         for issue in references["nodes"]
-        if issue["state"] == "OPEN"
+        if issue["state"] == "OPEN" or (issue["closedAt"] or "") >= opened
     ]
 
     return {

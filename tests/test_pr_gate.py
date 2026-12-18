@@ -569,7 +569,30 @@ def test_close_comment_says_which_files_are_docs_and_where_issues_count(monkeypa
     human = " ".join(pr_gate.close_comment().split())
     assert "`README.md`, `guide/*.md`" in human
     assert "always welcome" not in human
-    assert "in this repository" in human
+    # local only: no other repository is named, and the short form is shown
+    assert "an open issue in this repository that" in human
+    assert "(`Fixes #NNN`)" in human and "owner/repo" not in human
+
+
+def test_close_comment_names_the_other_repositories_whose_issues_count(monkeypatch):
+    # Or someone with an accepted issue upstream files a duplicate here.
+    repos = {"ukgovernmentbeis/inspect_ai", "meridianlabs-ai/inspect_scout"}
+    monkeypatch.setattr(pr_gate, "ACCEPTED_ISSUE_REPOS", repos)
+    human = " ".join(pr_gate.close_comment().split())
+    assert (
+        "in this repository, or in `meridianlabs-ai/inspect_scout` or `ukgovernmentbeis/inspect_ai`,"
+        in human
+    )
+    assert "`Fixes owner/repo#NNN`" in human
+
+
+def test_policy_says_an_issue_elsewhere_can_count():
+    sentence = (
+        "Link an open, accepted issue in this repository or in another "
+        "repository the project explicitly allows."
+    )
+    for name in ("CONTRIBUTING.md", "AGENTS.md"):
+        assert sentence in " ".join((POLICY / name).read_text().split()), name
 
 
 def test_label_descriptions_say_what_the_gate_does_with_them():
@@ -622,12 +645,21 @@ def test_pr_created_at_policy_start_is_not_grandfathered():
 # --- fetch layer: linked issues carry their repository ---
 
 
+LEGACY = {"none": "none", "read": "read", "triage": "read", "write": "write"}
+LEGACY |= {"maintain": "write", "admin": "admin"}
+
+
 def permission(level, user_id=999999):
-    """GET /collaborators/{user}/permission, cut down to what the gate reads."""
+    """GET /collaborators/{user}/permission, cut down to what the gate reads.
+
+    `permission` is GitHub's base level, which reports triage as read and
+    maintain as write; `role_name` is the role itself.
+    """
     rank = ["pull", "triage", "push", "maintain", "admin"]
     held = {"none": -1, "read": 0, "triage": 1, "write": 2, "maintain": 3, "admin": 4}
     return {
-        "permission": level,
+        "permission": LEGACY[level],
+        "role_name": level,
         "user": {
             "id": user_id,
             "permissions": {k: i <= held[level] for i, k in enumerate(rank)},
@@ -635,7 +667,7 @@ def permission(level, user_id=999999):
     }
 
 
-@pytest.mark.parametrize(
+TEAM_OR_NOT = pytest.mark.parametrize(
     ("level", "team"),
     [
         ("admin", True),
@@ -647,15 +679,48 @@ def permission(level, user_id=999999):
         ("none", False),
     ],
 )
+
+
+@TEAM_OR_NOT
 def test_team_is_whoever_holds_triage_or_more_right_now(level, team):
     assert pr_gate.is_team(permission(level)) is team
 
 
-@pytest.mark.parametrize(
-    "answer", [{}, {"user": None}, {"user": {"permissions": None}}]
-)
-def test_an_answer_without_permissions_is_not_team(answer):
+@TEAM_OR_NOT
+def test_team_is_read_without_the_per_permission_flags(level, team):
+    # GitHub's documented example answer has no `user.permissions`.
+    answer = permission(level)
+    del answer["user"]["permissions"]
+    assert pr_gate.is_team(answer) is team
+
+
+def test_githubs_documented_example_answer_is_team():
+    example = {"permission": "admin", "role_name": "admin", "user": {"id": 1}}
+    assert pr_gate.is_team(example) is True
+
+
+def test_a_custom_role_counts_by_what_it_grants():
+    answer = permission("triage")
+    answer["role_name"] = "release-helper"
+    assert pr_gate.is_team(answer) is True
+    answer = permission("read")
+    answer["role_name"] = "docs-reader"
     assert pr_gate.is_team(answer) is False
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        {"user": None},
+        {"permission": None, "user": {"permissions": None}},
+        {"permission": "something-new", "role_name": "something-new"},
+    ],
+)
+def test_an_answer_that_settles_nothing_stops_the_run(answer):
+    # Neither a qualifying role nor a plain read/none: not a reason to close.
+    with pytest.raises(SystemExit, match="permission"):
+        pr_gate.is_team(answer)
 
 
 def test_fetch_ctx_asks_for_the_authors_current_permission(monkeypatch, tmp_path):
@@ -739,11 +804,15 @@ def test_the_event_s_author_association_is_not_read():
     assert "author_association" not in (REPO / "pr-gate" / "action.yml").read_text()
 
 
+PR_OPENED = "2026-09-15T12:00:00Z"
+
+
 def graphql_response(nodes, more_issues=False, more_labels=False):
     for node in nodes:
         node["labels"].setdefault("pageInfo", {"hasNextPage": more_labels})
     refs = {"nodes": nodes, "pageInfo": {"hasNextPage": more_issues}}
-    return {"data": {"repository": {"pullRequest": {"closingIssuesReferences": refs}}}}
+    pr = {"createdAt": PR_OPENED, "closingIssuesReferences": refs}
+    return {"data": {"repository": {"pullRequest": pr}}}
 
 
 @pytest.mark.parametrize(
@@ -766,9 +835,10 @@ def test_linked_issues_or_labels_beyond_one_page_stop_the_run(
         pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
 
 
-def node(labels, state="OPEN", repo=LOCAL_REPO):
+def node(labels, state="OPEN", repo=LOCAL_REPO, closed_at=None):
     return {
         "state": state,
+        "closedAt": closed_at,
         "repository": {"nameWithOwner": repo},
         "labels": {"nodes": [{"name": name} for name in labels]},
     }
@@ -785,15 +855,30 @@ def linked(monkeypatch, tmp_path, nodes):
     return pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 999999)
 
 
-def test_a_closed_accepted_issue_grants_nothing(monkeypatch, tmp_path):
+def test_an_issue_closed_before_the_pr_was_opened_grants_nothing(monkeypatch, tmp_path):
     # Otherwise any old accepted issue is a pass for whoever links it.
-    ctx = linked(monkeypatch, tmp_path, [node(["accepted"], state="CLOSED")])
+    old = node(["accepted"], state="CLOSED", closed_at="2026-09-15T11:59:59Z")
+    ctx = linked(monkeypatch, tmp_path, [old])
     assert ctx["linked_issues"] == []
     assert pr_gate.decide(ctx).tier == "needs-issue"
 
 
-def test_a_closed_deferred_issue_does_not_veto(monkeypatch, tmp_path):
-    nodes = [node(["deferred"], state="CLOSED"), node(["accepted"])]
+def test_an_issue_closed_while_the_pr_was_open_still_counts(monkeypatch, tmp_path):
+    # Paired fixes: the ts-mono PR merges first and closes the issue both
+    # link; the scout PR's next push must not find itself unlinked.
+    closed = node(["accepted"], state="CLOSED", closed_at="2026-09-20T08:00:00Z")
+    ctx = linked(monkeypatch, tmp_path, [closed])
+    assert pr_gate.decide(ctx).tier == "issue-approved"
+
+
+def test_a_closed_issue_without_a_closing_time_grants_nothing(monkeypatch, tmp_path):
+    ctx = linked(monkeypatch, tmp_path, [node(["accepted"], state="CLOSED")])
+    assert ctx["linked_issues"] == []
+
+
+def test_a_deferred_issue_closed_before_the_pr_does_not_veto(monkeypatch, tmp_path):
+    old = node(["deferred"], state="CLOSED", closed_at="2026-01-01T00:00:00Z")
+    nodes = [old, node(["accepted"])]
     ctx = linked(monkeypatch, tmp_path, nodes)
     assert pr_gate.decide(ctx).tier == "issue-approved"
 
@@ -866,11 +951,13 @@ def test_fetch_ctx_records_linked_issue_repository(monkeypatch, tmp_path):
             [
                 {
                     "state": "OPEN",
+                    "closedAt": None,
                     "repository": {"nameWithOwner": LOCAL_REPO},
                     "labels": {"nodes": [{"name": "accepted"}]},
                 },
                 {
                     "state": "OPEN",
+                    "closedAt": None,
                     "repository": {"nameWithOwner": FOREIGN_REPO},
                     "labels": {"nodes": [{"name": "deferred"}]},
                 },
@@ -1618,6 +1705,9 @@ def test_stale_action_closes_prs_only_from_the_callers_start_date():
     assert settings["exempt-draft-pr"] is True
     assert settings["start-date"] == "${{ inputs.start-date }}"
     assert action["inputs"]["start-date"]["required"] is True
+    # One input: the pinned action already defaults to the job token.
+    assert list(action["inputs"]) == ["start-date"]
+    assert "repo-token" not in settings
 
 
 def check_start_date(env):
