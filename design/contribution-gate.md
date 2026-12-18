@@ -77,7 +77,12 @@ contributors; this section gives the shape and the reasons. A PR passes if
 its author is on the qualified list, is team (below), the PR carries the
 `qualified` label, it is a trivial docs fix, or a linked issue is
 `accepted`. A linked issue counts while it is open, and after that only if
-it was closed since the PR was opened. An issue closed before the PR existed
+it was closed since the PR was opened. A closed issue grants acceptance only
+if it was closed as completed: closing one as not planned withdraws it,
+whether or not the label came off (inspect_ai#6692 kept `accepted` after
+such a close, and inspect_ai#6746 kept `good first issue`). Its `deferred`
+or `maintainer-only` label vetoes whatever the reason it was closed. An
+issue closed before the PR existed
 grants nothing and vetoes nothing: an old accepted issue would otherwise
 pass whoever links it.
 
@@ -284,9 +289,15 @@ Five conditions on those PRs:
   seen to run the gate in dry run.
 
 - **The trial is seven days in which the gate can judge PRs.**
-  `policy-start` is the day the first PR merges, never a later date: PRs
-  opened before it are exempt, so a trial that ended at `policy-start` would
-  have judged nothing. `sync-labels` reads `labels.json` from its own pinned
+  `policy-start` and the stale closer's `start-date` are one UTC time, the
+  cutoff, and it is never earlier than the moment the rule is published in
+  that repository. Midnight on the merge day would not do: a PR opened that
+  morning, before the text merged, would fall under a rule its author could
+  not have read (inspect_scout#802 and #803 were opened two hours before
+  that repository's policy merged). So the rollout PR names a cutoff a
+  little ahead, says so in its description, and merges before it. PRs opened
+  before the cutoff are exempt, so the trial is counted from it and not
+  from the merge. `sync-labels` reads `labels.json` from its own pinned
   commit, so the first PR moves the `sync-labels` pin as well as the policy
   check's. The seven days are counted from the latest of three moments: the
   workflow seen running in dry run on a PR from a fork, the labels
