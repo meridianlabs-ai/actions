@@ -1,8 +1,9 @@
 name: PR gate
 description: >-
-  Enforce the contribution policy on a pull request into the default branch:
-  pass it or, with dry-run "false", comment on and close it (by default only
-  label it `gate-dry-run`). The rules are in pr_gate.py's header.
+  Enforce the contribution policy on pull requests into the default branch:
+  pass each or, with dry-run "false", comment on and close it (by default only
+  label it `gate-dry-run`). Runs for one pull request on its events, and for
+  every open one daily or by hand. The rules are in pr_gate.py's header.
 
 # The rules are in pr_gate.py's header. The qualified list is qualified.yml at
 # the root of this repository, at the pinned commit, plus the calling repo's
@@ -15,14 +16,21 @@ description: >-
 #       # synchronize and edited re-check a PR whose files or closing
 #       # references changed after it passed.
 #       types: [opened, reopened, ready_for_review, synchronize, edited]
+#     # The daily check: every open PR, judged from its state at that time.
+#     # A label on an issue or a PR starts no run, so this is what acts on it.
+#     schedule:
+#       - cron: "17 6 * * *"
+#     # By hand; like the daily check, it acts only from the default branch.
+#     workflow_dispatch:
 #   permissions: {}
 #   concurrency:
-#     group: pr-gate-${{ github.event.pull_request.number }}
+#     # One PR's runs queue behind each other; the daily check has its own queue.
+#     group: pr-gate-${{ github.event.pull_request.number || 'daily' }}
 #     cancel-in-progress: false
 #   jobs:
 #     gate:
 #       # `edited` also fires on closed and merged PRs.
-#       if: github.event.pull_request.draft == false && github.event.pull_request.state == 'open'
+#       if: github.event_name != 'pull_request_target' || (github.event.pull_request.draft == false && github.event.pull_request.state == 'open')
 #       runs-on: ubuntu-latest
 #       permissions:
 #         contents: read
@@ -38,6 +46,12 @@ description: >-
 # Only pull requests into the default branch are gated: GitHub ignores
 # `Fixes #NNN` on any other target, so the gate leaves those alone. A pull
 # request retargeted to the default branch fires `edited` and is gated then.
+#
+# The daily and manual runs stop, with nothing written, unless they run from
+# the default branch: a manual run uses the workflow file of the branch it is
+# started from, and an unmerged one could set dry-run "false". In those runs
+# a pull request that cannot be judged is reported and skipped, and the run
+# ends red; the others are still judged.
 #
 # SECURITY: pull_request_target gives the job a write token. The calling
 # workflow must check nothing out and run nothing from the pull request.
@@ -82,11 +96,11 @@ runs:
         # `github-actions[bot]`.
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
+        # The one value taken from the event; empty on a daily or manual run.
         PR_NUMBER: ${{ github.event.pull_request.number }}
-        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
-        PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
-        PR_EVENT_ACTION: ${{ github.event.action }}
+        EVENT_NAME: ${{ github.event_name }}
+        # A daily or manual run acts only from the default branch.
+        RUN_REF: ${{ github.ref }}
         DRY_RUN: ${{ inputs.dry-run }}
         POLICY_START: ${{ inputs.policy-start }}
         DOCS_GLOBS: ${{ inputs.docs-globs }}

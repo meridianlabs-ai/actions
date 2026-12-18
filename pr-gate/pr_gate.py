@@ -7,8 +7,10 @@ and copyright notice are in pr-gate/LICENSE-inspect_ai. This header is the
 full statement of the rule for maintainers; README.md and action.yml point
 here, and policy/CONTRIBUTING.md states it for contributors.
 
-Runs from the pr-gate composite action, in a caller's workflow on
-pull_request_target. Only PRs into the repository's default branch are gated:
+Runs from the pr-gate composite action, in a caller's workflow: on
+pull_request_target for the PR the event is about, and once a day (and by
+hand) for every open PR (the daily check, below). Only PRs into the
+repository's default branch are gated:
 GitHub ignores closing keywords (`Fixes #NNN`) on any other target, so an
 accepted fix there would look unlinked. Passes a PR if ANY of:
   1. author's account id is in the shared qualified.yml (at the
@@ -48,8 +50,9 @@ Vetoes (checks 1-3 still pass — a human vouching for the PR outranks):
   - a linked closing issue labeled `maintainer-only` closes the PR regardless
     of checks 4-5 — the project wants the work but has reserved it for a
     maintainer. `deferred` is checked first when an issue carries both.
-Otherwise: comment + close (DRY_RUN: apply the `gate-dry-run` label only;
-the label is not taken off when the PR later passes).
+Otherwise: comment + close (DRY_RUN: apply the `gate-dry-run` label only).
+A PR that carries `gate-dry-run` and now passes has the label taken off, in
+either mode.
 Before every write, in either mode, the gate decides again from fresh linked
 issues and labels and reads the PR again. It leaves the PR alone if the
 verdict is no longer the same (an issue was accepted meanwhile), or the PR
@@ -59,13 +62,30 @@ stops with nothing more written (the PR stays open and the job shows red).
 The gate re-runs when a PR is pushed to or its description is edited, so a
 PR that passed can be closed later. Labelling starts no run: `qualified` on
 a PR, or `accepted` or `deferred` on its issue, takes effect at the PR's
-next push, edit or reopen. The explanatory comment is posted on
-every close except a reopen that fails again, which is closed again without
-repeating it; only a comment posted by the gate's own identity (the Actions
-token) with the marker counts as already posted, not anyone else's comment
-carrying the marker.
+next push, edit or reopen, or at the next daily check, whichever comes
+first. The explanatory comment is keyed on the reason for the close, not on
+what started the run: it is posted unless the gate's latest comment on the
+PR already gives the same reason (each comment names its reason next to the
+marker). So a PR that was commented on and not closed, or reopened and
+failing the same way, is closed without the same text twice, and a close for
+a different reason is explained. Only a comment posted by the gate's own
+identity (the Actions token) with the marker counts, not anyone else's
+comment carrying the marker.
 PRs created before POLICY_START are never gated — the policy applies going
 forward; the pre-existing queue is dispositioned by hand.
+
+The daily check (a `schedule` or `workflow_dispatch` run) judges every open,
+non-draft PR into the default branch created at or after POLICY_START, each
+from what the API says about it at that moment, through the same steps as a
+PR's own run. Two rules are its own. A PR that cannot be judged (a lookup
+that errors, an issue list that cannot be read whole, a refused write) gets
+no further write; its number and the reason are printed, the run goes on to
+the next PR, and it ends red. And it acts only from the repository's default
+branch: on any other ref it stops before it reads a PR or writes anything,
+because a manual run uses the workflow file of the branch it was started
+from. A PR's own run and the daily check can judge the same PR at the same
+time; each decides again before every write, and the worst case is the same
+comment posted twice.
 
 The gate never applies `qualified` itself (inspect_ai's copy labels every
 qualified-tier pass). The label passes a PR by itself from then on, so a
@@ -78,10 +98,11 @@ commit of the action, never from PR head, and the caller checks nothing
 out. It reads only API data and never passes PR title/body
 through a shell.
 
-Environment: GH_TOKEN, GH_REPO ("owner/name"), PR_NUMBER, PR_AUTHOR (the
-login in the event; the live one is used), PR_AUTHOR_ID (numeric — the
-account the run is for, matched against qualified.yml and the live PR),
-PR_CREATED_AT (ISO 8601), PR_EVENT_ACTION (the pull_request event's action),
+Environment: GH_TOKEN, GH_REPO ("owner/name"), EVENT_NAME (what started
+the run: pull_request_target, schedule or workflow_dispatch; anything else
+stops it), PR_NUMBER (pull_request_target only; the one value taken from the
+event: the author, dates, labels and state are read from the API), RUN_REF
+(the run's ref, for the daily check's default-branch rule),
 DRY_RUN (only the exact value "false" closes; anything else is a dry run).
 Per repository: POLICY_START (required, ISO 8601 UTC, e.g.
 2027-01-05T00:00:00Z), DOCS_GLOBS (space-separated fnmatch patterns),
@@ -144,6 +165,14 @@ QUALIFIED_ODD_CHARACTER = re.compile(
     "[\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029]"
 )
 COMMENT_MARKER = "<!-- meridian-pr-gate -->"
+# Follows the marker in every comment and names the reason for the close (the
+# verdict's tier), so a later run can tell which explanation the PR last got.
+COMMENT_REASON = re.compile(r"<!-- meridian-pr-gate-reason: ([a-z-]+) -->")
+DRY_RUN_LABEL = "gate-dry-run"
+# What starts a run. The first is about one PR; the other two judge every open
+# PR and are allowed only from the default branch (see sweep).
+PR_EVENT = "pull_request_target"
+SWEEP_EVENTS = ("schedule", "workflow_dispatch")
 # The identity the gate posts as: the workflow's GITHUB_TOKEN. A comment only
 # counts as the gate's own if this account posted it, so a marker pasted into
 # someone else's comment cannot stand in for the gate's explanation.
@@ -331,6 +360,7 @@ def close_comment() -> str:
         where = f"in this repository, or in {others},"
         fixes = "`Fixes #NNN`, or `Fixes owner/repo#NNN` for an issue elsewhere"
     return f"""{COMMENT_MARKER}
+<!-- meridian-pr-gate-reason: needs-issue -->
 {headline}
 
 This repository asks contributors who aren't on our qualified roster to start
@@ -378,6 +408,7 @@ def deferred_close_comment() -> str:
     """Close message when a linked issue is labeled `deferred`."""
     headline = "**Thanks for the contribution! The issue this addresses is currently deferred.**"
     return f"""{COMMENT_MARKER}
+<!-- meridian-pr-gate-reason: deferred -->
 {headline}
 
 The linked issue is labeled `deferred`, which means maintainers have decided
@@ -408,6 +439,7 @@ def maintainer_only_close_comment() -> str:
     """Close message when a linked issue is labeled `maintainer-only`."""
     headline = "**Thanks for the contribution! The issue this addresses is reserved for maintainers.**"
     return f"""{COMMENT_MARKER}
+<!-- meridian-pr-gate-reason: maintainer-only -->
 {headline}
 
 The linked issue is labeled `maintainer-only`: we want this work done, but a
@@ -432,6 +464,15 @@ Do not reopen this PR, open a variant of it, or file a duplicate issue. If you h
 add it as a comment on the linked issue and stop.
 ```
 """
+
+
+def comment_for(tier: str) -> str:
+    """The explanation for a close verdict's tier."""
+    if tier == "deferred":
+        return deferred_close_comment()
+    if tier == "maintainer-only":
+        return maintainer_only_close_comment()
+    return close_comment()
 
 
 # ---------------------------------------------------------------- fetch layer
@@ -583,8 +624,16 @@ def is_gate_comment(comment: dict) -> bool:
     )
 
 
+def comment_reason(comment: dict) -> str | None:
+    """The reason one of the gate's own comments gives, if it names one."""
+    if not is_gate_comment(comment):
+        return None
+    found = COMMENT_REASON.search(comment.get("body") or "")
+    return found.group(1) if found else None
+
+
 def live_pr(repo: str, pr_number: int) -> dict:
-    """The PR as it is now: a queued run's event payload can be out of date."""
+    """The PR as it is now. Everything the gate knows about a PR is read here."""
     pr: dict = gh_json(f"repos/{repo}/pulls/{pr_number}")
     return pr
 
@@ -605,7 +654,7 @@ def pr_changed(before: dict, after: dict) -> bool:
     against it: when a commit the PR shares lands there, what is left can be
     a different, smaller change from the one this run judged. A move of the
     target starts no run for the PR, so a PR left alone for this reason is
-    judged on its next event.
+    judged on its next event or by the next daily check.
     """
     return (
         before["head"]["sha"] != after["head"]["sha"]
@@ -642,7 +691,7 @@ def still_as_decided(
     ):
         print("PR changed, closed or became a draft during this run — leaving it alone")
         return False
-    if has_label(after, "qualified"):
+    if verdict.verdict == "close" and has_label(after, "qualified"):
         print("labelled `qualified` during this run — leaving it alone")
         return False
     return True
@@ -652,9 +701,18 @@ def has_label(pr: dict, name: str) -> bool:
     return any(label["name"].lower() == name for label in pr["labels"])
 
 
-def already_commented(repo: str, pr_number: int) -> bool:
+def already_explained(repo: str, pr_number: int, tier: str) -> bool:
+    """True if the gate's latest comment on the PR gives this reason.
+
+    Keyed on the reason, not on what started the run: a PR that got the
+    comment and was not closed (the recheck stopped the run), or was reopened
+    and fails the same way, is closed without the same text twice. A close
+    for a different reason is explained. A comment from before reasons were
+    recorded names none, so the explanation is posted once more.
+    """
     comments = gh_json(f"repos/{repo}/issues/{pr_number}/comments", "--paginate")
-    return any(is_gate_comment(c) for c in comments)
+    ours = [c for c in comments if is_gate_comment(c)]
+    return bool(ours) and comment_reason(ours[-1]) == tier
 
 
 def check_settings() -> None:
@@ -673,68 +731,82 @@ def check_settings() -> None:
             raise SystemExit(f"ACCEPTED_ISSUE_REPOS entry must be owner/name: {name!r}")
 
 
-def main() -> int:
-    check_settings()
-    repo = os.environ["GH_REPO"]
-    pr_number = int(os.environ["PR_NUMBER"])
-    author = os.environ["PR_AUTHOR"]
-    author_id = int(os.environ["PR_AUTHOR_ID"])
-    action = os.environ["PR_EVENT_ACTION"]
-    dry_run = os.environ.get("DRY_RUN", "true") != "false"
+def gate_one(repo: str, pr_number: int, dry_run: bool) -> None:
+    """Judge one PR from what the API says about it now, and act on it.
 
-    created_at = os.environ["PR_CREATED_AT"]
-    if is_grandfathered(created_at):
-        print(f"created {created_at}, before policy start — grandfathered")
-        return 0
-
+    Nothing here comes from an event: the daily run and a PR's own run go
+    through the same steps. Raises if anything cannot be read whole or a
+    write is refused, with no further write for this PR.
+    """
     before = live_pr(repo, pr_number)
-    # The event's login can be out of date after a rename; the id never is.
-    if before["user"]["id"] != author_id:
-        raise SystemExit("the PR's author is not the account this run started for")
-    author = before["user"]["login"]
+    created_at = before["created_at"]
+    if is_grandfathered(created_at):
+        print(
+            f"#{pr_number}: created {created_at}, before policy start — grandfathered"
+        )
+        return
+    if not is_open_and_ready(before):
+        print(f"#{pr_number}: closed or a draft — gate does not apply")
+        return
     if not targets_default_branch(before):
-        print("not into the default branch — gate does not apply")
-        return 0
-    ctx = fetch_ctx(repo, pr_number, author, author_id)
-    v = decide(ctx)
-    print(f"verdict={v.verdict} tier={v.tier} reason={v.reason} dry_run={dry_run}")
+        print(f"#{pr_number}: not into the default branch — gate does not apply")
+        return
+    author = before["user"]["login"]
+    author_id = before["user"]["id"]
+    v = decide(fetch_ctx(repo, pr_number, author, author_id))
+    print(
+        f"#{pr_number}: verdict={v.verdict} tier={v.tier} reason={v.reason} "
+        f"dry_run={dry_run}"
+    )
 
     if v.verdict == "pass":
-        return 0
-
-    repeat = not dry_run and action == "reopened" and already_commented(repo, pr_number)
-
-    # A queued run can start after the PR was closed; `already_commented`
-    # above took time too.
-    if not still_as_decided(before, v, repo, pr_number, author_id):
-        return 0
+        # The label says "the gate would close this". Once that is no longer
+        # so, it comes off, in either mode.
+        if has_label(before, DRY_RUN_LABEL) and still_as_decided(
+            before, v, repo, pr_number, author_id
+        ):
+            gh(
+                "api",
+                "-X",
+                "DELETE",
+                f"repos/{repo}/issues/{pr_number}/labels/{DRY_RUN_LABEL}",
+            )
+            print(f"removed `{DRY_RUN_LABEL}` from #{pr_number}")
+        return
 
     if dry_run:
+        if has_label(before, DRY_RUN_LABEL):
+            print(f"#{pr_number}: already labelled `{DRY_RUN_LABEL}`")
+            return
+        if not still_as_decided(before, v, repo, pr_number, author_id):
+            return
         gh(
             "api",
             f"repos/{repo}/issues/{pr_number}/labels",
             "-f",
-            "labels[]=gate-dry-run",
+            f"labels[]={DRY_RUN_LABEL}",
         )
         # after the request succeeded: `gh` raises if it did not
-        print(f"applied `gate-dry-run` to #{pr_number}")
-        return 0
+        print(f"applied `{DRY_RUN_LABEL}` to #{pr_number}")
+        return
+
+    repeat = already_explained(repo, pr_number, v.tier)
+
+    # A queued run can start after the PR was closed; `already_explained`
+    # above took time too.
+    if not still_as_decided(before, v, repo, pr_number, author_id):
+        return
 
     if repeat:
-        print("reopened and gate comment already present — not repeating it")
+        print(f"#{pr_number}: the gate's latest comment already gives this reason")
     else:
-        if v.tier == "deferred":
-            body = deferred_close_comment()
-        elif v.tier == "maintainer-only":
-            body = maintainer_only_close_comment()
-        else:
-            body = close_comment()
+        body = comment_for(v.tier)
         gh("api", f"repos/{repo}/issues/{pr_number}/comments", "-f", f"body={body}")
         print(f"commented on #{pr_number} ({v.tier})")
     # Posting the comment took time: a maintainer may have endorsed the PR, or
     # its author changed it, meanwhile.
     if not still_as_decided(before, v, repo, pr_number, author_id):
-        return 0
+        return
     gh(
         "api",
         "-X",
@@ -744,7 +816,70 @@ def main() -> int:
         "state=closed",
     )
     print(f"closed #{pr_number}")
-    return 0
+
+
+def sweep(repo: str, dry_run: bool) -> int:
+    """The daily check: judge every open PR. 1 if any could not be judged.
+
+    A run no PR started uses the workflow file of whatever branch it was
+    started from, and a maintainer can start a manual one from any branch.
+    From an unmerged branch that sets `dry-run: "false"` it would close PRs
+    before that change was reviewed. So this stops, before it reads a single
+    PR, unless the run is on the repository's default branch as it is now.
+
+    One PR's failure (a lookup that errors, an issue list that cannot be
+    read whole, a refused write) ends the work on that PR only. Its number
+    and the reason are printed, the run goes on, and it ends red: a red run
+    did not judge every PR.
+    """
+    default_branch = gh_json(f"repos/{repo}")["default_branch"]
+    ref = os.environ.get("RUN_REF", "")
+    if ref != f"refs/heads/{default_branch}":
+        raise SystemExit(
+            f"a run no pull request started acts only from the default branch "
+            f"(refs/heads/{default_branch}); this one is on {ref!r}"
+        )
+    # Drafts, PRs from before the start and PRs into another branch are set
+    # aside from the list; every other PR is read again, one at a time,
+    # before it is judged.
+    eligible = sorted(
+        pr["number"]
+        for pr in gh_json(f"repos/{repo}/pulls?state=open&per_page=100", "--paginate")
+        if not pr["draft"]
+        and not is_grandfathered(pr["created_at"])
+        and targets_default_branch(pr)
+    )
+    failed: list[int] = []
+    for pr_number in eligible:
+        try:
+            gate_one(repo, pr_number, dry_run)
+        # Whatever went wrong with this PR, the next one is still judged.
+        except (Exception, SystemExit) as error:  # noqa: BLE001
+            # On one line: text from an API answer never starts a log line.
+            reason = " ".join(f"{type(error).__name__}: {error}".split())
+            print(f"could not judge #{pr_number}: {reason}")
+            failed.append(pr_number)
+    judged = len(eligible) - len(failed)
+    summary = f"daily check: judged {judged} of {len(eligible)} pull requests"
+    if failed:
+        summary += "; could not judge " + ", ".join(f"#{n}" for n in failed)
+    print(summary)
+    return 1 if failed else 0
+
+
+def main() -> int:
+    check_settings()
+    repo = os.environ["GH_REPO"]
+    dry_run = os.environ.get("DRY_RUN", "true") != "false"
+    event = os.environ.get("EVENT_NAME", "")
+    if event == PR_EVENT:
+        gate_one(repo, int(os.environ["PR_NUMBER"]), dry_run)
+        return 0
+    if event in SWEEP_EVENTS:
+        return sweep(repo, dry_run)
+    raise SystemExit(
+        f"the gate runs on {PR_EVENT}, {' or '.join(SWEEP_EVENTS)}; got {event!r}"
+    )
 
 
 if __name__ == "__main__":

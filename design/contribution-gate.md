@@ -154,8 +154,9 @@ What differs from inspect_ai's copy:
   feature branches in inspect_swe#53 and inspect_petri#6). The gate leaves
   those PRs alone; a maintainer handles them. A PR retargeted to the
   default branch is gated then.
-- **A dry run writes one thing.** It applies `gate-dry-run` to a PR it
-  would close.
+- **A dry run writes only the label.** It applies `gate-dry-run` to a PR it
+  would close. In either mode the gate takes the label off a PR that
+  carries it and now passes.
 - **The gate decides again before every write**, in both modes, including
   between its comment and the close. It fetches the linked issues and their
   labels afresh, in the repository and in any named one, and reads the PR
@@ -190,19 +191,23 @@ What differs from inspect_ai's copy:
   the other repositories don't have.
 
 The caller is a workflow on `pull_request_target`, the same shape as
-inspect_ai's:
+inspect_ai's, with a daily `schedule` and `workflow_dispatch` added for the
+daily check (below):
 
 ```yaml
 on:
   pull_request_target:
     types: [opened, reopened, ready_for_review, synchronize, edited]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
 permissions: {}
 concurrency:
-  group: pr-gate-${{ github.event.pull_request.number }}
+  group: pr-gate-${{ github.event.pull_request.number || 'daily' }}
   cancel-in-progress: false
 jobs:
   gate:
-    if: github.event.pull_request.draft == false && github.event.pull_request.state == 'open'
+    if: github.event_name != 'pull_request_target' || (github.event.pull_request.draft == false && github.event.pull_request.state == 'open')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -217,8 +222,8 @@ jobs:
 
 **Security.** `pull_request_target` gives the job a write token, so the job
 checks nothing out and runs nothing from the PR. The script reads API data
-only, takes the PR's number, author
-and dates through `env:`, and never passes the title or body through a
+only, takes the PR's number through `env:` (the author and dates are
+read from the API), and never passes the title or body through a
 shell. The action is pinned by commit SHA. `THREAT_MODEL.md` gets an entry
 for it.
 
@@ -305,7 +310,7 @@ Nine conditions on those PRs:
   `pull_request_target` run for that PR, whose log shows the verdict and
   the label being applied; the rollout notes link it. The label on the PR
   is not evidence by itself, because the daily run can apply it too, and
-  the daily run is checked separately (see the planned daily check).
+  the daily run is checked separately (see "The daily check").
 
 - **The trial is seven days in which the gate can judge PRs.**
   `policy-start` and the stale closer's `start-date` are one UTC time, the
@@ -443,14 +448,22 @@ checks:
   between its last read and the write a maintainer can still accept the
   issue or endorse the PR. More reads only narrow that.
 - **A comment without a close.** If the recheck after the comment stops
-  the run, the PR stays open with the comment on it.
+  the run, the PR stays open with the comment on it. If it still fails, its
+  next run or the next daily check closes it without repeating the comment.
 - **Changes that start no run.** A label added to or taken off an issue or
   a PR, an author's access ending, or an issue linked from the sidebar,
-  takes effect at the PR's next push, edit or reopen. The dry-run label is
-  not taken off when a PR later passes, so the labelled PRs are read
-  against their current state at the end of the trial.
+  takes effect at the PR's next push, edit or reopen, or at the next daily
+  check: up to a day later.
 - **A run that keeps failing.** Every stop on a failed read leaves the
-  PR open with a red job. A maintainer sees it; the gate does not retry.
+  PR open with a red job. A maintainer sees it; the daily check tries the
+  PR again each day and stays red while it fails.
+- **Two runs on one PR.** A PR's own run and the daily check can judge the
+  same PR at once. Each decides again before every write; the worst case is
+  the same comment posted twice.
+- **The same reason, explained once.** The comment is not repeated while
+  the gate's latest comment on the PR gives the same reason. A PR that was
+  closed, reopened once it passed, and later fails for that same reason is
+  closed again without a new comment.
 - **Re-running an old run.** It uses the workflow file, pin and settings of
   the day it first ran.
 - **The stale closer's writes are first tried on day 60.** It has no dry
@@ -461,24 +474,28 @@ checks:
   scheduled workflows in a public repository after 60 days without
   activity, which stops the stale closer in a quiet repository.
 
-## Planned next: check on a schedule as well
+## The daily check
 
-Three of the limits above (changes that start no run, a run that keeps
-failing, the stale dry-run label) have one cause: the gate only looks at a
-PR when an event for that PR arrives. A follow-up will add a daily run that
+Three limits of a gate that only looks at a PR when an event for that PR
+arrives (changes that start no run, a run that keeps failing, a dry-run
+label that stays on a PR that now passes) have that one cause. So the gate
+also runs once a day, and by hand: it
 judges every open PR opened since the start date from its live state, takes
 `gate-dry-run` off a PR that now passes, and keys the explanatory comment on
-the reason for the close, not on the event. With that in place the gate no
-longer depends on the event's payload at all. It is a separate change so
-that each stays small enough to review, and it
+the reason for the close, not on the event. Each of the gate's comments
+names its reason next to the marker, and the comment is skipped when the
+gate's latest comment on the PR already gives the same one. The gate takes
+one value from an event, the PR's number; the author, dates, labels and
+state are read from the API in both kinds of run. It was a separate change
+from the gate itself so that each stayed small enough to review, and it
 lands before the first rollout PR. A scheduled workflow runs from the
 default branch, so a repository cannot gain the daily run by moving a pin:
 its caller workflow needs the `schedule` trigger. Every repository's first
 rollout PR therefore installs the caller with both triggers
 (`pull_request_target` and a daily `schedule`, plus `workflow_dispatch`),
-in dry run, and the sample above gains them in that follow-up.
+in dry run, as the sample in `pr-gate/action.yml` shows.
 
-Two rules for that run, which the follow-up implements and tests:
+Two rules for that run:
 
 - **One PR's failure does not hide the others.** In the event-driven gate
   a failed lookup or an incomplete issue list stops the run, and the run

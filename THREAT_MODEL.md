@@ -258,8 +258,12 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   account holds on the repository now, never from the event's author
   association. If a permission lookup fails, the job stops without further
   writes. A comment already posted remains on the open PR.
-  The pull request's title and body never reach a shell, and
-  the author, number and dates arrive through `env:`. A label counts only
+  The pull request's title and body never reach a shell. Its number is
+  the one value taken from the event, through `env:`; the author, dates,
+  labels and state are read from the API. A daily or manual run takes
+  nothing from an event and acts only when it is on the default branch,
+  because a manual run uses the workflow file of the branch it is started
+  from, and an unmerged one could turn closing on. A label counts only
   from the caller's own repository or one the caller names in
   `accepted-issue-repos`, because whoever can label there can pass or close
   a pull request here. The script comments, labels and
