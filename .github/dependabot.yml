@@ -10,6 +10,7 @@ updates:
       - "/slack-release-announce"
       - "/setup-uv"
       - "/install-python-dependencies"
+      - "/stale-prs"
     schedule:
       interval: "weekly"
     cooldown:
