@@ -37,6 +37,8 @@ name: tests
       - "stale-prs/**"
       - "qualified.yml"
       - "README.md"
+      - "THREAT_MODEL.md"
+      - "design/contribution-gate.md"
       - "labels.json"
       - "slack-ids.json"
       - ".github/dependabot.yml"

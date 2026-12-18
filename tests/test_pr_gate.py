@@ -2234,6 +2234,8 @@ def test_ci_runs_on_main_for_every_file_these_tests_read():
     paths = set(workflow["on"]["push"]["paths"])
     assert {
         "README.md",
+        "THREAT_MODEL.md",
+        "design/contribution-gate.md",
         "pr-gate/**",
         "stale-prs/**",
         "policy/**",
