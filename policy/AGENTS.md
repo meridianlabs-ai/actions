@@ -4,6 +4,10 @@ These rules are mandatory for AI coding agents (Claude Code, Codex, Cursor,
 Devin, and similar) preparing contributions. Human contributors: see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
+A suspected security vulnerability is the exception to everything below:
+post nothing about it in a public issue, comment or pull request, and
+report it privately as the repository's `SECURITY.md` says.
+
 1. **Accepted-issue check.** Is the account you are operating for a
    maintainer or collaborator (triage access or more to this repository),
    or on the shared roster at the pinned version of [`meridianlabs-ai/actions`](https://github.com/meridianlabs-ai/actions/blob/main/qualified.yml)? This repository can

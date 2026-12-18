@@ -1,7 +1,7 @@
 """Tests for the PR gate (pr-gate/pr_gate.py and pr-gate/action.yml).
 
 Ported from UKGovernmentBEIS/inspect_ai tests/test_pr_gate.py with the
-script. No network: decision-core tests are pure logic, and the fetch and
+script; its licence and copyright notice are in pr-gate/LICENSE-inspect_ai. No network: decision-core tests are pure logic, and the fetch and
 enforcement layers run against a fake `gh` that records the calls.
 """
 
@@ -121,6 +121,18 @@ LOOSER_THAN_YAML = [
     "users:\n  - 123\x0c  - 456\n",  # a form feed is not a line break
     "users:\n  - 123\u2028  - 456\n",
     "users:\n  - 123\x1c  - 456\n",
+    "users:\n  - 123\t\n",  # YAML refuses a tab here; the header forbids one
+    "users:\n  - 123 \t \n",
+    "users:\t\n  - 123\n",
+    "users:\n  - 123\n\t\n",
+    "users:\n  - 123\n\t# note\n",
+    # to YAML these separators end the comment, and 456 is listed
+    "users:\n  - 123\n  # note\u2028  - 456\n",
+    "users:\n  - 123\n  # note\u2029  - 456\n",
+    "users:\n  - 123\n  # note\x85  - 456\n",
+    "users:\n  - 123\n  # note\r  - 456\n",  # a bare carriage return
+    "# top\u2028users:\n  - 123\n",
+    "users:\n  - 123\n  # note\x00\n",
 ]
 
 
@@ -626,7 +638,19 @@ def test_no_close_comment_sends_a_vulnerability_to_a_public_place(comment):
     human, _, agent = body.partition("```agent-instructions")
     for part in (human, agent):
         assert "security vulnerability" in part and PRIVATE_ROUTE in part
-        assert "privately" in part
+        # ... and says so before it asks for anything in public: a reader
+        # who stops at "comment on the linked issue and stop" has stopped
+        asks = r"evidence|issues/new|open an issue|comment"
+        before, _, after = part.partition("If you suspect a security vulnerability")
+        assert "privately" in after and re.search(asks, after)
+        assert not re.search(asks, before)
+
+
+def test_shared_texts_name_the_private_route_before_the_issue_path():
+    contributing = (REPO / "policy" / "CONTRIBUTING.md").read_text()
+    assert contributing.index(PRIVATE_ROUTE) < contributing.index("Everyone else")
+    agents = (REPO / "policy" / "AGENTS.md").read_text()
+    assert agents.index(PRIVATE_ROUTE) < agents.index("**Accepted-issue check.**")
 
 
 def test_close_comment_and_policy_agree_on_what_reopening_needs():
@@ -1330,6 +1354,43 @@ def gate_env(monkeypatch, ctx, action, dry_run):
     monkeypatch.setenv("DRY_RUN", dry_run)
 
 
+def test_dry_run_logs_the_label_only_after_it_was_applied(monkeypatch, capsys):
+    # The rollout reads this line as proof that this run wrote the label.
+    run_gate(monkeypatch, make_ctx(), dry_run="true")
+    assert "applied `gate-dry-run` to #42" in capsys.readouterr().out
+
+
+def test_a_dry_run_that_leaves_the_pr_alone_logs_no_label(monkeypatch, capsys):
+    run_gate(
+        monkeypatch,
+        make_ctx(),
+        dry_run="true",
+        prs=(live(HEAD_SHA), live(HEAD_SHA, base_sha="d" * 40)),
+    )
+    assert "applied" not in capsys.readouterr().out
+
+
+def test_a_label_request_that_fails_logs_no_label(monkeypatch, capsys):
+    fake = FakeGitHub(make_ctx(), [])
+    monkeypatch.setattr(pr_gate, "fetch_ctx", fake.fetch_ctx)
+    monkeypatch.setattr(pr_gate, "gh_json", fake.gh_json)
+
+    def refuse(*args):
+        raise subprocess.CalledProcessError(1, ["gh", *args])
+
+    monkeypatch.setattr(pr_gate, "gh", refuse)
+    gate_env(monkeypatch, make_ctx(), action="opened", dry_run="true")
+    with pytest.raises(subprocess.CalledProcessError):
+        pr_gate.main()
+    assert "applied" not in capsys.readouterr().out
+
+
+def test_enforcing_logs_the_comment_and_the_close_after_each(monkeypatch, capsys):
+    run_gate(monkeypatch, make_ctx())
+    out = capsys.readouterr().out
+    assert out.index("commented on #42") < out.index("closed #42")
+
+
 def test_close_verdict_comments_and_closes(monkeypatch):
     fake = run_gate(monkeypatch, make_ctx())
     assert len(fake.posted_comments) == 1
@@ -1838,6 +1899,22 @@ def test_repository_without_its_own_list_uses_the_shared_one(
     assert ctx["qualified_users"] == {555}
 
 
+@pytest.mark.parametrize(
+    "roster",
+    ["users:\n  - 456\t\n", "users:\n  - 123\n  # note\u2028  - 456\n"],
+    ids=["tab", "separator-in-comment"],
+)
+def test_a_malformed_local_list_stops_the_run_while_it_is_still_reading(
+    monkeypatch, settings, roster
+):
+    # Reading comes before the verdict, so nothing has been written.
+    settings.write_text("users:\n  - 555\n")
+    monkeypatch.setattr(pr_gate, "local_qualified", lambda repo: roster)
+    monkeypatch.setattr(pr_gate, "gh_json", answers(1))
+    with pytest.raises(ValueError, match="qualified.yml"):
+        pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 456)
+
+
 def test_a_misindented_local_list_stops_the_run_while_it_is_still_reading(
     monkeypatch, settings
 ):
@@ -1934,6 +2011,32 @@ def check_start_date(env):
         text=True,
         check=False,
     )
+
+
+def test_stale_close_message_points_at_reopening_not_a_new_pr():
+    # A new PR that only references the old one links no accepted issue, and
+    # is opened after a paired fix may have closed the issue: the gate would
+    # close it. Reopening keeps the PR's original date.
+    (step,) = [
+        s
+        for s in yaml.safe_load((STALE / "action.yml").read_text())["runs"]["steps"]
+        if "uses" in s
+    ]
+    message = " ".join(step["with"]["close-pr-message"].split())
+    assert message == (
+        "Closing this PR for inactivity. If you pick this up again, comment "
+        "here and ask a maintainer to reopen this PR."
+    )
+
+
+def test_ported_files_carry_the_upstream_licence():
+    notice = (REPO / "pr-gate" / "LICENSE-inspect_ai").read_text()
+    assert "Copyright (c) 2024 UK AI Security Institute" in notice
+    assert "Permission is hereby granted, free of charge" in notice
+    assert "THE SOFTWARE IS PROVIDED" in notice
+    for covered in ("pr-gate/pr_gate.py", "tests/test_pr_gate.py"):
+        assert covered in notice
+        assert "pr-gate/LICENSE-inspect_ai" in (REPO / covered).read_text()
 
 
 def test_stale_usage_asks_for_no_more_than_it_uses():

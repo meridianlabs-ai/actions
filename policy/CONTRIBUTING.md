@@ -1,5 +1,9 @@
 ## How contributions work
 
+**Security first:** a suspected vulnerability is the exception to
+everything below. Do not describe it in a public issue, comment or pull
+request; report it privately as [SECURITY.md](SECURITY.md) says.
+
 There are two paths:
 
 - **Qualified contributors**: maintainers and collaborators (anyone with
@@ -36,7 +40,8 @@ defer is wasted effort for you. If you want to show a failing test or a
 reproduction, put it in the issue.
 
 After 60 days of inactivity, a non-draft PR gets a warning. If there's no
-further activity for 7 days, it closes with an invitation to reopen. And
+further activity for 7 days, it closes; to pick it up again, comment on it
+and ask a maintainer to reopen it. And
 whatever your path, check for an existing open PR
 addressing the same problem before opening yours: duplicates are closed in favor of the earlier
 PR unless a maintainer has asked for an alternative.
@@ -57,10 +62,6 @@ The gate passes PRs from qualified contributors and PRs a maintainer labels
 `qualified`. For other PRs, a linked `deferred` or `maintainer-only` issue
 overrides acceptance and the trivial docs exception. Such a PR is closed
 automatically, even when it also links an accepted issue.
-
-**Security:** a suspected vulnerability is the exception to all of the
-above. Do not describe it in a public issue, comment or pull request;
-report it privately as [SECURITY.md](SECURITY.md) says.
 
 **Why:** like most open-source projects, we now receive a large volume of
 unrequested, often agent-generated PRs. Reviewing a PR is time-consuming;

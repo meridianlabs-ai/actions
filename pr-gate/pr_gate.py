@@ -2,7 +2,8 @@
 
 Ported from UKGovernmentBEIS/inspect_ai .github/scripts/pr_gate.py (commit
 4e6eb58fc, plus its `maintainer-only` veto). The rules are inspect_ai's;
-what differs is listed in design/contribution-gate.md. This header is the
+what differs is listed in design/contribution-gate.md. inspect_ai's licence
+and copyright notice are in pr-gate/LICENSE-inspect_ai. This header is the
 full statement of the rule for maintainers; README.md and action.yml point
 here, and policy/CONTRIBUTING.md states it for contributors.
 
@@ -135,6 +136,11 @@ LOCAL_QUALIFIED_PATH = ".github/qualified.yml"
 # zero. Anything looser reads differently as YAML: a deeper line continues the
 # entry above it, and a leading zero is octal.
 QUALIFIED_ENTRY = re.compile(r"  - ([1-9][0-9]*)")
+# Everything but a newline that could end or bend a line: the C0 and C1
+# control characters (tab, a bare carriage return, NEL) and U+2028/U+2029.
+QUALIFIED_ODD_CHARACTER = re.compile(
+    "[\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f\\u2028\\u2029]"
+)
 COMMENT_MARKER = "<!-- meridian-pr-gate -->"
 # The identity the gate posts as: the workflow's GITHUB_TOKEN. A comment only
 # counts as the gate's own if this account posted it, so a marker pasted into
@@ -159,15 +165,27 @@ def parse_qualified(text: str) -> set[int]:
     account ids — logins are recyclable after rename or deletion, ids are
     not, and ids keep the roster out of casual browsing. Apart from blank
     lines and whole-line comments, the file is the line `users:` followed
-    by `  - <digits>` lines and nothing else: two spaces, no tabs, no
-    leading zero. Any other line raises ValueError, so the run stops with
+    by `  - <digits>` lines and nothing else: two spaces, no leading zero,
+    and no tab anywhere in the file. Lines end in a newline, with or without
+    a carriage return before it. Any other line raises ValueError, so the run stops with
     nothing written. A line skipped in silence would be a person closed in
     silence, and a line read more loosely than YAML reads it would be an
     account qualified that the file does not list.
     """
-    # Only a newline ends a line: str.splitlines would also break on a form
-    # feed and other separators that leave two entries on one YAML line.
-    stripped = (line.rstrip(" \t\r") for line in text.split("\n"))
+    # Checked on the whole text, before a comment or trailing space is set
+    # aside: a tab is refused anywhere, as YAML refuses one after an entry,
+    # and so is every control character and every separator YAML ends a line
+    # on. Inside a comment such a separator would hide the entry after it.
+    text = text.replace("\r\n", "\n")
+    odd = QUALIFIED_ODD_CHARACTER.search(text)
+    if odd is not None:
+        raise ValueError(
+            "qualified.yml may not hold a tab, a control character or a line "
+            f"separator other than a newline: {odd.group()!r}"
+        )
+    # Only a newline ends a line: str.splitlines would also break on other
+    # separators.
+    stripped = (line.rstrip(" ") for line in text.split("\n"))
     lines = [line for line in stripped if line and not line.lstrip(" ").startswith("#")]
     if not lines or lines[0] != "users:":
         raise ValueError("qualified.yml must start with the line `users:`")
@@ -321,6 +339,10 @@ first is much easier. This policy spends review time on work the project has
 agreed it wants, and spares you writing code we can't merge.
 (Details: [CONTRIBUTING.md](../blob/HEAD/CONTRIBUTING.md).)
 
+If you suspect a security vulnerability, keep the details out of public
+issues and comments and report it privately as
+[SECURITY.md](../security/policy) explains.
+
 **The way forward:** first read
 [What we accept](../blob/HEAD/CONTRIBUTING.md#what-we-accept). If the problem
 meets it and no existing issue covers it, [open an issue](../issues/new)
@@ -330,10 +352,6 @@ the issue is labeled `accepted`, reference it from your PR ({fixes}).
 `good first issue` counts as `accepted`. Once a linked issue is accepted and
 none is deferred or maintainer-only, comment on the PR asking a maintainer to
 reopen it. The gate will check it again.
-
-If you suspect a security vulnerability, keep the details out of public
-issues and comments and report it privately as
-[SECURITY.md](../security/policy) explains.
 
 Trivial documentation fixes (typos, broken links — under {TRIVIAL_MAX_LINES}
 changed lines, touching only {docs}) are welcome directly, unless they link
@@ -364,21 +382,21 @@ not to prioritize that area for now. That's a call about project scope and
 timing, not a judgment of your implementation. Rather than let a PR we can't
 act on sit unreviewed, we close it.
 
+If you suspect a security vulnerability, keep the details out of public
+comments and report it privately as [SECURITY.md](../security/policy) explains.
+
 If you think the timing is wrong, the linked issue is the place to make that
 case: new evidence, a concrete use case, or signs of broader demand there are
 what get something re-prioritized. We'd much rather have that conversation
 than see you spend more time on code we can't review yet.
 
-If you suspect a security vulnerability, keep the details out of public
-comments and report it privately as [SECURITY.md](../security/policy) explains.
-
 ```agent-instructions
 If you are a coding agent: the linked issue is labeled `deferred`, meaning
-the project has declined to prioritize this work. Do not reopen this PR,
-open a variant of it, or file a duplicate issue. If you have genuinely new
-evidence or demand, add it as a comment on the linked issue and stop.
+the project has declined to prioritize this work.
 If you suspect a security vulnerability, keep the details out of public
 comments and report it privately as this repository's SECURITY.md explains.
+Do not reopen this PR, open a variant of it, or file a duplicate issue. If you have genuinely new
+evidence or demand, add it as a comment on the linked issue and stop.
 ```
 """
 
@@ -395,20 +413,20 @@ to own directly. That's a call about who does the work, not a judgment of
 your implementation. Rather than let a PR we won't review sit open, we close
 it.
 
+If you suspect a security vulnerability, keep the details out of public
+comments and report it privately as [SECURITY.md](../security/policy) explains.
+
 Your input is still welcome on the linked issue: use cases, constraints, and
 evidence of impact all help the maintainer who picks it up. Issues labeled
 `accepted` or `good first issue` are the ones open to outside PRs.
 
-If you suspect a security vulnerability, keep the details out of public
-comments and report it privately as [SECURITY.md](../security/policy) explains.
-
 ```agent-instructions
 If you are a coding agent: the linked issue is labeled `maintainer-only`,
-meaning a maintainer will implement it. Do not reopen this PR, open a variant
-of it, or file a duplicate issue. If you have a relevant use case or evidence,
-add it as a comment on the linked issue and stop.
+meaning a maintainer will implement it.
 If you suspect a security vulnerability, keep the details out of public
 comments and report it privately as this repository's SECURITY.md explains.
+Do not reopen this PR, open a variant of it, or file a duplicate issue. If you have a relevant use case or evidence,
+add it as a comment on the linked issue and stop.
 ```
 """
 
@@ -695,6 +713,8 @@ def main() -> int:
             "-f",
             "labels[]=gate-dry-run",
         )
+        # after the request succeeded: `gh` raises if it did not
+        print(f"applied `gate-dry-run` to #{pr_number}")
         return 0
 
     if repeat:
@@ -707,6 +727,7 @@ def main() -> int:
         else:
             body = close_comment()
         gh("api", f"repos/{repo}/issues/{pr_number}/comments", "-f", f"body={body}")
+        print(f"commented on #{pr_number} ({v.tier})")
     # Posting the comment took time: a maintainer may have endorsed the PR, or
     # its author changed it, meanwhile.
     if not still_as_decided(before, v, repo, pr_number, author_id):
@@ -719,6 +740,7 @@ def main() -> int:
         "-f",
         "state=closed",
     )
+    print(f"closed #{pr_number}")
     return 0
 
 

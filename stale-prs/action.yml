@@ -56,6 +56,6 @@ runs:
           this label; a push alone only delays closing. If you're waiting on
           a review from us, say so and we'll take a look.
         close-pr-message: >-
-          Closing due to inactivity per our contribution policy. If you pick it back up, comment here or open
-          a fresh PR referencing this one and we're happy to reopen.
+          Closing this PR for inactivity. If you pick this up again, comment
+          here and ask a maintainer to reopen this PR.
         operations-per-run: 200
