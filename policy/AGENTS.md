@@ -20,9 +20,11 @@ report it privately as the repository's `SECURITY.md` says.
    regardless of who filed the issue — an issue filed by the same account the
    PR comes from is fine once a maintainer accepts it, and an issue filed by
    anyone else still needs the label. Link an open, accepted issue in this repository
-   or in another repository the project explicitly allows. Without an accepted linked issue, your
-   PR will be closed automatically (the gate checks PRs opened at or after
-   this repository's policy start time). Do not open it: if your finding passes
+   or in another repository the project explicitly allows. The gate checks only non-draft PRs
+   opened at or after this repository's policy start time that target the
+   default branch. In enforcement mode it closes those PRs without an
+   accepted issue unless an exception applies. Maintainers handle other
+   targets by hand. Do not open a PR without an accepted linked issue: if your finding passes
    the checks in "Filing issues" below, file an issue and stop; open the PR
    only after a maintainer accepts the issue.
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?

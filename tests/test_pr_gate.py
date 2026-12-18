@@ -2251,3 +2251,16 @@ def test_policy_says_what_else_counts_as_accepted_and_where_the_gate_applies():
     text = " ".join((POLICY / "CONTRIBUTING.md").read_text().split())
     assert "`good first issue` counts as `accepted`" in text
     assert "default branch" in text
+    assert "It checks PRs into the default branch only" in text
+    assert "a maintainer handles the rest by hand" in text
+    # The agent text makes the same promise no wider: the gate leaves other
+    # targets, drafts and older PRs alone, and closes only when enforcing.
+    agents = " ".join((POLICY / "AGENTS.md").read_text().split())
+    assert (
+        "The gate checks only non-draft PRs opened at or after this "
+        "repository's policy start time that target the default branch. In "
+        "enforcement mode it closes those PRs without an accepted issue unless "
+        "an exception applies. Maintainers handle other targets by hand."
+    ) in agents
+    assert "PR will be closed automatically" not in agents
+    assert "open the PR only after a maintainer accepts the issue" in agents
