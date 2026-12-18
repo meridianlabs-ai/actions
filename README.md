@@ -97,7 +97,8 @@ scripts. Caller examples are in each `action.yml` header comment.
 - **`stale-prs/`** — composite action: warn on a non-draft pull request
   after 60 days without activity and close it 7 days later, for pull
   requests opened after `start-date`, which must be a real UTC date
-  and time or the action stops. It never touches issues.
+  and time or the action stops. It never touches issues, so the job needs
+  `pull-requests: write` and only `issues: read`.
 
 ## Workflows
 

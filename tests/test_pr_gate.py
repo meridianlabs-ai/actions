@@ -101,6 +101,48 @@ def test_a_list_the_gate_cannot_read_whole_is_refused(text):
         pr_gate.parse_qualified(text)
 
 
+# What a YAML library reads differently from a loose line parser: each of
+# these would hand the gate an id that the file, read as YAML, does not list.
+LOOSER_THAN_YAML = [
+    "users:\n  - 123\n    - 456\n",  # YAML: the one string "123 - 456"
+    "users:\n    - 123\n  - 456\n",  # YAML: not a document at all
+    "users:\n    - 123\n",  # four spaces where the header says two
+    "users:\n - 123\n",
+    "users:\n- 123\n",
+    "users:\n\t- 123\n",
+    "users:\n  \t- 123\n",
+    "users:\n \t - 123\n",
+    "users:\n  -\t123\n",
+    "users:\n  -  123\n",
+    "users:\n  - 0123\n",  # YAML: octal, the account 83
+    "users:\n  - 0\n",
+    "users:\n  - \u0661\u0662\u0663\n",  # digits to Python, a string to YAML
+    "users:\n  - 123\u00a0\n",
+    "users:\n  - 123\x0c  - 456\n",  # a form feed is not a line break
+    "users:\n  - 123\u2028  - 456\n",
+    "users:\n  - 123\x1c  - 456\n",
+]
+
+
+@pytest.mark.parametrize("text", LOOSER_THAN_YAML)
+def test_an_entry_not_written_exactly_as_the_header_says_is_refused(text):
+    with pytest.raises(ValueError, match="qualified.yml"):
+        pr_gate.parse_qualified(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "users:\n  - 1\n  - 22\n",
+        "users:\r\n  - 1\r\n  - 22\r\n",
+        "users:   \n  - 1  \n\n  # a note\n  - 22\n",
+        "# top\nusers:\n# flush comment\n  - 1\n",
+    ],
+)
+def test_what_the_gate_accepts_a_yaml_library_reads_the_same(text):
+    assert pr_gate.parse_qualified(text) == set(yaml.safe_load(text)["users"])
+
+
 def test_an_empty_list_is_the_key_alone():
     assert pr_gate.parse_qualified("# nobody yet\nusers:\n") == set()
 
@@ -226,9 +268,9 @@ def test_change_without_changed_lines_is_not_trivial(change):
     assert not pr_gate.is_trivial(files)
 
 
-def usage_workflow():
-    """The caller workflow in action.yml's header comment, parsed as YAML."""
-    lines = (REPO / "pr-gate" / "action.yml").read_text().splitlines()
+def usage_workflow(action=REPO / "pr-gate" / "action.yml"):
+    """The caller workflow in an action.yml's header comment, parsed as YAML."""
+    lines = action.read_text().splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("#   on:"))
     body = []
     for line in lines[start:]:
@@ -1737,6 +1779,20 @@ def test_repository_without_its_own_list_uses_the_shared_one(
     assert ctx["qualified_users"] == {555}
 
 
+def test_a_misindented_local_list_stops_the_run_while_it_is_still_reading(
+    monkeypatch, settings
+):
+    # 456 is the PR's author: read loosely, the second line would qualify
+    # them. fetch_ctx runs before the verdict, so nothing has been written.
+    settings.write_text("users:\n  - 555\n")
+    monkeypatch.setattr(
+        pr_gate, "local_qualified", lambda repo: "users:\n  - 123\n    - 456\n"
+    )
+    monkeypatch.setattr(pr_gate, "gh_json", answers(1))
+    with pytest.raises(ValueError, match="qualified.yml"):
+        pr_gate.fetch_ctx(LOCAL_REPO, 42, "somebody", 456)
+
+
 def test_shipped_qualified_list_parses_and_sits_where_the_script_looks():
     shipped = REPO / "qualified.yml"
     ids = pr_gate.parse_qualified(shipped.read_text())
@@ -1819,6 +1875,21 @@ def check_start_date(env):
         text=True,
         check=False,
     )
+
+
+def test_stale_usage_asks_for_no_more_than_it_uses():
+    workflow = usage_workflow(STALE / "action.yml")
+    assert workflow["permissions"] == {}
+    job = workflow["jobs"]["stale"]
+    (step,) = job["steps"]
+    assert step["uses"].startswith("meridianlabs-ai/actions/stale-prs@")
+    assert job["permissions"] == {
+        # warning, labelling and closing a PR
+        "pull-requests": "write",
+        # read: actions/stale lists through the issues API, and every issue
+        # setting is off, so it never writes to one
+        "issues": "read",
+    }
 
 
 @pytest.mark.parametrize(

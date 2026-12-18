@@ -7,7 +7,9 @@
 #
 # STRICT FORMAT (parsed by pr-gate/pr_gate.py, not a YAML library):
 #   - exactly one top-level key: `users:`
-#   - entries are `  - <numeric account id>` — one per line, nothing else
+#   - entries are `  - <numeric account id>` — one per line, nothing else:
+#     exactly two spaces before the dash and one after it, no tabs, no
+#     leading zero. Any other line stops the gate before it acts.
 users:
   - 70594
   - 245131

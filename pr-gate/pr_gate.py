@@ -131,7 +131,10 @@ PROJECT_NAME = (
 # actions repository, at the commit the caller pinned.
 SHARED_QUALIFIED_FILE = pathlib.Path(__file__).resolve().parent.parent / "qualified.yml"
 LOCAL_QUALIFIED_PATH = ".github/qualified.yml"
-QUALIFIED_ENTRY = re.compile(r"\s+- (\d+)")
+# Exactly two spaces, a dash, one space and an ASCII number with no leading
+# zero. Anything looser reads differently as YAML: a deeper line continues the
+# entry above it, and a leading zero is octal.
+QUALIFIED_ENTRY = re.compile(r"  - ([1-9][0-9]*)")
 COMMENT_MARKER = "<!-- meridian-pr-gate -->"
 # The identity the gate posts as: the workflow's GITHUB_TOKEN. A comment only
 # counts as the gate's own if this account posted it, so a marker pasted into
@@ -156,15 +159,16 @@ def parse_qualified(text: str) -> set[int]:
     account ids — logins are recyclable after rename or deletion, ids are
     not, and ids keep the roster out of casual browsing. Apart from blank
     lines and whole-line comments, the file is the line `users:` followed
-    by `  - <digits>` lines and nothing else. Any other line raises
-    ValueError: a line skipped in silence would be a person closed in
-    silence, so the run stops with nothing written instead.
+    by `  - <digits>` lines and nothing else: two spaces, no tabs, no
+    leading zero. Any other line raises ValueError, so the run stops with
+    nothing written. A line skipped in silence would be a person closed in
+    silence, and a line read more loosely than YAML reads it would be an
+    account qualified that the file does not list.
     """
-    lines = [
-        line.rstrip()
-        for line in text.splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
+    # Only a newline ends a line: str.splitlines would also break on a form
+    # feed and other separators that leave two entries on one YAML line.
+    stripped = (line.rstrip(" \t\r") for line in text.split("\n"))
+    lines = [line for line in stripped if line and not line.lstrip(" ").startswith("#")]
     if not lines or lines[0] != "users:":
         raise ValueError("qualified.yml must start with the line `users:`")
     users: set[int] = set()

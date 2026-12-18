@@ -13,8 +13,8 @@ description: >-
 #     stale:
 #       runs-on: ubuntu-latest
 #       permissions:
-#         pull-requests: write
-#         issues: write
+#         pull-requests: write # warn, label and close a PR
+#         issues: read         # list only: every issue setting is off
 #       steps:
 #         - uses: meridianlabs-ai/actions/stale-prs@<full commit SHA> # main
 #           with:
