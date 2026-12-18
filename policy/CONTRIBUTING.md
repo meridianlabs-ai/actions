@@ -23,7 +23,7 @@ There are two paths:
   the project explicitly allows. In enforcement mode, PRs that aren't
   linked to one are closed automatically, with a comment explaining the way
   forward. During a dry run, the gate only adds the `gate-dry-run` label to
-  PRs it would close. The gate
+  PRs it would close, and takes it off a PR that passes again. The gate
   counts open issues and issues closed as completed since the PR opened. A
   `deferred` or `maintainer-only` label on an issue closed since then still
   counts, whatever the reason it was closed. It ignores
@@ -35,7 +35,7 @@ There are two paths:
   files only, under 25 changed lines) are welcome directly. Every file
   must have at least one added or deleted line. For a rename, both paths
   must count as docs. The gate
-  checks a PR again whenever it is pushed to or edited. It checks PRs into
+  checks a PR again whenever it is pushed to or edited, and once a day. It checks PRs into
   the default branch only, because GitHub ignores `Fixes #NNN` on any other
   target; a maintainer handles the rest by hand.
 

@@ -85,9 +85,13 @@ scripts. Caller examples are in each `action.yml` header comment.
   differs from `policy/`, or when a file or its markers are missing.
 - **`pr-gate/`** — composite action: on `pull_request_target`, pass a pull
   request into the default branch or comment on it and close it, under the
-  accepted-issue rule. The rules are in the header of `pr-gate/pr_gate.py`;
+  accepted-issue rule. On `schedule` or `workflow_dispatch` it does the same
+  for every open pull request (the daily check), and only when the run is on
+  the default branch; a pull request it cannot judge is reported and
+  skipped, and that run ends red. The rules are in the header of `pr-gate/pr_gate.py`;
   `policy/CONTRIBUTING.md` states them for contributors. `dry-run` (the
-  default) only labels what it would close, with `gate-dry-run`.
+  default) only labels what it would close, with `gate-dry-run`, and takes
+  the label off a pull request that passes again.
   `policy-start` is required: pull requests opened before it are never
   touched. The calling workflow checks nothing out and runs
   nothing from the pull request.

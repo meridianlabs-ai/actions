@@ -256,10 +256,16 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   the changed files' names and line counts, labels, the author's permission,
   and the linked issues' state, labels and repositories. Whether the author is team comes from a lookup of what the
   account holds on the repository now, never from the event's author
-  association. If a permission lookup fails, the job stops without further
-  writes. A comment already posted remains on the open PR.
-  The pull request's title and body never reach a shell, and
-  the author, number and dates arrive through `env:`. A label counts only
+  association. A failed permission lookup stops further writes to that PR.
+  Any comment already posted remains. A PR event job stops immediately. A
+  daily or manual run continues with the other PRs and finishes with an
+  error.
+  The pull request's title and body never reach a shell. Its number is
+  the one value taken from the event, through `env:`; the author, dates,
+  labels and state are read from the API. A daily or manual run takes
+  nothing from an event and acts only when it is on the default branch,
+  because a manual run uses the workflow file of the branch it is started
+  from, and an unmerged one could turn closing on. A label counts only
   from the caller's own repository or one the caller names in
   `accepted-issue-repos`, because whoever can label there can pass or close
   a pull request here. The script comments, labels and
