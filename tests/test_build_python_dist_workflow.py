@@ -18,6 +18,7 @@ Run with `python3 -m pytest` from the repo root (needs pytest, PyYAML and jq).
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import tarfile
 import zipfile
@@ -267,7 +268,7 @@ def dist_files(
 
 
 def check_versions(tmp_path: Path, version: str = "1.2.3") -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", "-e", "-c", step("Check the built versions")["run"]], cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "VERSION": version}, text=True, capture_output=True, check=False)
+    return subprocess.run(["bash", "-e", "-c", step("Check the built versions")["run"]], cwd=tmp_path, env={"PATH": os.environ["PATH"], "VERSION": version}, text=True, capture_output=True, check=False)
 
 
 def test_a_build_of_the_tags_version_passes(tmp_path):

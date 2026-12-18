@@ -36,9 +36,9 @@ name: Build Python dist (reusable)
 # With `tag`, the build is of that release, for a caller whose run is not on
 # the tag: a release workflow on push to main that publishes the release
 # Release Please created in the same run. The run's commit need not be the
-# release's: Release Please releases the branch's head, so a run queued
-# behind a later push can release that push's merge, and a push can carry
-# later commits too. So the build checks out the commit the release recorded
+# release's: Release Please tags the pending release PR's merge commit,
+# which can be earlier or later than the commit that triggered the run. So
+# the build checks out the commit the release recorded
 # (its target_commitish), after checking that the release is published, the
 # tag still points at that commit and the commit is on the run's branch (see
 # release_commit in .github/scripts/release-pr-provenance.sh). It fetches no
@@ -55,8 +55,7 @@ name: Build Python dist (reusable)
 #   # the jobs in its own `needs:`, so the publish job needs both jobs; with
 #   # `needs: build` alone its `if:` reads the release-please outputs as empty
 #   # and the publish is skipped.
-#   # README.md says how to move a caller to this from `on: release`, and
-#   # how to recover a release whose build or publish failed.
+#   # README.md says how to recover a release whose build or publish failed.
 #   jobs:
 #     build:
 #       needs: release-please

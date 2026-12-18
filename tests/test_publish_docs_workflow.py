@@ -216,8 +216,8 @@ def test_the_tag_input_of_a_published_release_passes_as_its_commit(tmp_path, com
 @pytest.mark.parametrize("compare", ["behind", "diverged"])
 @pytest.mark.parametrize("head_compare", ["identical", "ahead"])
 def test_a_tag_input_whose_commit_is_on_the_runs_branch_passes(tmp_path, compare, head_compare):
-    # Release Please releases the branch's head, so a run queued behind a
-    # later push can release that push's merge, newer than the run's commit.
+    # Release Please tags the pending release PR's merge commit, which can be
+    # later than the commit that triggered the run.
     result = run_check_ref(
         tmp_path,
         "refs/heads/main",
@@ -248,6 +248,30 @@ def test_a_tag_input_whose_commit_is_not_on_the_runs_branch_is_refused(tmp_path,
     assert result.returncode == 1
     assert f"the release commit {TAG_SHA} is neither in this run's history ({RUN_SHA}) nor on its branch main" in result.stdout
     assert result.output == ""
+
+
+@pytest.mark.parametrize("compare", ["unknown", ""])
+def test_a_comparison_with_an_undocumented_status_is_refused(tmp_path, compare):
+    # GitHub documents four statuses; anything else is a failed read, not a
+    # reason to try the branch.
+    result = run_check_ref(
+        tmp_path,
+        "refs/heads/main",
+        {"0.2.72": {"tag_name": "0.2.72", "draft": False}},
+        tag="0.2.72",
+        compare=compare,
+        branches={"main": HEAD_SHA},
+        head_compare="ahead",
+    )
+    assert result.returncode == 1
+    assert f"could not compare {TAG_SHA} with the run's commit {RUN_SHA}" in result.stdout
+    assert result.output == ""
+
+
+def test_the_same_run_caller_example_needs_the_tag():
+    # Without a tag, the docs job would check the run's branch as a release ref.
+    example = WORKFLOW.read_text().split("# Caller, in a release workflow on push to main", 1)[1].split("\n\n", 1)[0]
+    assert "#       if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}" in example
 
 
 def test_the_branch_head_is_looked_up_by_its_url_encoded_name(tmp_path):

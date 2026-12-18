@@ -278,11 +278,15 @@ published_release() {
 
 # compare_status BASE HEAD
 # Prints GitHub's status of HEAD against BASE: identical, ahead (BASE is an
-# ancestor of HEAD), behind or diverged.
+# ancestor of HEAD), behind or diverged. Fails on any other answer.
 compare_status() {
-  local compare
+  local compare status
   compare="$(gh api "repos/$GH_REPO/compare/$1...$2")" || return 1
-  jq -r .status <<< "$compare"
+  status="$(jq -r .status <<< "$compare")" || return 1
+  case "$status" in
+    identical | ahead | behind | diverged) echo "$status" ;;
+    *) return 1 ;;
+  esac
 }
 
 # release_commit TAG
@@ -299,9 +303,9 @@ compare_status() {
 # published. On the branch means the run's commit (RUN_SHA, github.sha) or an
 # ancestor of it, or, when the run is on a branch (RUN_REF, github.ref, is
 # refs/heads/<branch>), an ancestor of the current head of the branch of that
-# name (not one GitHub redirects the name to): Release
-# Please reads the branch's head, not the run's commit, so a run queued
-# behind a later push can create the release of that newer merge. A failed
+# name (not one GitHub redirects the name to): Release Please tags the
+# pending release PR's merge commit, which can be earlier or later than the
+# commit that triggered the run. A failed
 # lookup has its own error, since re-running the job is its fix.
 release_commit() {
   local tag="$1" release sha encoded tagged status branch head name

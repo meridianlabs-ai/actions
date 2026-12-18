@@ -16,8 +16,8 @@ name: Publish docs (reusable)
 #   Please's releases; a release made by hand records a branch and is
 #   refused). The tag must still point at that commit, which must be on the
 #   run's branch: the run's commit, an ancestor of it, or an ancestor of the
-#   branch's current head (a run queued behind a later push can create the
-#   release of that push). The job restores the tag there. Without `tag`, it
+#   branch's current head (Release Please tags the pending release PR's merge
+#   commit, which can be later than the run's). The job restores the tag there. Without `tag`, it
 #   checks out the run's own commit. It installs the project
 #   from uv.lock and runs `quarto render`. It runs the repo's code, so it holds
 #   only the read-only job token, persists no checkout credential and uses no
@@ -51,7 +51,7 @@ name: Publish docs (reusable)
 #   jobs:
 #     docs:
 #       needs: [release-please, publish]
-#       if: ${{ needs.release-please.outputs.release_created }}
+#       if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
 #       permissions: { contents: read, pages: write, id-token: write }
 #       uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@<commit SHA on main> # main
 #       with:
