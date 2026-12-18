@@ -294,7 +294,11 @@ Seven conditions on those PRs:
   and linking no issue. A contributor's real PR that fits serves; a
   maintainer's own account cannot open it, since team passes. It must receive `gate-dry-run`, get no comment and
   stay open. That shows the workflow is allowed to run, that it reaches a
-  verdict, and that its token can write the label.
+  verdict, and that its token can write the label. The evidence is the
+  `pull_request_target` run for that PR, whose log shows the verdict and
+  the label being applied; the rollout notes link it. The label on the PR
+  is not evidence by itself, because the daily run can apply it too, and
+  the daily run is checked separately (see the planned daily check).
 
 - **The trial is seven days in which the gate can judge PRs.**
   `policy-start` and the stale closer's `start-date` are one UTC time, the
@@ -356,8 +360,7 @@ Seven conditions on those PRs:
 - **The enabling PR changes `dry-run` and nothing else about the gate.**
   It never moves the gate pin. The people the trial adds go in the
   repository's own `.github/qualified.yml`, which the gate reads live from
-  the default branch; that PR merges first, or the enabling PR carries the
-  file. Changing `dry-run` alone could close that contributor's PR on
+  the default branch, so that PR merges first. Changing `dry-run` alone could close that contributor's PR on
   their next push. If the pin has to move before enabling, a PR of its own
   moves it with dry run still on, and closing is enabled only after a
   daily run at that pin has been read. A scheduled run uses the default
@@ -430,16 +433,37 @@ rollout PR therefore installs the caller with both triggers
 (`pull_request_target` and a daily `schedule`, plus `workflow_dispatch`),
 in dry run, and the sample above gains them in that follow-up.
 
+Two rules for that run, which the follow-up implements and tests:
+
+- **One PR's failure does not hide the others.** In the event-driven gate
+  a failed lookup or an incomplete issue list stops the run, and the run
+  is about one PR. In the daily run the same failure stops every write for
+  that PR only: its number and the reason are reported, the run goes on to
+  the next PR, and it ends red if any PR could not be judged. Otherwise one
+  PR with a lasting error would keep the run from ever reaching a quiet PR
+  whose issue lost `accepted`. A red run is a partial one and does not
+  count toward a rollout condition.
+- **A run not started by a PR writes only from the default branch.** A
+  maintainer can start a manual run from any branch, and it would use that
+  branch's workflow file: from an unmerged enabling branch it would close
+  PRs with `dry-run: "false"` before that change was reviewed or merged.
+  The scheduled and manual runs therefore stop, with nothing written,
+  unless they run from the repository's default branch.
+  (`pull_request_target` always uses the base branch's file, and the gate
+  already ignores PRs into any other branch.)
+
 The daily run can find PRs the trial never labelled: one that passed when
 it was opened and whose issue then lost `accepted` starts no run and
 carries no label. So the daily run is itself tried first. Each repository
-has one successful daily run in dry run that judged at least one PR it
-should flag (the fork PR from the first condition, left open, serves), and
-the list it labels is read
+has one daily run in dry run that ended green, so it judged every eligible
+PR, and whose log shows a failing verdict for at least one PR it should
+flag (the fork PR from the first condition, left open, serves). The log is
+the evidence here too, since that PR already carries the label from its
+own event run. The list the daily run labels is read
 (from the label's history, as for the trial week, since the daily run also
-takes the label off),
-before the PR that enables closing is merged; anyone that review adds to a
-qualified list is in the enabling PR, like the additions from the trial
+takes the label off)
+before the PR that enables closing is merged; anyone that review adds goes
+in the repository's own list first, like the additions from the trial
 week.
 
 ## Not in this design
