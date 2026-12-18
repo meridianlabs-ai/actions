@@ -275,11 +275,11 @@ Each repository gets one PR that adds the shared text between markers in
 `CONTRIBUTING.md` and `AGENTS.md`, the policy text check and label sync
 where they are missing, the issue template, the stale closer, and the gate
 with `dry-run: "true"`. In dry run the gate only labels the PRs it would
-have closed. After a week, the labeled PRs are read: a real contributor
-among them is added to a qualified list. A second PR then sets
-`dry-run: "false"`.
+have closed. After a week, every PR the gate labeled in that week is read:
+a real contributor among them is added to a qualified list. A second PR then
+sets `dry-run: "false"`.
 
-Five conditions on those PRs:
+Seven conditions on those PRs:
 
 - **The gate must be allowed to run.** GitHub's default policy can block
   `pull_request_target` workflows in public repositories, and an exception
@@ -303,6 +303,38 @@ Five conditions on those PRs:
   workflow seen running in dry run on a PR from a fork, the labels
   (`gate-dry-run`, `qualified`, `maintainer-only`, `stale`) confirmed to
   exist in the repository, and `policy-start`.
+- **The list is every PR the gate flagged, not the ones still labeled.**
+  A PR can lose `gate-dry-run` during the trial and still be the evidence
+  the trial exists to collect. A maintainer who labels a flagged PR
+  `qualified` has vouched for that one PR; its author's next PR without an
+  issue would be closed. A flagged PR may also have been merged or closed
+  by the time the list is read. So the list comes from the label's history,
+  not from a search for the label: every PR that had `gate-dry-run` applied
+  since the cutoff (the repository's issue events, `labeled` with that
+  name), open, merged or closed, whether or not it still carries it. For
+  each, the question is the same: should this author be on a qualified
+  list. A PR that stopped being flagged because its issue was accepted
+  needs no addition; one that passed only through the `qualified` label
+  does. The week's failed gate runs are read as well: a PR the gate could
+  not judge has a red job and no label.
+- **The settings reproduce what the repository has published.** Where a
+  repository already tells contributors what they may send without an
+  issue, the gate's settings must allow exactly that, or the rollout PR
+  changes the published text. The known case is the docs exception: the
+  default `docs-globs` is `README.md docs/*.qmd`, and repositories publish
+  docs in other files. inspect_scout's rule allows small documentation
+  fixes and its site includes Markdown files under `docs/` (a one-line fix
+  to `docs/_llm_scanner.md` would be closed under the default), and
+  ts-mono's docs are all `docs/*.md`. Each rollout PR therefore lists the
+  files the repository publishes as documentation, sets `docs-globs` to
+  match them (inspect_scout: `README.md docs/*.qmd docs/*.md`; ts-mono:
+  `README.md docs/*.md`), and says which paths count in the repository's
+  `CONTRIBUTING.md`, outside the shared markers, since the shared text
+  says only "docs files". The gate's close comment already names the
+  globs in force. The same reading covers any other exception a
+  repository has published (ts-mono's text asks for an issue only "for
+  anything non-trivial", which the shared text replaces with the narrower
+  docs exception); the PR description says what was compared.
 - **What is enabled is what was tried.** The last dry run before closing
   is switched on uses the pin and the settings that will enforce. If the
   only change the trial calls for is adding people, the tested pin stays
@@ -377,7 +409,9 @@ in dry run, and the sample above gains them in that follow-up.
 The daily run can find PRs the trial never labelled: one that passed when
 it was opened and whose issue then lost `accepted` starts no run and
 carries no label. So the daily run is itself tried first. Each repository
-has one successful daily run in dry run, and the list it labels is read,
+has one successful daily run in dry run, and the list it labels is read
+(from the label's history, as for the trial week, since the daily run also
+takes the label off),
 before the PR that enables closing is merged; anyone that review adds to a
 qualified list is in the enabling PR, like the additions from the trial
 week.
