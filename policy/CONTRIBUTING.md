@@ -20,8 +20,10 @@ There are two paths:
   applies regardless of your contribution history here, and regardless of
   who filed the issue — what matters is that a maintainer has accepted it.
   Link an open, accepted issue in this repository or in another repository
-  the project explicitly allows. PRs that aren't linked to one are
-  closed automatically, with a comment explaining the way forward. The gate
+  the project explicitly allows. In enforcement mode, PRs that aren't
+  linked to one are closed automatically, with a comment explaining the way
+  forward. During a dry run, the gate only adds the `gate-dry-run` label to
+  PRs it would close. The gate
   counts open issues and issues closed as completed since the PR opened. A
   `deferred` or `maintainer-only` label on an issue closed since then still
   counts, whatever the reason it was closed. It ignores
@@ -68,8 +70,8 @@ directly. Use cases and evidence are still welcome as comments on the issue.
 
 The gate passes PRs from qualified contributors and PRs a maintainer labels
 `qualified`. For other PRs, a linked `deferred` or `maintainer-only` issue
-overrides acceptance and the trivial docs exception. Such a PR is closed
-automatically, even when it also links an accepted issue.
+overrides acceptance and the trivial docs exception. In enforcement mode,
+such a PR is closed automatically, even when it also links an accepted issue.
 
 **Why:** like most open-source projects, we now receive a large volume of
 unrequested, often agent-generated PRs. Reviewing a PR is time-consuming;

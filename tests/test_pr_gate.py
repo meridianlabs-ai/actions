@@ -760,7 +760,11 @@ def test_label_descriptions_say_what_the_gate_does_with_them():
     # not every outside PR: a listed author's, or one a maintainer labelled
     # `qualified`, passes a deferred or maintainer-only issue
     for name in ("deferred", "maintainer-only"):
-        assert "unqualified PRs are closed" in labels[name], name
+        # The labels are synced before a repository enforces the rule.
+        assert labels[name].endswith(
+            "linked unqualified PRs are closed in enforcement mode"
+        ), name
+        assert len(labels[name]) <= 100, name  # GitHub's limit
         assert "outside" not in labels[name], name
     for who in ({"author_id": 111222}, {"pr_labels": ["qualified"]}):
         v = pr_gate.decide(make_ctx(linked_issues=[issue(["deferred"])], **who))
@@ -2252,6 +2256,21 @@ def test_policy_says_what_else_counts_as_accepted_and_where_the_gate_applies():
     assert "`good first issue` counts as `accepted`" in text
     assert "default branch" in text
     assert "It checks PRs into the default branch only" in text
+    # The text is published while the gate is still on trial, when a PR it
+    # would close stays open with a label and no comment.
+    assert (
+        "In enforcement mode, PRs that aren't linked to one are closed "
+        "automatically, with a comment explaining the way forward."
+    ) in text
+    assert (
+        "In enforcement mode, such a PR is closed automatically, even when it "
+        "also links an accepted issue."
+    ) in text
+    assert text.count("closed automatically") == 2
+    assert (
+        "During a dry run, the gate only adds the `gate-dry-run` label to PRs "
+        "it would close."
+    ) in text
     assert "a maintainer handles the rest by hand" in text
     # The agent text makes the same promise no wider: the gate leaves other
     # targets, drafts and older PRs alone, and closes only when enforcing.
