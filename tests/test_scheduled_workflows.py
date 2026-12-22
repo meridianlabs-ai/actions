@@ -555,8 +555,13 @@ def _py314() -> str:
 
     if found := shutil.which("python3.14"):
         return found
-    r = subprocess.run(["uv", "python", "find", "--no-python-downloads", "3.14"], text=True, capture_output=True, check=True)
-    return r.stdout.strip()
+    if shutil.which("uv"):
+        r = subprocess.run(["uv", "python", "find", "--no-python-downloads", "3.14"], text=True, capture_output=True, check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        pytest.fail("Python 3.14 is not installed; tests.yml installs it")
+    pytest.skip("Python 3.14 is not installed (needed for stdlib Zstandard zipfile)")
 
 
 def _write_eval_zip(path: Path, members: dict[str, bytes] | list[tuple[str, bytes]], *, comment: bytes = b"") -> None:
@@ -660,6 +665,10 @@ def test_the_nightly_stages_and_uploads_eval_logs_only_on_failure():
         "retention-days": 14,
         "if-no-files-found": "ignore",
     }
+    # tests.yml provisions Python 3.14 so the Zstandard staging test always runs in CI.
+    test_steps = yaml.safe_load((ROOT / ".github" / "workflows" / "tests.yml").read_text())["jobs"]["pytest"]["steps"]
+    [install] = [s for s in test_steps if s.get("uses") == "./install-python-dependencies"]
+    assert install["with"]["python-version"] == "3.14"
 
 
 def test_stage_eval_logs_copies_clean_archives_and_clears_stale_stage_dir(tmp_path):
@@ -758,6 +767,14 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
         tmp_path / "logs" / "boundary.eval",
         {"samples/1.json": b"x" * 65520 + google_key.encode() + b"y" * 100},
     )
+    # Duplicate member where only the superseded first entry carried a secret:
+    # inspect_ai deliberately writes duplicate member names on sample re-log
+    # (readers take the last entry), so staging keeps the clean latest entry
+    # and strips the superseded one.
+    _write_eval_zip(
+        tmp_path / "logs" / "duplicate_superseded.eval",
+        [("samples/1.json", google_key.encode()), ("samples/1.json", b'{"clean": "latest"}')],
+    )
     _write_eval_zip(tmp_path / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
 
     r, staged = _run_stage_eval_logs(
@@ -770,7 +787,15 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
         },
     )
     assert r.returncode == 0, r.stdout + r.stderr
-    assert [p.relative_to(staged).as_posix() for p in staged.rglob("*.eval")] == ["clean.eval"]
+    assert sorted(p.relative_to(staged).as_posix() for p in staged.rglob("*.eval")) == ["clean.eval", "duplicate_superseded.eval"]
+    import zipfile
+
+    rebuilt_dup = staged / "duplicate_superseded.eval"
+    assert rebuilt_dup.read_bytes().count(b"PK\x03\x04") == 1
+    assert google_key.encode() not in rebuilt_dup.read_bytes()
+    with zipfile.ZipFile(rebuilt_dup, "r") as zf:
+        assert zf.namelist() == ["samples/1.json"]
+        assert zf.read("samples/1.json") == b'{"clean": "latest"}'
     for leaked in (stripped, stripped[:24], gh_token, google_key):
         assert leaked not in r.stdout + r.stderr
 
@@ -826,6 +851,11 @@ def test_stage_eval_logs_fails_closed_on_corrupt_fifo_symlink_and_oversized_arch
     outside_dir = tmp_path / "outside_dir"
     _write_eval_zip(outside_dir / "escape.eval", {"header.json": b"{}"})
     (logs / "sublink").symlink_to(outside_dir)
+    # Artifact-incompatible filenames must be skipped so upload-artifact does
+    # not reject the entire batch.
+    _write_eval_zip(logs / "A|B.eval", {"header.json": b"{}"})
+    _write_eval_zip(logs / "bad:name.eval", {"header.json": b"{}"})
+    _write_eval_zip(logs / "bad?dir" / "inside.eval", {"header.json": b"{}"})
     # Zip bomb exceeding the 256 MiB decompressed cap (compresses to ~260 KiB).
     _write_eval_zip(logs / "bomb.eval", {"samples/huge.json": b"\x00" * (260 * 1024 * 1024)})
 
@@ -837,6 +867,9 @@ def test_stage_eval_logs_fails_closed_on_corrupt_fifo_symlink_and_oversized_arch
     assert "::warning::Skipped 'badcrc.eval':" in r.stdout
     assert "::warning::Skipped 'pipe.eval': not a regular file" in r.stdout
     assert "::warning::Skipped 'link.eval': symlink" in r.stdout
+    assert "::warning::Skipped 'A|B.eval': artifact-incompatible path" in r.stdout
+    assert "::warning::Skipped 'bad:name.eval': artifact-incompatible path" in r.stdout
+    assert "::warning::Skipped 'bad?dir/inside.eval': artifact-incompatible path" in r.stdout
     assert "::warning::Skipped 'bomb.eval': size limit exceeded" in r.stdout
 
 

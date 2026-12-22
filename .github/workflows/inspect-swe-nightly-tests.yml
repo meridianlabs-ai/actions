@@ -261,9 +261,10 @@ jobs:
       # Because this repository is public and GitHub does not mask secrets in
       # artifacts (and inspect_ai's redaction does not cover tracebacks,
       # sandbox exec env events, or older dispatched commits), scan each
-      # archive's active members against the job's credentials and rebuild clean
-      # archives from verified members only (stripping superseded compressed
-      # records, comments, and trailing bytes). Fail closed on matches,
+      # archive's latest active members against the job's credentials and
+      # rebuild clean archives from verified members only (stripping superseded
+      # duplicate entries, dead compressed records, comments, and trailing
+      # bytes). Fail closed on matches, artifact-incompatible paths,
       # non-regular files, symlinks, or unreadable/oversized archives. No job or
       # later run consumes this artifact. Both steps are best effort
       # (continue-on-error) so an upload or staging issue cannot mask the test
@@ -304,10 +305,20 @@ jobs:
           MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
           MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
           MAX_MEMBERS = 10_000
+          INVALID_ARTIFACT_CHARS = set('":<>|*?\r\n\\')
 
 
           class _SkipArchive(Exception):
               pass
+
+
+          def is_valid_artifact_relpath(rel: Path) -> bool:
+              for part in rel.parts:
+                  if not part or part in (".", "..") or part.endswith((" ", ".")):
+                      return False
+                  if any(ch in INVALID_ARTIFACT_CHARS or ord(ch) < 0x20 for ch in part):
+                      return False
+              return True
 
 
           ARCHIVE_ERRORS: tuple[type[BaseException], ...] = (
@@ -416,25 +427,28 @@ jobs:
 
 
           def stage_clean_archive(src_copy: Path, dst_part: Path, needles: list[bytes]) -> None:
-              # Rebuild the archive from only verified active members (using
-              # ZIP_DEFLATED) so superseded compressed records, comments, and
-              # trailing bytes never leave the job.
+              # Rebuild the archive from only the latest verified entry per
+              # member name (using ZIP_DEFLATED) so superseded duplicate entries,
+              # unreferenced compressed records, comments, and trailing bytes
+              # never leave the job.
               with zipfile.ZipFile(src_copy, "r") as src_zf:
                   if contains_needle(src_zf.comment, needles):
                       raise _SkipArchive("matched a job credential")
                   infos = src_zf.infolist()
                   if len(infos) > MAX_MEMBERS:
                       raise _SkipArchive("too many archive members")
-                  seen_names: set[str] = set()
+                  # inspect_ai deliberately writes duplicate member names when
+                  # re-logging a sample and readers take the last entry.
+                  latest_by_name: dict[str, zipfile.ZipInfo] = {}
+                  for info in infos:
+                      latest_by_name.pop(info.filename, None)
+                      latest_by_name[info.filename] = info
                   uncompressed = 0
                   with zipfile.ZipFile(dst_part, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
-                      for info in infos:
+                      for info in latest_by_name.values():
                           name = info.filename
                           if not name or name.startswith(("/", "\\")) or ".." in Path(name).parts or "\x00" in name:
                               raise _SkipArchive("unsafe archive member name")
-                          if name in seen_names:
-                              raise _SkipArchive("duplicate archive member")
-                          seen_names.add(name)
                           name_bytes = name.encode("utf-8", errors="surrogateescape")
                           if contains_needle(name_bytes, needles) or contains_needle(info.comment, needles):
                               raise _SkipArchive("matched a job credential")
@@ -497,6 +511,10 @@ jobs:
                           skipped += 1
                           continue
                       safe_rel = repr(rel_str)
+                      if not is_valid_artifact_relpath(rel):
+                          print(f"::warning::Skipped {safe_rel}: artifact-incompatible path (not uploaded)")
+                          skipped += 1
+                          continue
                       if src.is_symlink():
                           print(f"::warning::Skipped {safe_rel}: symlink (not uploaded)")
                           skipped += 1
