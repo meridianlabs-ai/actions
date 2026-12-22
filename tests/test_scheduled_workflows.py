@@ -549,6 +549,23 @@ def test_the_durations_artifact_is_uploaded_after_a_failed_run_too_and_cannot_fa
     assert upload["with"] == {"name": "test-durations-${{ matrix.mode }}", "path": "test-durations.tsv", "if-no-files-found": "ignore"}
 
 
+def test_the_nightly_uploads_eval_logs_only_on_failure_and_cannot_mask_it():
+    names = [str(s.get("name", "")) for s in steps(NIGHTLY, "nightly-tests")]
+    order = [next(i for i, n in enumerate(names) if n.startswith(prefix)) for prefix in ("Run tests (fast + slow)", "Upload eval logs", "Cleanup Docker resources")]
+    assert order == sorted(order), names
+    upload = step(NIGHTLY, "nightly-tests", "Upload eval logs")
+    assert upload["if"] == "failure()"
+    assert upload["continue-on-error"] is True
+    assert "continue-on-error" not in step(NIGHTLY, "nightly-tests", "Run tests (fast + slow)")
+    assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", upload["uses"]), upload["uses"]
+    assert upload["with"] == {
+        "name": "eval-logs",
+        "path": "logs/**/*.eval",
+        "retention-days": 14,
+        "if-no-files-found": "ignore",
+    }
+
+
 def test_slow_tests_use_the_classic_compose_builder():
     # Compose 2.38's bake builder gives projects that build the same
     # Dockerfile one shared image ID, so one project's cleanup can delete the
