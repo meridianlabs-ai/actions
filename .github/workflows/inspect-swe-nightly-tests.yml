@@ -32,8 +32,10 @@ name: Inspect SWE Nightly Tests
 # unauthenticated 60/hour per-IP limit fails the suite (2026-10-20). It can
 # read public repos and nothing else, and it expires with the job.
 #
-# On failure, nightly-tests uploads `eval-logs` (`logs/**/*.eval`) for people
-# to inspect. No job or later run consumes it.
+# On failure, nightly-tests scans each `logs/**/*.eval` archive against the
+# job's credentials, rebuilds clean archives from verified members (failing
+# closed on matches or unreadable archives), and uploads them as `eval-logs`
+# for people to inspect. No job or later run consumes it.
 
 "on":
   schedule:
@@ -190,7 +192,10 @@ jobs:
           actions-cache: none
 
       - name: Run tests (fast + slow)
-        timeout-minutes: 120
+        # Shorter than the job's 120-minute limit so a stall fails this step
+        # (triggering failure() to stage and upload eval logs) instead of the
+        # job timeout cancelling the run first.
+        timeout-minutes: 110
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
@@ -253,18 +258,278 @@ jobs:
 
       # Keep the .eval transcripts from a failed run for debugging; the CI log
       # prints only the filename, not the agent transcript or scorer details.
-      # inspect_swe runs agents behind the model bridge with dummy keys and
-      # inspect_ai redacts request headers and URLs, though GitHub does not
-      # mask secrets in artifacts on this public repo. No job or later run
-      # consumes this artifact. Best effort (continue-on-error) so an upload
-      # outage cannot mask the test failure.
-      - name: Upload eval logs
+      # Because this repository is public and GitHub does not mask secrets in
+      # artifacts (and inspect_ai's redaction does not cover tracebacks,
+      # sandbox exec env events, or older dispatched commits), scan each
+      # archive's active members against the job's credentials and rebuild clean
+      # archives from verified members only (stripping superseded compressed
+      # records, comments, and trailing bytes). Fail closed on matches,
+      # non-regular files, symlinks, or unreadable/oversized archives. No job or
+      # later run consumes this artifact. Both steps are best effort
+      # (continue-on-error) so an upload or staging issue cannot mask the test
+      # failure.
+      - name: Stage eval logs
+        id: stage_eval_logs
         if: failure()
+        continue-on-error: true
+        shell: bash
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STAGE_DIR: ${{ runner.temp }}/eval-logs
+        run: |
+          py="$(command -v python3.14 || uv python find --no-python-downloads 3.14 || command -v python3)"
+          "$py" -I -S - <<'PY'
+          import base64
+          import json
+          import lzma
+          import os
+          import shutil
+          import stat
+          import urllib.parse
+          import zipfile
+          import zlib
+          from pathlib import Path
+
+          SECRET_ENV_VARS = (
+              "ANTHROPIC_API_KEY",
+              "GOOGLE_API_KEY",
+              "OPENAI_API_KEY",
+              "GITHUB_TOKEN",
+          )
+          MIN_SECRET_LEN = 8
+          CHUNK_SIZE = 65536
+          MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
+          MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+          MAX_MEMBERS = 10_000
+
+
+          class _SkipArchive(Exception):
+              pass
+
+
+          ARCHIVE_ERRORS: tuple[type[BaseException], ...] = (
+              _SkipArchive,
+              zipfile.BadZipFile,
+              zipfile.LargeZipFile,
+              zlib.error,
+              lzma.LZMAError,
+              EOFError,
+              RuntimeError,
+              OSError,
+              ValueError,
+              NotImplementedError,
+          )
+          try:
+              from compression.zstd import ZstdError
+          except ImportError:
+              pass
+          else:
+              ARCHIVE_ERRORS = (*ARCHIVE_ERRORS, ZstdError)
+
+
+          def build_needles() -> list[bytes]:
+              needles: set[bytes] = set()
+              for var in SECRET_ENV_VARS:
+                  val = os.environ.get(var, "")
+                  forms = {f for f in (val, val.strip()) if len(f) >= MIN_SECRET_LEN}
+                  for s in forms:
+                      raw = s.encode("utf-8", errors="surrogateescape")
+                      needles.add(raw)
+                      if len(s) >= 24:
+                          needles.add(s[:24].encode("utf-8", errors="surrogateescape"))
+                          needles.add(s[-16:].encode("utf-8", errors="surrogateescape"))
+                      j1 = json.dumps(s)[1:-1]
+                      j2 = json.dumps(j1)[1:-1]
+                      r_str = repr(s)[1:-1]
+                      r_bytes = repr(raw)[2:-1]
+                      for text in (
+                          j1,
+                          j2,
+                          r_str,
+                          json.dumps(r_str)[1:-1],
+                          r_bytes,
+                          json.dumps(r_bytes)[1:-1],
+                          urllib.parse.quote(s, safe=""),
+                          urllib.parse.quote_plus(s),
+                      ):
+                          b = text.encode("utf-8", errors="surrogateescape")
+                          if len(b) >= MIN_SECRET_LEN:
+                              needles.add(b)
+                      for enc in (base64.b64encode, base64.urlsafe_b64encode):
+                          needles.add(enc(raw))
+                          if len(raw) >= 16:
+                              needles.add(enc(raw)[:-4])
+                              needles.add(enc(b"x" + raw)[4:-4])
+                              needles.add(enc(b"xx" + raw)[4:-4])
+              return sorted(needles, key=len, reverse=True)
+
+
+          def contains_needle(data: bytes, needles: list[bytes]) -> bool:
+              return any(n in data for n in needles)
+
+
+          def scan_and_copy_stream(src_stream, dst_stream, needles: list[bytes], limit: int) -> int:
+              overlap = max((len(n) for n in needles), default=1) - 1
+              tail = b""
+              total = 0
+              while True:
+                  chunk = src_stream.read(CHUNK_SIZE)
+                  if not chunk:
+                      return total
+                  total += len(chunk)
+                  if total > limit:
+                      raise _SkipArchive("size limit exceeded")
+                  window = tail + chunk
+                  if contains_needle(window, needles):
+                      raise _SkipArchive("matched a job credential")
+                  if dst_stream is not None:
+                      dst_stream.write(chunk)
+                  tail = window[-overlap:] if overlap > 0 else b""
+
+
+          def copy_regular_file(src: Path, dst: Path) -> None:
+              flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+              fd = os.open(src, flags)
+              try:
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode):
+                      raise _SkipArchive("not a regular file")
+                  if st.st_size > MAX_ARCHIVE_BYTES:
+                      raise _SkipArchive("archive exceeds size limit")
+                  written = 0
+                  with os.fdopen(fd, "rb") as src_f, open(dst, "wb") as dst_f:
+                      fd = -1
+                      while True:
+                          chunk = src_f.read(CHUNK_SIZE)
+                          if not chunk:
+                              break
+                          written += len(chunk)
+                          if written > MAX_ARCHIVE_BYTES:
+                              raise _SkipArchive("archive exceeds size limit")
+                          dst_f.write(chunk)
+              finally:
+                  if fd >= 0:
+                      os.close(fd)
+
+
+          def stage_clean_archive(src_copy: Path, dst_part: Path, needles: list[bytes]) -> None:
+              # Rebuild the archive from only verified active members (using
+              # ZIP_DEFLATED) so superseded compressed records, comments, and
+              # trailing bytes never leave the job.
+              with zipfile.ZipFile(src_copy, "r") as src_zf:
+                  if contains_needle(src_zf.comment, needles):
+                      raise _SkipArchive("matched a job credential")
+                  infos = src_zf.infolist()
+                  if len(infos) > MAX_MEMBERS:
+                      raise _SkipArchive("too many archive members")
+                  seen_names: set[str] = set()
+                  uncompressed = 0
+                  with zipfile.ZipFile(dst_part, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
+                      for info in infos:
+                          name = info.filename
+                          if not name or name.startswith(("/", "\\")) or ".." in Path(name).parts or "\x00" in name:
+                              raise _SkipArchive("unsafe archive member name")
+                          if name in seen_names:
+                              raise _SkipArchive("duplicate archive member")
+                          seen_names.add(name)
+                          name_bytes = name.encode("utf-8", errors="surrogateescape")
+                          if contains_needle(name_bytes, needles) or contains_needle(info.comment, needles):
+                              raise _SkipArchive("matched a job credential")
+                          if info.is_dir():
+                              with src_zf.open(info, "r") as member:
+                                  uncompressed += scan_and_copy_stream(
+                                      member, None, needles, MAX_UNCOMPRESSED_BYTES - uncompressed
+                                  )
+                              dst_zf.writestr(name, b"")
+                              continue
+                          with src_zf.open(info, "r") as member, dst_zf.open(name, "w") as out_member:
+                              uncompressed += scan_and_copy_stream(
+                                  member, out_member, needles, MAX_UNCOMPRESSED_BYTES - uncompressed
+                              )
+
+
+          def main() -> int:
+              stage_str = os.environ.get("STAGE_DIR", "")
+              if not stage_str:
+                  print("::error::STAGE_DIR is not set")
+                  return 1
+              stage_dir = Path(stage_str)
+              if stage_dir.resolve(strict=False) == Path("/"):
+                  print("::error::Refusing to use / as STAGE_DIR")
+                  return 1
+              if stage_dir.is_symlink() or stage_dir.is_file():
+                  stage_dir.unlink()
+              elif stage_dir.exists():
+                  shutil.rmtree(stage_dir)
+
+              needles = build_needles()
+              if not needles:
+                  print("::error::No job credentials found in environment; refusing to stage eval logs")
+                  return 1
+
+              logs_dir = Path("logs")
+              if logs_dir.is_symlink():
+                  print("::warning::Skipped logs: symlink is not allowed")
+                  return 0
+              if not logs_dir.is_dir():
+                  print("No logs directory found; nothing to stage.")
+                  return 0
+
+              stage_dir.mkdir(parents=True, exist_ok=True)
+              src_part = stage_dir / ".src.part"
+              dst_part = stage_dir / ".dst.part"
+              staged = 0
+              skipped = 0
+              for dirpath, dirnames, filenames in os.walk(logs_dir, followlinks=False):
+                  cur = Path(dirpath)
+                  dirnames[:] = sorted(d for d in dirnames if not (cur / d).is_symlink())
+                  for name in sorted(filenames):
+                      if not name.endswith(".eval"):
+                          continue
+                      src = cur / name
+                      rel = src.relative_to(logs_dir)
+                      rel_str = rel.as_posix()
+                      if contains_needle(rel_str.encode("utf-8", errors="surrogateescape"), needles):
+                          print("::warning::Skipped <redacted>: path matched a job credential (not uploaded)")
+                          skipped += 1
+                          continue
+                      safe_rel = repr(rel_str)
+                      if src.is_symlink():
+                          print(f"::warning::Skipped {safe_rel}: symlink (not uploaded)")
+                          skipped += 1
+                          continue
+                      dest = stage_dir / rel
+                      try:
+                          copy_regular_file(src, src_part)
+                          stage_clean_archive(src_part, dst_part, needles)
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          os.replace(dst_part, dest)
+                          staged += 1
+                      except ARCHIVE_ERRORS as exc:
+                          reason = str(exc) if isinstance(exc, _SkipArchive) else type(exc).__name__
+                          print(f"::warning::Skipped {safe_rel}: {reason} (not uploaded)")
+                          skipped += 1
+                      finally:
+                          src_part.unlink(missing_ok=True)
+                          dst_part.unlink(missing_ok=True)
+
+              print(f"Staged {staged} eval log(s) ({skipped} skipped).")
+              return 0
+
+
+          raise SystemExit(main())
+          PY
+
+      - name: Upload eval logs
+        if: failure() && steps.stage_eval_logs.outcome == 'success'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: eval-logs
-          path: logs/**/*.eval
+          path: ${{ runner.temp }}/eval-logs/**/*.eval
           retention-days: 14
           if-no-files-found: ignore
 

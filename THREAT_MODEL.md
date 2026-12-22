@@ -65,7 +65,16 @@ report a vulnerability, see [`SECURITY.md`](SECURITY.md).
   step also receives that read-only token as `GITHUB_TOKEN`, which
   inspect_swe sends to api.github.com to stay under the unauthenticated
   rate limit; the closure could already read it from Runner.Worker, so
-  this gives it nothing new. The default
+  this gives it nothing new. When `nightly-tests` fails, an isolated
+  (`-I -S`) Python staging step scans each `logs/**/*.eval` path and active
+  zip member against the job's provider keys and `GITHUB_TOKEN` and
+  rebuilds clean archives from verified members only (stripping superseded
+  compressed records and failing closed on matches, symlinks, non-regular
+  files, or unreadable or oversized archives) before uploading them as
+  `eval-logs` for people to debug; no job or later run consumes it. The scan guards against accidental leaks into a
+  public artifact (tracebacks, unredacted events, or older dispatched
+  refs); as above, a malicious closure already holds the keys on the
+  runner. The default
   token setting itself was not read (the API query needs repository
   administration), and no write exploit was observed: the job logs of runs
   before the declaration already listed Contents, Metadata and Packages as

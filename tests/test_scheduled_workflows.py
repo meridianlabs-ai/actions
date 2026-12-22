@@ -549,21 +549,306 @@ def test_the_durations_artifact_is_uploaded_after_a_failed_run_too_and_cannot_fa
     assert upload["with"] == {"name": "test-durations-${{ matrix.mode }}", "path": "test-durations.tsv", "if-no-files-found": "ignore"}
 
 
-def test_the_nightly_uploads_eval_logs_only_on_failure_and_cannot_mask_it():
-    names = [str(s.get("name", "")) for s in steps(NIGHTLY, "nightly-tests")]
-    order = [next(i for i, n in enumerate(names) if n.startswith(prefix)) for prefix in ("Run tests (fast + slow)", "Upload eval logs", "Cleanup Docker resources")]
+def _py314() -> str:
+    """A Python 3.14+ executable for creating real Zstandard .eval fixtures."""
+    import shutil
+
+    if found := shutil.which("python3.14"):
+        return found
+    r = subprocess.run(["uv", "python", "find", "--no-python-downloads", "3.14"], text=True, capture_output=True, check=True)
+    return r.stdout.strip()
+
+
+def _write_eval_zip(path: Path, members: dict[str, bytes] | list[tuple[str, bytes]], *, comment: bytes = b"") -> None:
+    import warnings
+    import zipfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = list(members.items()) if isinstance(members, dict) else members
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.comment = comment
+            for name, data in entries:
+                zf.writestr(name, data)
+
+
+def _write_zstd_eval_fixtures(tmp_path: Path, secret: str) -> None:
+    """Create Zstandard .eval fixtures using Python 3.14's stdlib zipfile:
+    - clean_zstd.eval: valid Zstandard archive
+    - superseded_zstd.eval: valid archive with a superseded Zstandard header holding `secret`
+      left behind in dead bytes (matching inspect_ai's in-place header replacement)
+    - corrupt_zstd.eval: Zstandard archive with corrupted compressed frame bytes (raises ZstdError)
+    """
+    script = r"""
+import pathlib, sys, zipfile
+
+logs = pathlib.Path(sys.argv[1])
+secret = sys.argv[2]
+logs.mkdir(parents=True, exist_ok=True)
+
+with zipfile.ZipFile(logs / "clean_zstd.eval", "w", compression=zipfile.ZIP_ZSTANDARD) as zf:
+    zf.writestr("header.json", b'{"status":"success"}')
+    zf.writestr("samples/1_epoch_1.json", b'{"score":0}')
+
+superseded = logs / "superseded_zstd.eval"
+with zipfile.ZipFile(superseded, "w", compression=zipfile.ZIP_ZSTANDARD) as zf:
+    zf.writestr("header.json", ('{"leaked":"' + secret + '"}').encode())
+    zf.writestr("samples/1_epoch_1.json", b'{"score":1}')
+with zipfile.ZipFile(superseded, "a", compression=zipfile.ZIP_ZSTANDARD) as zf:
+    zf.filelist = [i for i in zf.filelist if i.filename != "header.json"]
+    zf.NameToInfo.pop("header.json", None)
+    zf.writestr("header.json", b'{"status":"replaced"}')
+
+corrupt = logs / "corrupt_zstd.eval"
+with zipfile.ZipFile(corrupt, "w", compression=zipfile.ZIP_ZSTANDARD) as zf:
+    zf.writestr("samples/1_epoch_1.json", b'{"body":"' + b"abcdefgh" * 200 + b'"}')
+with zipfile.ZipFile(corrupt, "r") as zf:
+    info = zf.getinfo("samples/1_epoch_1.json")
+    offset = info.header_offset + 30 + len(info.filename) + len(info.extra)
+raw = bytearray(corrupt.read_bytes())
+raw[offset] ^= 0xFF
+raw[offset + 1] ^= 0xFF
+corrupt.write_bytes(bytes(raw))
+"""
+    subprocess.run([_py314(), "-I", "-S", "-c", script, str(tmp_path / "logs"), secret], check=True)
+
+
+def _run_stage_eval_logs(tmp_path: Path, *, env: dict[str, str] | None = None, stage_dir: Path | None = None) -> tuple[subprocess.CompletedProcess, Path]:
+    staged = stage_dir if stage_dir is not None else tmp_path / "staged" / "eval-logs"
+    base_env = {
+        "ANTHROPIC_API_KEY": "synthetic-anthropic-test-key-0123456789abcdef",
+        "GOOGLE_API_KEY": "synthetic-google-test-key-0123456789abcdef",
+        "OPENAI_API_KEY": "synthetic-openai-test-key-0123456789abcdef ",
+        "GITHUB_TOKEN": "synthetic-github-test-token-0123456789abcd",
+        "STAGE_DIR": str(staged),
+    }
+    if env is not None:
+        base_env.update(env)
+    s = step(NIGHTLY, "nightly-tests", "Stage eval logs")
+    r = run_bash(s["run"], cwd=tmp_path, env=base_env)
+    return r, staged
+
+
+def test_the_nightly_stages_and_uploads_eval_logs_only_on_failure():
+    job = workflow_jobs(NIGHTLY)["nightly-tests"]
+    names = [str(s.get("name", "")) for s in job["steps"]]
+    order = [next(i for i, n in enumerate(names) if n.startswith(prefix)) for prefix in ("Run tests (fast + slow)", "Stage eval logs", "Upload eval logs", "Cleanup Docker resources")]
     assert order == sorted(order), names
+    run_step = step(NIGHTLY, "nightly-tests", "Run tests (fast + slow)")
+    stage = step(NIGHTLY, "nightly-tests", "Stage eval logs")
     upload = step(NIGHTLY, "nightly-tests", "Upload eval logs")
-    assert upload["if"] == "failure()"
+    # The test step times out before the job so failure() runs staging and upload
+    # instead of the job timeout cancelling the run first.
+    assert run_step["timeout-minutes"] < job["timeout-minutes"]
+    assert "continue-on-error" not in run_step
+    assert stage["id"] == "stage_eval_logs"
+    assert stage["if"] == "failure()"
+    assert stage["continue-on-error"] is True
+    assert stage["shell"] == "bash"
+    assert '"$py" -I -S' in stage["run"]
+    # Every secret or token given to the test step must also be scanned by staging.
+    secret_env = {k: v for k, v in run_step["env"].items() if "secrets." in str(v) or "github.token" in str(v)}
+    assert secret_env
+    assert stage["env"] == {**secret_env, "STAGE_DIR": "${{ runner.temp }}/eval-logs"}
+    assert upload["if"] == "failure() && steps.stage_eval_logs.outcome == 'success'"
     assert upload["continue-on-error"] is True
-    assert "continue-on-error" not in step(NIGHTLY, "nightly-tests", "Run tests (fast + slow)")
     assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", upload["uses"]), upload["uses"]
     assert upload["with"] == {
         "name": "eval-logs",
-        "path": "logs/**/*.eval",
+        "path": "${{ runner.temp }}/eval-logs/**/*.eval",
         "retention-days": 14,
         "if-no-files-found": "ignore",
     }
+
+
+def test_stage_eval_logs_copies_clean_archives_and_clears_stale_stage_dir(tmp_path):
+    import zipfile
+
+    staged = tmp_path / "runner-temp" / "eval-logs"
+    _write_eval_zip(staged / "planted.eval", {"header.json": b'{"status":"planted"}'})
+    _write_eval_zip(tmp_path / "logs" / "flat.eval", {"header.json": b'{"status":"success"}', "samples/1.json": b'{"score":0}'})
+    _write_eval_zip(tmp_path / "logs" / "nested" / "sub.eval", {"header.json": b'{"status":"success"}'})
+    (tmp_path / "logs" / "notes.txt").write_text("not an eval")
+
+    r, _ = _run_stage_eval_logs(tmp_path, stage_dir=staged)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (staged / "planted.eval").exists()
+    with zipfile.ZipFile(staged / "flat.eval", "r") as zf:
+        assert sorted(zf.namelist()) == ["header.json", "samples/1.json"]
+        assert zf.read("header.json") == b'{"status":"success"}'
+        assert zf.read("samples/1.json") == b'{"score":0}'
+    with zipfile.ZipFile(staged / "nested" / "sub.eval", "r") as zf:
+        assert zf.read("header.json") == b'{"status":"success"}'
+    assert not (staged / "notes.txt").exists()
+    assert not list(staged.rglob("*.part"))
+    assert "Staged 2 eval log(s) (0 skipped)." in r.stdout
+
+
+def test_stage_eval_logs_clears_stale_files_when_no_logs_dir_exists(tmp_path):
+    staged = tmp_path / "runner-temp" / "eval-logs"
+    _write_eval_zip(staged / "planted.eval", {"header.json": b"{}"})
+
+    r, _ = _run_stage_eval_logs(tmp_path, stage_dir=staged)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not staged.exists()
+
+
+@pytest.mark.parametrize("var", ["ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN"])
+def test_stage_eval_logs_refuses_each_job_credential_without_echoing_it(tmp_path, var):
+    secret = f"synthetic-{var.lower()}-0123456789abcdef9876543210"
+    _write_eval_zip(tmp_path / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
+    _write_eval_zip(
+        tmp_path / "logs" / "leaked.eval",
+        {"header.json": b"{}", "samples/1_epoch_1.json": json.dumps({"env": {var: secret}}).encode()},
+    )
+
+    r, staged = _run_stage_eval_logs(tmp_path, env={var: secret})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (staged / "clean.eval").exists()
+    assert not (staged / "leaked.eval").exists()
+    assert not list(staged.rglob("*.part"))
+    assert "::warning::Skipped 'leaked.eval': matched a job credential" in r.stdout
+    assert secret not in r.stdout + r.stderr
+
+
+def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_member_leaks(tmp_path):
+    import base64
+    import urllib.parse
+
+    key_with_space = "synthetic-openai-key-with-space-0123456789abcdef "
+    stripped = key_with_space.strip()
+    key_with_newline = "synthetic-anthropic-key-with-nl-012345\n6789abcdef"
+    gh_token = "synthetic-github-token-0123456789abcdef01"
+    google_key = "synthetic-google-key-0123456789abcdef0123"
+
+    # Codex repro: httpcore2.LocalProtocolError with trailing space in traceback.
+    _write_eval_zip(
+        tmp_path / "logs" / "httpcore_space.eval",
+        {"samples/1.json": json.dumps({"traceback": f"httpcore2.LocalProtocolError: Illegal header value b'Bearer {key_with_space}'"}).encode()},
+    )
+    # Embedded newline in Python bytes repr inside JSON.
+    _write_eval_zip(
+        tmp_path / "logs" / "repr_newline.eval",
+        {"samples/1.json": json.dumps({"traceback": f"Illegal header value {repr(key_with_newline.encode())}"}).encode()},
+    )
+    # Truncated prefix and suffix leaks.
+    _write_eval_zip(tmp_path / "logs" / "prefix.eval", {"samples/1.json": f"key={stripped[:24]}...".encode()})
+    _write_eval_zip(tmp_path / "logs" / "suffix.eval", {"samples/1.json": f"key=...{stripped[-16:]}".encode()})
+    # URL-encoded query parameter.
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded.eval",
+        {"samples/1.json": f"https://example.invalid/?key={urllib.parse.quote(key_with_space, safe='')}".encode()},
+    )
+    # Base64 Basic auth at all three byte alignments (prefix lengths 1, 2, 3).
+    for idx, prefix in enumerate((b":", b"a:", b"ab:")):
+        b64 = base64.b64encode(prefix + gh_token.encode()).decode()
+        _write_eval_zip(tmp_path / "logs" / f"b64_{idx}.eval", {"samples/1.json": f"Basic {b64}".encode()})
+    # Zip comment leak and duplicate zip member name leak (second entry carries the secret).
+    _write_eval_zip(tmp_path / "logs" / "comment.eval", {"header.json": b"{}"}, comment=google_key.encode())
+    _write_eval_zip(
+        tmp_path / "logs" / "duplicate.eval",
+        [("samples/1.json", b'{"clean": true}'), ("samples/1.json", google_key.encode())],
+    )
+    # Credential inside the filename or parent directory name of an otherwise clean archive.
+    _write_eval_zip(tmp_path / "logs" / f"run-{google_key}.eval", {"header.json": b'{"status":"success"}'})
+    _write_eval_zip(tmp_path / "logs" / f"dir-{gh_token}" / "clean_inside.eval", {"header.json": b'{"status":"success"}'})
+    # Needle straddling the 64 KiB read chunk boundary.
+    _write_eval_zip(
+        tmp_path / "logs" / "boundary.eval",
+        {"samples/1.json": b"x" * 65520 + google_key.encode() + b"y" * 100},
+    )
+    _write_eval_zip(tmp_path / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
+
+    r, staged = _run_stage_eval_logs(
+        tmp_path,
+        env={
+            "OPENAI_API_KEY": key_with_space,
+            "ANTHROPIC_API_KEY": key_with_newline,
+            "GITHUB_TOKEN": gh_token,
+            "GOOGLE_API_KEY": google_key,
+        },
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [p.relative_to(staged).as_posix() for p in staged.rglob("*.eval")] == ["clean.eval"]
+    for leaked in (stripped, stripped[:24], gh_token, google_key):
+        assert leaked not in r.stdout + r.stderr
+
+
+def test_stage_eval_logs_handles_zstd_strips_superseded_bytes_and_skips_corrupt_zstd(tmp_path):
+    import zipfile
+
+    secret = "synthetic-superseded-openai-key-0123456789abcdef"
+    _write_zstd_eval_fixtures(tmp_path, secret)
+
+    r, staged = _run_stage_eval_logs(tmp_path, env={"OPENAI_API_KEY": secret})
+    assert r.returncode == 0, r.stdout + r.stderr
+    staged_names = sorted(p.relative_to(staged).as_posix() for p in staged.rglob("*.eval"))
+    assert staged_names == ["clean_zstd.eval", "superseded_zstd.eval"]
+    assert "::warning::Skipped 'corrupt_zstd.eval': ZstdError" in r.stdout
+
+    # The rebuilt archive keeps the live members and drops superseded dead bytes.
+    assert (tmp_path / "logs" / "superseded_zstd.eval").read_bytes().count(b"PK\x03\x04") == 3
+    rebuilt_raw = (staged / "superseded_zstd.eval").read_bytes()
+    assert rebuilt_raw.count(b"PK\x03\x04") == 2
+    assert secret.encode() not in rebuilt_raw
+    with zipfile.ZipFile(staged / "superseded_zstd.eval", "r") as zf:
+        assert zf.read("header.json") == b'{"status":"replaced"}'
+        assert zf.read("samples/1_epoch_1.json") == b'{"score":1}'
+        for info in zf.infolist():
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(staged / "clean_zstd.eval", "r") as zf:
+        assert zf.read("header.json") == b'{"status":"success"}'
+        assert zf.read("samples/1_epoch_1.json") == b'{"score":0}'
+
+
+def test_stage_eval_logs_fails_closed_on_corrupt_fifo_symlink_and_oversized_archives(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    _write_eval_zip(logs / "clean.eval", {"header.json": b"{}"})
+    # Truncated / non-zip file.
+    (logs / "corrupt.eval").write_bytes(b"not a zip archive")
+    # Valid zip with a corrupted CRC in its payload.
+    import zipfile
+
+    with zipfile.ZipFile(logs / "badcrc.eval", "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("samples/1.json", b"hello world" * 100)
+    raw = bytearray((logs / "badcrc.eval").read_bytes())
+    payload_pos = raw.index(b"hello world")
+    raw[payload_pos] ^= 0xFF
+    (logs / "badcrc.eval").write_bytes(bytes(raw))
+    # FIFO ending in .eval must not block waiting for a writer.
+    os.mkfifo(logs / "pipe.eval")
+    # Symlink to a file outside logs/ and symlinked subdirectory.
+    outside = tmp_path / "outside.eval"
+    _write_eval_zip(outside, {"header.json": b"{}"})
+    (logs / "link.eval").symlink_to(outside)
+    outside_dir = tmp_path / "outside_dir"
+    _write_eval_zip(outside_dir / "escape.eval", {"header.json": b"{}"})
+    (logs / "sublink").symlink_to(outside_dir)
+    # Zip bomb exceeding the 256 MiB decompressed cap (compresses to ~260 KiB).
+    _write_eval_zip(logs / "bomb.eval", {"samples/huge.json": b"\x00" * (260 * 1024 * 1024)})
+
+    r, staged = _run_stage_eval_logs(tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [p.relative_to(staged).as_posix() for p in staged.rglob("*.eval")] == ["clean.eval"]
+    assert not list(staged.rglob("*.part"))
+    assert "::warning::Skipped 'corrupt.eval':" in r.stdout
+    assert "::warning::Skipped 'badcrc.eval':" in r.stdout
+    assert "::warning::Skipped 'pipe.eval': not a regular file" in r.stdout
+    assert "::warning::Skipped 'link.eval': symlink" in r.stdout
+    assert "::warning::Skipped 'bomb.eval': size limit exceeded" in r.stdout
+
+
+def test_stage_eval_logs_fails_closed_when_no_credentials_are_in_env(tmp_path):
+    _write_eval_zip(tmp_path / "logs" / "clean.eval", {"header.json": b"{}"})
+    r, staged = _run_stage_eval_logs(
+        tmp_path,
+        env={"ANTHROPIC_API_KEY": "", "GOOGLE_API_KEY": "", "OPENAI_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r.returncode == 1
+    assert not staged.exists()
+    assert "::error::No job credentials found in environment" in r.stdout
 
 
 def test_slow_tests_use_the_classic_compose_builder():
