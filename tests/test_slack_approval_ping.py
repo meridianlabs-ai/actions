@@ -126,6 +126,15 @@ def test_map_is_fetched_from_the_workflows_own_commit(kind):
 
 
 @pytest.mark.parametrize("kind", sorted(WORKFLOWS))
+def test_a_failed_or_stalled_ping_does_not_fail_the_release_job(kind):
+    # The release exists by the time the ping runs, and the caller's build and
+    # publish jobs need the release-please job to succeed.
+    for name in (FETCH, NOTIFY):
+        assert release_please_step(kind, name)["continue-on-error"] is True, name
+    assert "curl -sf --max-time 30 " in release_please_step(kind, NOTIFY)["run"]
+
+
+@pytest.mark.parametrize("kind", sorted(WORKFLOWS))
 def test_workflow_ping_mentions_approvers_with_slack_ids(kind, tmp_path):
     text = ping_workflow(kind, tmp_path, {"alice": SLACK_ID, "bob": "W0987ZYX"}, "alice, bob carol")
     assert f"<@{SLACK_ID}> <@W0987ZYX>" in text
