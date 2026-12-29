@@ -61,12 +61,16 @@ Non-goals:
   2026-12-11; `tests/test_dependabot_merge.py`,
   `tests/test_inspect_ai_fork_sync.py`). Neither holds `id-token: write`.
 - Each mints its token with `actions/create-github-app-token`, pinned at a
-  release that requires `private-key`, from its App ID variable
-  (`DEPENDABOT_MERGER_APP_ID`, `SYNC_APP_ID`) and key secret, with
-  `owner`, `repositories` and `permission-*` inputs that narrow the token.
-  The action masks the token, and its post-job step tries to revoke it,
-  logging a warning, not failing the job, when that fails.
-- From v3.5.0 the action has an OIDC mode: with `client-id` and no
+  release whose [inputs](https://raw.githubusercontent.com/actions/create-github-app-token/v3.4.0/action.yml)
+  require `private-key`, from its App ID variable
+  (`DEPENDABOT_MERGER_APP_ID`, `SYNC_APP_ID`) and key secret. Both set
+  `owner: meridianlabs-ai`. The Dependabot job omits `repositories`, so its
+  token covers the App's whole installation, with Metadata read, Pull
+  requests write and Contents write; the sync job sets `repositories:
+  inspect_ai`, with Contents write and Workflows write. The action masks
+  the token, and its post-job step tries to revoke it, logging a warning,
+  not failing the job, when that fails.
+- The action's [OIDC mode](https://github.com/actions/create-github-app-token/releases/tag/v3.5.0): with `client-id` and no
   `private-key`, in a job holding `id-token: write`, it requests an OIDC
   token for audience `https://github.com/login/oauth` and presents it,
   with the client ID, to GitHub's installation lookup and token endpoints
@@ -108,9 +112,10 @@ the App has no other. The policy requires, each by exact match:
 
 This follows the `AGENTS.md` rule that an OIDC trust pins its own workflow
 file (decision: Ransom, 2026-12-29, from the PR review). Renaming or moving
-either workflow file, or its environment, changes the policy first; a run
-under the old name fails until then, and a re-run of an earlier run keeps
-the old name and keeps failing.
+either workflow file, or its environment, needs a policy change: runs under
+the old name match until the policy changes, and after it they fail, a
+re-run of an old revision included; a fresh run under the new name
+matches.
 
 ### The jobs
 
@@ -119,7 +124,7 @@ Only the minting jobs, `merge` and `sync`, get job-level permissions:
 stays, so any other job, such as the fork sync's `notify`, gets no OIDC
 access. Each mint step keeps `actions/create-github-app-token`, pinned at a
 release with OIDC mode, and its `owner`, `repositories` and `permission-*`
-inputs as today; it drops `private-key` and `app-id` and takes `client-id`
+inputs as today, so each token keeps its scope and permissions; it drops `private-key` and `app-id` and takes `client-id`
 from a new environment variable, `DEPENDABOT_MERGER_CLIENT_ID` or
 `SYNC_APP_CLIENT_ID`. Each environment loses its key secret and App ID
 variable. Step order, the action's post-job revocation and the rest of
@@ -128,27 +133,17 @@ each job are unchanged.
 Guarantees:
 
 - **No key in the job.** Nothing in either job holds or asks for an App
-  private key; the only credential the job presents is its own OIDC token.
+  private key; the only credential it presents to authenticate as the App
+  is its own OIDC token.
 - **Same token as today.** Same App, installation, repositories and
-  permissions as the step it replaces, masked and revoked as today. Unless
-  revocation is confirmed, the token is treated as valid until its hour is
-  up.
-- **Minting fails closed, with no fallback.** A run that does not meet
-  every condition of the App's policy gets no token, and the job fails;
-  nothing falls back to a key or another identity.
-
-## Alternatives considered
-
-- **Sign the App JWT with a sign-only key in AWS KMS**, as GitHub's
-  storing-keys guidance recommends. It needs imported keys, an IAM role per
-  job trusted through GitHub OIDC, a minting script calling the AWS CLI
-  and a revoke step of its own. It keeps a key,
-  adds an AWS dependency and a second set of admins who can sign, and
-  needs its own incident procedure. Workload federation leaves no key in
-  use and changes one input of the existing step; it lost only on
-  maturity, since federation is a preview.
-- **Keep the key and rotate it.** A copied key still works until the next
-  rotation.
+  permissions as the step it replaces, masked and revoked as today. GitHub
+  fixes an installation token's lifetime at one hour, and only a
+  successful `DELETE /installation/token` ends it early; cancellation can
+  interrupt the post-job step that attempts it. Unless revocation is
+  confirmed, the token is treated as valid until its hour is up.
+- **Minting fails closed, with no fallback.** A minting job that runs and
+  does not meet every condition of the App's policy gets no token, and
+  fails; nothing falls back to a key or another identity.
 
 ## Compatibility and migration
 
@@ -219,11 +214,13 @@ or the mint inputs change with the code, as listed in rollout step 2.
   - The first revision of `main` that names the new environment contains
     the fix: both jobs run hourly on the default branch and can be
     dispatched on `main` as soon as the change lands.
-  - The owners lift the installation's suspension no sooner than one hour
-    after the last deletion of a policy or key that could have minted,
-    containment's or a failed restore's. A failed or abandoned restore
-    keeps the suspension, or reinstates it at once, and deletes its
-    policy.
+  - The owners lift the installation's suspension only once every
+    superseded policy, a failed or abandoned restore's included, has
+    stopped authorizing mints and every token it could have issued has
+    expired or been revoked, and at least one hour has passed since the
+    last deletion of a key that could have minted. While either is
+    uncertain, the hold stays. A failed or abandoned restore keeps the
+    suspension, or reinstates it at once, and deletes its policy.
 - **What outlives a cutoff.** An installation token already issued lasts
   until it is revoked or its hour is up; while its installation is
   suspended the App cannot access the organization's resources, which
@@ -259,9 +256,7 @@ own `upstream-sync` environment and the sync key it held are deleted.
    it holds the rollback key.
 2. **Code.** Change the job's workflow and its tests: OIDC mode at a
    release that has it, `client-id`, `id-token: write`. Update what names
-   the key, the App ID variable or the mint inputs: `tests/test_repository.py`'s
-   App-token check, so every mint still names its permissions;
-   `AGENTS.md`, its rules on where the job's key lives and which jobs hold
+   the key, the App ID variable or the mint inputs: `AGENTS.md`, its rules on where the job's key lives and which jobs hold
    `id-token: write`; `THREAT_MODEL.md`, the job's key guarantees and the
    list of jobs holding `id-token: write`; `README.md`, whose fork sync
    entry names its key secret and App ID; and the job's design doc
@@ -269,8 +264,11 @@ own `upstream-sync` environment and the sync key it held are deleted.
    and dispatch the workflow on `main` once: the minting job must run, not
    be skipped by a guard, mint through federation and finish successfully
    using that token (a run with nothing to change suffices). That first
-   mint checks the policy: a mismatch fails closed, the action prints the
-   token's claims, and the policy is corrected before step 3. Until step 3
+   mint checks the policy for a dispatch: a mismatch fails closed, the
+   action prints the token's claims, and the policy is corrected before
+   step 3. Since each run is checked against its one event, an owner also
+   confirms before step 3 that the saved policy selects exactly
+   `schedule` and `workflow_dispatch`. Until step 3
    the old key still works, so the change can be reverted, deleting the
    policy, unless an incident has retired the key.
 3. **Retire the old key.** Delete the key secret and the App ID variable
@@ -278,8 +276,8 @@ own `upstream-sync` environment and the sync key it held are deleted.
    delete every other key in the App's settings once nothing listed in
    step 1 still uses it, and delete every copy of their PEMs (the
    1Password backup included). The App's settings then list one key whose
-   PEM nobody holds. A re-run of a run from before the change uses its
-   original workflow, which needs the deleted secret, and fails; start a
+   PEM nobody holds. A re-run of a run from before the change whose
+   minting job runs uses its original workflow, which needs the deleted secret, and fails; start a
    fresh run on `main` instead.
 
 ## Not this design
