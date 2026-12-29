@@ -679,11 +679,15 @@ def test_the_nightly_stages_and_uploads_eval_logs_only_on_failure():
         "retention-days": 14,
         "if-no-files-found": "ignore",
     }
+    # GitHub Actions caps steps[].run at 21,000 characters.
+    assert len(stage["run"]) <= 21_000, f"Stage eval logs run block is {len(stage['run'])} chars (> 21,000)"
     # tests.yml provisions Python 3.14 so the Zstandard staging test always runs in CI,
-    # and Stage eval logs looks up the same Python minor version Set up uv installs.
+    # and Stage eval logs looks up the same Python minor version Set up uv installs
+    # without falling back to the project's .venv.
     setup_uv = step(NIGHTLY, "nightly-tests", "Set up uv")
     py_ver = setup_uv["with"]["python-version"]
-    assert f"python{py_ver}" in stage["run"] and f"--no-python-downloads {py_ver}" in stage["run"]
+    assert f"python{py_ver}" in stage["run"]
+    assert f"uv python find --no-python-downloads --no-project --system {py_ver}" in stage["run"]
     test_steps = yaml.safe_load((ROOT / ".github" / "workflows" / "tests.yml").read_text())["jobs"]["pytest"]["steps"]
     [install] = [s for s in test_steps if s.get("uses") == "./install-python-dependencies"]
     assert install["with"]["python-version"] == py_ver
@@ -816,12 +820,6 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         tmp_path / "logs" / "unwrapped_b64_norm_overlap.eval",
         {"samples/1_epoch_1.json": b"x" * (65536 - 24) + mid_b64_exact + b"y" * 64},
     )
-    #    EOF wrap_carry flush: key ending in \u0 with an internal wrap placed at
-    #    exact EOF so \u0 stays in wrap_carry until EOF.
-    _write_eval_zip(
-        tmp_path / "logs" / "eof_wrap_carry.eval",
-        {"samples/1_epoch_1.json": b"prefix=" + eof_carry_key[:10].encode() + b"\n" + eof_carry_key[10:].encode()},
-    )
     # 2. 64-char CRLF wrapping, double-JSON escaping, and URL-safe Base64 of long key.
     wrapped_76 = base64.encodebytes(long_key.encode()).decode()
     b64_std = base64.b64encode(long_key.encode()).decode()
@@ -911,6 +909,22 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         tmp_path / "logs" / "rich_box_ansi_utf8.eval",
         {"samples/1_epoch_1.json": json.dumps({"stderr": rich_ansi}, ensure_ascii=False).encode()},
     )
+    #     Rich box borders serialized as Python bytes repr (`\xe2\x94\x82`), both
+    #     single-read and split across the 64 KiB read boundary.
+    rich_bytes_repr = repr(rich_plain.encode())
+    _write_eval_zip(
+        tmp_path / "logs" / "rich_box_bytes_repr.eval",
+        {"samples/1_epoch_1.json": json.dumps({"stderr": rich_bytes_repr}).encode()},
+    )
+    rich_bytes_json = json.dumps(rich_bytes_repr)[1:-1].encode()
+    rb_cut = rich_bytes_json.index(b"\\\\xe2\\\\x94\\\\x82") + 8  # split between \xe2\ and x94\x82
+    rb_pad = 65536 - len(prefix_json) - rb_cut
+    rb_boundary = prefix_json + b"r" * rb_pad + rich_bytes_json + b'"}'
+    assert b"x94" in rb_boundary[65534:65544]
+    _write_eval_zip(
+        tmp_path / "logs" / "rich_box_bytes_repr_boundary.eval",
+        {"samples/1_epoch_1.json": rb_boundary},
+    )
     _write_eval_zip(
         tmp_path / "logs" / "pprint_splitlines_json.eval",
         {"samples/1_epoch_1.json": json.dumps({"lines": pp_bytes.splitlines()}).encode()},
@@ -964,6 +978,107 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         tmp_path / "logs" / "nested_pprint_bytes.eval",
         {"samples/1_epoch_1.json": json.dumps({"traceback": pprint.pformat(pp_bytes.encode())}).encode()},
     )
+    # 3f. B1: JSON line array with long blank-line separator (> 48 bytes) in both
+    #     a single read and spanning the 64 KiB read boundary at an offset where
+    #     a 48-byte lookback cuts a separator right after `,`.
+    blank_lines_arr = [short_plain_key[:15]] + [""] * 60 + [short_plain_key[15:]]
+    blank_lines_json = json.dumps({"lines": blank_lines_arr}).encode()
+    _write_eval_zip(
+        tmp_path / "logs" / "b1_blank_lines_single_read.eval",
+        {"samples/1_epoch_1.json": blank_lines_json},
+    )
+    blank_arr_raw = json.dumps(blank_lines_arr).encode()
+    # Place byte 65536 inside the 60-blank-line run where a 48-byte lookback
+    # cuts a separator right after `,` (reproducing `win,ter`).
+    mid_blank_idx = blank_arr_raw.index(b'""') + 66
+    blank_pad = 65536 - len(prefix_json) - mid_blank_idx
+    blank_boundary = prefix_json + b"w" * blank_pad + blank_arr_raw + b'"}'
+    assert blank_boundary[65534:65540] == b'"", ""'
+    _write_eval_zip(
+        tmp_path / "logs" / "b1_blank_lines_chunk_boundary.eval",
+        {"samples/1_epoch_1.json": blank_boundary},
+    )
+    # 3g. B2: Quoted 1-character middle fragments (`"r"`, `" r"`) must be
+    #     preserved when joining JSON arrays and Python bytes lists.
+    short_r_key = "synth-winte" + "r" + "time-k9m2p"
+    assert len(short_r_key) == 22
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_json_middle_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"lines": ["synth-winte", "r", "time-k9m2p"]}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_json_middle_space_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"lines": ["synth-winte", " r", "time-k9m2p"]}).encode()},
+    )
+    space_r_arr = json.dumps(["synth-winte", " r", "time-k9m2p"]).encode()
+    space_r_cut = space_r_arr.index(b'" r"') + 2  # split right before `r`
+    space_r_pad = 65536 - len(prefix_json) - space_r_cut
+    space_r_boundary = prefix_json + b"s" * space_r_pad + space_r_arr + b'"}'
+    assert space_r_boundary[65534:65538] == b'" r"'
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_json_middle_space_r_boundary.eval",
+        {"samples/1_epoch_1.json": space_r_boundary},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_py_bytes_middle_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": repr([b"synth-winte", b"r", b"time-k9m2p"])}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_py_bytes_indented_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"msg": "it doesn't work", "err": repr([b"synth-winte", b" r", b"time-k9m2p"])}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_py_bytes_nested_indented_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": repr([b"b'synth-winte'", b"b' r'", b"b'time-k9m2p'"])}).encode()},
+    )
+    # 3h. B3: Nested groups of lines (nested arrays/lists) and repeatedly
+    #     serialized JSON (4x/5x json.dumps with 7–15 backslashes).
+    def repeat_json(obj: object, depth: int) -> bytes:
+        cur: object = obj
+        for _ in range(depth):
+            cur = json.dumps(cur)
+        assert isinstance(cur, str)
+        return cur.encode()
+
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_nested_line_groups.eval",
+        {"samples/1_epoch_1.json": json.dumps({"groups": [[short_plain_key[:15]], [short_plain_key[15:]]]}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_deep_nested_bytes_groups.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": repr([[b"synth-winte"], [b"r"], [b"time-k9m2p"]])}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_repeat_json_4x_array.eval",
+        {"samples/1_epoch_1.json": repeat_json([short_plain_key[:15], short_plain_key[15:]], 4)},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_repeat_json_5x_nested.eval",
+        {"samples/1_epoch_1.json": repeat_json([["synth-winte"], ["r"], ["time-k9m2p"]], 5)},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_repeat_json_4x_pp_dquote.eval",
+        {"samples/1_epoch_1.json": repeat_json(pp_dquote, 4)},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_repeat_json_4x_b64.eval",
+        {"samples/1_epoch_1.json": repeat_json(mid_b64_wrapped, 4)},
+    )
+    # 3i. Escapes split across pprint bytes literals, nested bytes literals with
+    #     Basic auth headers, and pprint(json.dumps(pp_bytes.splitlines())).
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_rich_ansi_bytes.eval",
+        {"samples/1_epoch_1.json": json.dumps({"tb": pprint.pformat(rich_ansi.encode())}).encode()},
+    )
+    b64_auth_header = b"Basic " + base64.b64encode(b"a:" + long_key.encode())
+    _write_eval_zip(
+        tmp_path / "logs" / "nested_b64_header_bytes.eval",
+        {"samples/1_epoch_1.json": json.dumps({"tb": pprint.pformat({"stderr": b"Illegal header value " + repr(b64_auth_header).encode()})}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_json_splitlines.eval",
+        {"samples/1_epoch_1.json": json.dumps(pprint.pformat(json.dumps(pp_bytes.splitlines()), width=60)).encode()},
+    )
     # 4. Clean sibling archive with benign wrapped Base64, benign pprint output,
     #    and long backslash/quote runs (would trigger quadratic regex backtracking).
     benign_b64 = base64.encodebytes(b"ordinary-benign-image-or-output-data-" * 8).decode()
@@ -989,7 +1104,7 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
             "OPENAI_API_KEY": long_key + " ",
             "GITHUB_TOKEN": mid_key,
             "GOOGLE_API_KEY": short_plain_key,
-            "ANTHROPIC_API_KEY": eof_carry_key,
+            "ANTHROPIC_API_KEY": short_r_key,
         },
     )
     elapsed = time.monotonic() - started
@@ -1006,7 +1121,6 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         "wrapped_midline_boundary_n.eval",
         "wrapped_midline_boundary_u000a.eval",
         "unwrapped_b64_norm_overlap.eval",
-        "eof_wrap_carry.eval",
         "wrapped_json_64_crlf.eval",
         "wrapped_double_json.eval",
         "wrapped_raw_urlsafe.eval",
@@ -1019,6 +1133,8 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         "rich_box_plain.eval",
         "rich_box_ansi_ascii.eval",
         "rich_box_ansi_utf8.eval",
+        "rich_box_bytes_repr.eval",
+        "rich_box_bytes_repr_boundary.eval",
         "pprint_splitlines_json.eval",
         "b64_splitlines_json.eval",
         "pprint_splitlines_boundary.eval",
@@ -1028,10 +1144,76 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         "py_concat_bytes.eval",
         "nested_bytes_list.eval",
         "nested_pprint_bytes.eval",
+        "b1_blank_lines_single_read.eval",
+        "b1_blank_lines_chunk_boundary.eval",
+        "b2_json_middle_r.eval",
+        "b2_json_middle_space_r.eval",
+        "b2_json_middle_space_r_boundary.eval",
+        "b2_py_bytes_middle_r.eval",
+        "b2_py_bytes_indented_r.eval",
+        "b2_py_bytes_nested_indented_r.eval",
+        "b3_nested_line_groups.eval",
+        "b3_deep_nested_bytes_groups.eval",
+        "b3_repeat_json_4x_array.eval",
+        "b3_repeat_json_5x_nested.eval",
+        "b3_repeat_json_4x_pp_dquote.eval",
+        "b3_repeat_json_4x_b64.eval",
+        "pprint_rich_ansi_bytes.eval",
+        "nested_b64_header_bytes.eval",
+        "pprint_json_splitlines.eval",
     ):
         assert f"::warning::Skipped '{rejected}': matched a job credential" in r.stdout
-    for secret_fragment in (long_key, mid_key, short_plain_key, eof_carry_key, b64_std[:40], b64_std[76:116]):
+    for secret_fragment in (long_key, mid_key, short_plain_key, short_r_key, b64_std[:40], b64_std[76:116]):
         assert secret_fragment not in r.stdout + r.stderr
+
+    # EOF carry flush: key ending in \u0 with an internal wrap placed at exact
+    # EOF so \u0 stays in esc_carry until EOF (tested in its own single-key dir).
+    eof_dir = tmp_path / "eof_carry"
+    _write_eval_zip(
+        eof_dir / "logs" / "eof_wrap_carry.eval",
+        {"samples/1_epoch_1.json": b"prefix=" + eof_carry_key[:10].encode() + b"\n" + eof_carry_key[10:].encode()},
+    )
+    r_eof, staged_eof = _run_stage_eval_logs(
+        eof_dir,
+        env={"ANTHROPIC_API_KEY": eof_carry_key, "OPENAI_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_eof.returncode == 0, r_eof.stdout + r_eof.stderr
+    assert list(staged_eof.rglob("*.eval")) == []
+    assert "::warning::Skipped 'eof_wrap_carry.eval': matched a job credential" in r_eof.stdout
+    assert eof_carry_key not in r_eof.stdout + r_eof.stderr
+
+    # Indented `b' b'` literal inside a bytes list (tested with matching key).
+    ind_b_dir = tmp_path / "ind_b"
+    ind_b_key = "synth-wintebtime-k9m2p"
+    _write_eval_zip(
+        ind_b_dir / "logs" / "b2_py_bytes_indented_b.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": repr([b"synth-winte", b" b", b"time-k9m2p"])}).encode()},
+    )
+    r_ib, staged_ib = _run_stage_eval_logs(
+        ind_b_dir,
+        env={"ANTHROPIC_API_KEY": ind_b_key, "OPENAI_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_ib.returncode == 0, r_ib.stdout + r_ib.stderr
+    assert list(staged_ib.rglob("*.eval")) == []
+    assert "::warning::Skipped 'b2_py_bytes_indented_b.eval': matched a job credential" in r_ib.stdout
+
+    # Short accepted secrets (12 and 14 chars) must get 3-alignment Base64 coverage.
+    for short_b64_key in ("short-key-12", "short-key-here"):
+        sb_dir = tmp_path / f"sb_{len(short_b64_key)}"
+        for idx, prefix in enumerate((b":", b"a:", b"ab:")):
+            b64_val = base64.b64encode(prefix + short_b64_key.encode()).decode()
+            _write_eval_zip(
+                sb_dir / "logs" / f"b64_short_{idx}.eval",
+                {"samples/1.json": json.dumps({"error": f"Basic {b64_val}"}).encode()},
+            )
+        r_sb, staged_sb = _run_stage_eval_logs(
+            sb_dir,
+            env={"GOOGLE_API_KEY": short_b64_key, "ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": "", "GITHUB_TOKEN": ""},
+        )
+        assert r_sb.returncode == 0, r_sb.stdout + r_sb.stderr
+        assert list(staged_sb.rglob("*.eval")) == []
+        for idx in range(3):
+            assert f"::warning::Skipped 'b64_short_{idx}.eval': matched a job credential" in r_sb.stdout
 
 
 def test_stage_eval_logs_copies_clean_archives_and_clears_stale_stage_dir(tmp_path):
@@ -1141,13 +1323,13 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
     # Credential inside the filename or parent directory name of an otherwise clean archive.
     _write_eval_zip(tmp_path / "logs" / f"run-{google_key}.eval", {"header.json": b'{"status":"success"}'})
     _write_eval_zip(tmp_path / "logs" / f"dir-{gh_token}" / "clean_inside.eval", {"header.json": b'{"status":"success"}'})
-    # Short 22-char credential containing `"` (< 24, so no p24/s16 needles)
-    # JSON-escaped (`\"`) and split 11 / 11 across the 64 KiB read boundary:
-    # norm_needles does not match `\"`, so only raw_tail overlap catches it.
-    short_boundary_key = 'synth-bnd"22-q8w3e7r1t'
+    # Short 22-char credential containing `\x01` (< 24, so no p24/s16 needles)
+    # bytes-repr-escaped (`\x01`) and split 11 / 11 across the 64 KiB read
+    # boundary: norm_needles does not decode `\x01`, so only raw_tail catches it.
+    short_boundary_key = "synth-bnd\x0122-q8w3e7r1t"
     assert len(short_boundary_key) == 22
-    escaped_boundary = json.dumps(short_boundary_key)[1:-1].encode()
-    assert b'\\"' in escaped_boundary
+    escaped_boundary = repr(short_boundary_key.encode())[2:-1].encode()
+    assert b"\\x01" in escaped_boundary
     # Duplicate member where only the superseded first entry carried a secret:
     # inspect_ai deliberately writes duplicate member names on sample re-log
     # (readers take the last entry), so staging keeps the clean latest entry
@@ -1445,18 +1627,22 @@ def test_stage_eval_logs_fails_closed_when_no_credentials_are_in_env(tmp_path):
 
     # A nonempty secret shorter than MIN_SECRET_LEN (even when other secrets are
     # valid) must also refuse staging rather than silently skip scanning it.
-    short_secret = "XXXXXX1"
-    _write_eval_zip(tmp_path / "logs" / "short_leak.eval", {"header.json": f'{{"err":"{short_secret}"}}'.encode()})
-    r_short, staged_short = _run_stage_eval_logs(tmp_path, env={"OPENAI_API_KEY": short_secret})
-    assert r_short.returncode == 1
-    assert not staged_short.exists()
-    assert "::error::Refusing to stage eval logs: OPENAI_API_KEY is too short to scan safely" in r_short.stdout
-    assert short_secret not in r_short.stdout + r_short.stderr
+    for short_secret in ("XXXXXX1", "short-key11", "   "):
+        _write_eval_zip(tmp_path / "logs" / "short_leak.eval", {"header.json": json.dumps({"err": short_secret}).encode()})
+        r_short, staged_short = _run_stage_eval_logs(tmp_path, env={"OPENAI_API_KEY": short_secret})
+        assert r_short.returncode == 1
+        assert not staged_short.exists()
+        assert "::error::Refusing to stage eval logs: OPENAI_API_KEY is too short to scan safely" in r_short.stdout
+        if short_secret.strip():
+            assert short_secret not in r_short.stdout + r_short.stderr
 
-    r_ws, staged_ws = _run_stage_eval_logs(tmp_path, env={"OPENAI_API_KEY": "   "})
-    assert r_ws.returncode == 1
-    assert not staged_ws.exists()
-    assert "::error::Refusing to stage eval logs: OPENAI_API_KEY is too short to scan safely" in r_ws.stdout
+    # Soft staging deadline exits 0 so already-staged logs still upload instead
+    # of letting timeout-minutes: 5 kill the step and skip Upload eval logs.
+    dl_dir = tmp_path / "deadline"
+    _write_eval_zip(dl_dir / "logs" / "a.eval", {"header.json": b"{}"})
+    r_dl, _ = _run_stage_eval_logs(dl_dir, env={"STAGE_DEADLINE_SECONDS": "0"})
+    assert r_dl.returncode == 0, r_dl.stdout + r_dl.stderr
+    assert "::warning::Staging time budget reached" in r_dl.stdout
 
 
 def test_slow_tests_use_the_classic_compose_builder():
