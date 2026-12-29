@@ -8,6 +8,15 @@ The release steps ask for the Meridian Release Bot's two write permissions.
 check can be a required check: GitHub leaves a required check pending on a PR
 that a paths filter skips.
 
+The provider API keys and the Slack bot token are secrets of environments
+that only `main` may use, so a run on another branch cannot read them. Every
+job whose text names one is taken as a reader, without parsing expressions:
+the match over-matches on purpose, so the check fails closed. Each reader
+declares the environment that holds the secret, and the table below pins
+every reader and every job that names one of those environments. GitHub
+withholds the secrets from any job that does not declare the environment, so
+this check only catches a job that forgot to declare it.
+
 Dependabot leaves the self-pins alone (they are re-pinned by hand) and puts
 every other action update, `astral-sh/setup-uv` included, in the weekly group
 PR.
@@ -18,8 +27,10 @@ Run with `python3 -m pytest` from the repo root (needs pytest and PyYAML;
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 GITHUB = Path(__file__).resolve().parents[1] / ".github"
@@ -28,6 +39,25 @@ RELEASE_WORKFLOWS = (
     ".github/workflows/release-please-python.yml",
     ".github/workflows/release-please-vscode.yml",
 )
+
+# The secrets only `main` may read, by the environment that holds them, as
+# text to find in a job (any case). `slack_channel_id` puts the jobs that post
+# with the token's channels in the same environment. The environments'
+# deployment branch policies (only `main`) are repository settings.
+MAIN_ONLY_TEXT = {
+    "provider-api-keys": re.compile(r"_api_key", re.I),
+    "slack-bot": re.compile(r"slack_bot_token|slack_channel_id", re.I),
+}
+# Every job that reads one of them, and the environment it declares.
+MAIN_ONLY_JOBS = {
+    ("docs-link-check.yml", "report"): "slack-bot",
+    ("inspect-ai-fork-sync.yml", "notify"): "slack-bot",
+    ("inspect-ai-scheduled-tests.yml", "slow-tests"): "provider-api-keys",
+    ("inspect-ai-scheduled-tests.yml", "report"): "slack-bot",
+    ("inspect-ai-scheduled-tests.yml", "test-slack-access"): "slack-bot",
+    ("inspect-swe-nightly-tests.yml", "nightly-tests"): "provider-api-keys",
+    ("inspect-swe-nightly-tests.yml", "report"): "slack-bot",
+}
 
 
 def app_token_steps():
@@ -78,3 +108,91 @@ def test_dependabot_skips_self_pins_and_groups_every_other_action():
     (actions,) = [u for u in config["updates"] if u["package-ecosystem"] == "github-actions"]
     assert {"dependency-name": "meridianlabs-ai/actions/*"} in actions["ignore"]
     assert actions["groups"]["github-actions"] == {"patterns": ["*"]}
+
+
+def as_text(value):
+    """A workflow fragment's keys and values as text, line breaks and tabs kept."""
+    if isinstance(value, dict):
+        return "\n".join(f"{key}\n{as_text(item)}" for key, item in value.items())
+    if isinstance(value, list):
+        return "\n".join(as_text(item) for item in value)
+    return str(value)
+
+
+def check_main_only_secrets(workflows, table):
+    """What breaks the main-only rule in the workflows of a directory, one line each.
+
+    `table` maps (file, job) to the environment that job must declare.
+    """
+    problems, readers = [], set()
+    for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+        # BaseLoader keeps every key a string, so job ids such as `on` and
+        # `yes` stay distinct jobs rather than one boolean key.
+        doc = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        # Outside the jobs (workflow-level `env`, for one) no environment
+        # applies, and the jobs inherit those values.
+        outside = as_text({key: value for key, value in doc.items() if key != "jobs"})
+        if any(pattern.search(outside) for pattern in MAIN_ONLY_TEXT.values()):
+            problems.append(f"{path.name}: a main-only secret outside a job")
+        for name, job in (doc.get("jobs") or {}).items():
+            key, where, text = (path.name, name), f"{path.name} {name}", as_text(job)
+            declared = job.get("environment")
+            named = declared.get("name") if isinstance(declared, dict) else declared
+            envs = sorted(env for env, pattern in MAIN_ONLY_TEXT.items() if pattern.search(text))
+            if envs:
+                readers.add(key)
+                # A job has one environment, so it reads the secrets of one.
+                if envs != [table.get(key)] or declared != table.get(key):
+                    problems.append(
+                        f"{where}: reads {envs}, table says {table.get(key)!r}, declares {declared!r}"
+                    )
+            elif str(named).lower() in MAIN_ONLY_TEXT and key not in table:
+                problems.append(f"{where}: names environment {named!r} but is not in the table")
+    for key in sorted(set(table) - readers):
+        problems.append(f"{' '.join(key)}: in the table but reads no main-only secret")
+    return problems
+
+
+def test_every_job_that_reads_a_main_only_secret_declares_its_environment():
+    assert check_main_only_secrets(GITHUB / "workflows", MAIN_ONLY_JOBS) == []
+
+
+def write_workflow(tmp_path, filename, jobs, top=""):
+    directory = tmp_path / "workflows"
+    directory.mkdir(exist_ok=True)
+    (directory / filename).write_text("name: w\non: workflow_dispatch\n" + top + "jobs:\n" + jobs)
+    return directory
+
+
+@pytest.mark.parametrize("filename", ["w.yml", "w.yaml"])
+def test_a_reader_without_its_environment_is_caught(tmp_path, filename):
+    # `on` and `yes` are distinct jobs; a boolean-keyed load would keep one.
+    jobs = (
+        "  on:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"$K\"\n        env:\n          K: ${{ secrets.Openai_Api_Key }}\n"
+        "  yes:\n    runs-on: ubuntu-latest\n    environment: provider-api-keys\n    steps:\n      - run: echo \"$K\"\n        env:\n          K: ${{ secrets.OPENAI_API_KEY }}\n"
+    )
+    table = {(filename, "on"): "provider-api-keys", (filename, "yes"): "provider-api-keys"}
+    assert check_main_only_secrets(write_workflow(tmp_path, filename, jobs), table) == [
+        f"{filename} on: reads ['provider-api-keys'], table says 'provider-api-keys', declares None"
+    ]
+
+
+def test_a_reader_in_the_wrong_environment_is_caught(tmp_path):
+    jobs = "  j:\n    runs-on: ubuntu-latest\n    environment: provider-api-keys\n    steps:\n      - uses: x/y@v1\n        with:\n          token: ${{ secrets.SLACK_BOT_TOKEN }}\n"
+    problems = check_main_only_secrets(write_workflow(tmp_path, "w.yml", jobs), {("w.yml", "j"): "slack-bot"})
+    assert problems == ["w.yml j: reads ['slack-bot'], table says 'slack-bot', declares 'provider-api-keys'"]
+
+
+def test_a_main_only_secret_outside_a_job_is_caught(tmp_path):
+    top = "env:\n  K: ${{ secrets.OPENAI_API_KEY }}\n"
+    jobs = "  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: 'true'\n"
+    assert check_main_only_secrets(write_workflow(tmp_path, "w.yml", jobs, top), {}) == [
+        "w.yml: a main-only secret outside a job"
+    ]
+
+
+def test_a_job_naming_a_main_only_environment_outside_the_table_is_caught(tmp_path):
+    jobs = "  j:\n    runs-on: ubuntu-latest\n    environment:\n      name: Slack-Bot\n    steps:\n      - run: 'true'\n"
+    assert check_main_only_secrets(write_workflow(tmp_path, "w.yml", jobs), {}) == [
+        "w.yml j: names environment 'Slack-Bot' but is not in the table"
+    ]

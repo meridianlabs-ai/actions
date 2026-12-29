@@ -12,7 +12,7 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
 ## Triggers
 
 - **Schedule:** every two hours.
-- **Push:** a push, on any branch, that changes the workflow file.
+- **Push:** a push to `main` that changes the workflow file.
 - **Dispatch:** by hand from the Actions tab ("Inspect AI Scheduled Tests",
   "Run workflow"), with these inputs:
   - `run_slow_tests` (default true): run the tests.
@@ -25,6 +25,12 @@ the CI agent workflows (decision: Ransom, 2026-12-01).
     channel. For a Slack-only check, also set `run_slow_tests` to false.
     Then confirm that the test message for your run appears in the
     channel, because the job can succeed when Slack rejects the post.
+
+Only runs on `main` get the provider keys and the Slack token: they are
+secrets of the `provider-api-keys` and `slack-bot` environments, which only
+`main` may use. On other branches, the inputs and the commit check still
+decide which jobs run. GitHub blocks any of `slow-tests`, `report` and
+`test-slack-access` that would run.
 
 A run can skip the tests when its commit was already tested. The workflow
 file is the source for the exact skip, report and artifact conditions.

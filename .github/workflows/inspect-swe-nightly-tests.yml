@@ -31,6 +31,11 @@ name: Inspect SWE Nightly Tests
 # sends it to api.github.com when resolving agent releases, because the
 # unauthenticated 60/hour per-IP limit fails the suite (2026-10-20). It can
 # read public repos and nothing else, and it expires with the job.
+#
+# The provider keys are secrets of the `provider-api-keys` environment and
+# the Slack token and channel of the `slack-bot` environment, which only
+# `main` may use. On another branch a dispatch still resolves the ref first,
+# and GitHub blocks nightly-tests and report if they would run.
 
 "on":
   schedule:
@@ -152,6 +157,7 @@ jobs:
     needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    environment: provider-api-keys
 
     steps:
       - name: Checkout inspect_swe repository
@@ -261,6 +267,7 @@ jobs:
     # it posts nothing; a scheduled run that cannot resolve main still reports.
     if: always() && needs.nightly-tests.result != 'cancelled' && (needs.resolve.result == 'success' || github.event_name == 'schedule')
     runs-on: ubuntu-latest
+    environment: slack-bot
 
     steps:
       - name: Report test results to Slack

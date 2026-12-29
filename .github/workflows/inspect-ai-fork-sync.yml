@@ -27,7 +27,9 @@
 # Only first-party code runs in the job that holds the key:
 # actions/create-github-app-token and git in plain shell. No checkout,
 # setup action, package install or cache. The Slack report runs in its own
-# job, which holds no key (tests/test_inspect_ai_fork_sync.py).
+# job, which holds no key; its Slack token and channel are secrets of the
+# `slack-bot` environment, which also only `main` may use
+# (tests/test_inspect_ai_fork_sync.py).
 
 name: Inspect AI Fork Sync
 
@@ -97,6 +99,7 @@ jobs:
     needs: sync
     if: always() && contains(fromJSON('["failure","cancelled"]'), needs.sync.result)
     runs-on: ubuntu-latest
+    environment: slack-bot
     timeout-minutes: 10
     cache-mode: none
     steps:
