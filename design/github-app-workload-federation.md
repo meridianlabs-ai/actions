@@ -181,7 +181,7 @@ or the mint inputs change with the code, as listed in rollout step 2.
   federation or the action's OIDC mode, or a change makes it reject the
   jobs' exchanges, the affected job stops until this design changes, with
   no key to fall back to (decision: Ransom, 2026-12-29).
-- **Containment.** These steps close the vulnerability for the affected
+- <a name="containment"></a>**Containment.** These steps close the vulnerability for the affected
   App, the merger or the sync App. All start at once, and none waits for
   another, for affected runs to stop or for the jobs to run again. Other
   credentials an affected run could reach, such as another App's token
@@ -271,7 +271,8 @@ Dependabot merge first. The fork sync follows once
    jobs holding `id-token: write`; `README.md`, whose fork sync
    entry names its key secret and App ID; and the job's design doc. Since
    deleting a key no longer stops minting, every place that says to
-   delete the key to revoke access points to Containment here instead:
+   delete the key to revoke access links to Containment here
+   (`github-app-workload-federation.md#containment`) instead:
    the revocation advice in `design/dependabot-merge.md`, a link beside
    the credential description in `design/inspect-ai-fork.md`, and in
    `THREAT_MODEL.md` the fork's cutoff explanation and the list of jobs
