@@ -168,26 +168,31 @@ or the mint inputs change with the code, as listed in rollout step 2.
   So anyone who can change `main` here can mint a token, as today, and
   `main`'s ruleset remains the real gate. A widened environment branch
   policy, a recreated environment or another trigger admits no other
-  branch, workflow or event, since the policy pins each. App owners and
-  organization owners can mint by adding a key or a policy, as they can
-  add a key today.
+  branch, workflow or event, since the policy pins each. Anyone who can
+  change the App's credentials or federation policies, its owners,
+  organization owners and any delegated App managers, can mint by adding a
+  key or a policy, as they can add a key today.
 - **What a minted token can do.** The policy cannot limit permissions: a
   matching run can request any of the App's permissions on any repository
   of its installation. The mint inputs limit what the jobs ask for, not
   what a matching run could.
-- **Preview.** Federation is a public preview. The risk accepted is an
-  outage: if GitHub changes or withdraws it, or the action's OIDC mode,
-  minting fails closed and both jobs stop until this design changes, with
+- **Preview.** Federation is a public preview, and its matching is
+  subject to change. The risk accepted is an outage: if GitHub withdraws
+  federation or the action's OIDC mode, or a change makes it reject the
+  jobs' exchanges, the affected job stops until this design changes, with
   no key to fall back to (decision: Ransom, 2026-12-29).
-- **Containment.** These steps close the vulnerability. All start at once,
-  and none waits for another, for affected runs to stop or for the jobs to
-  run again.
+- **Containment.** These steps close the vulnerability for the affected
+  App, the merger or the sync App. All start at once, and none waits for
+  another, for affected runs to stop or for the jobs to run again. Other
+  credentials an affected run could reach, such as another App's token
+  through the job's OIDC access where that App trusts it, need their own
+  containment.
   - Cancel every running and queued attempt of the affected workflow and
     confirm that each has stopped. Cancelling does not confirm that a
     token the attempt held was revoked; see the last step.
-  - Delete the affected App's federation policy. No OIDC token, one an
-    affected run already fetched included, then matches a policy of the
-    App. GitHub does not document how soon a deletion takes effect; the
+  - Delete the affected App's federation policy. Once the deletion takes
+    effect, no OIDC token, one an affected run already fetched included,
+    matches a policy of the App. GitHub does not document how soon a deletion takes effect; the
     last step covers the gap.
   - Retire every key the App holds, in case one was copied: generate a new
     key and discard its PEM unread, then delete every other key as soon as
@@ -225,11 +230,11 @@ or the mint inputs change with the code, as listed in rollout step 2.
   until it is revoked or its hour is up; while its installation is
   suspended the App cannot access the organization's resources, which
   covers the tokens nobody can revoke. A GitHub OIDC token already fetched
-  lasts until its own expiry but matches no policy once the old one is
-  deleted, nor the new one, which names another environment. A JWT signed
-  with a copied key stays valid until its `exp`, which GitHub accepts at
-  most ten minutes ahead, but GitHub accepts no new authentication under a
-  retired key.
+  lasts until its own expiry but stops matching the old policy when its
+  deletion takes effect, and never matches the new one, which names
+  another environment. A JWT signed with a copied key is accepted at most
+  until its `exp`, which GitHub allows at most ten minutes ahead, and no
+  longer once the key's retirement takes effect.
 - **Untrusted input.** None reaches new code: the change is inputs to a
   first-party action, set by admins.
 - **`id-token: write`.** Both jobs run only first-party code, so they keep
@@ -256,19 +261,24 @@ own `upstream-sync` environment and the sync key it held are deleted.
    it holds the rollback key.
 2. **Code.** Change the job's workflow and its tests: OIDC mode at a
    release that has it, `client-id`, `id-token: write`. Update what names
-   the key, the App ID variable or the mint inputs: `AGENTS.md`, its rules on where the job's key lives and which jobs hold
-   `id-token: write`; `THREAT_MODEL.md`, the job's key guarantees and the
-   list of jobs holding `id-token: write`; `README.md`, whose fork sync
+   the key, the App ID variable or the mint inputs: `AGENTS.md`, its rules
+   on where the job's key lives and which jobs hold `id-token: write`;
+   `THREAT_MODEL.md`, the job's key guarantees, its trust boundaries (a
+   widened environment no longer admits another branch) and the list of
+   jobs holding `id-token: write`; `README.md`, whose fork sync
    entry names its key secret and App ID; and the job's design doc
-   (`design/dependabot-merge.md` or `design/inspect-ai-fork.md`). Merge,
+   (`design/dependabot-merge.md` or `design/inspect-ai-fork.md`), whose
+   guidance on revoking the job's access, today "delete the key", points
+   to Containment here, since deleting a key no longer stops minting. Merge,
    and dispatch the workflow on `main` once: the minting job must run, not
    be skipped by a guard, mint through federation and finish successfully
    using that token (a run with nothing to change suffices). That first
    mint checks the policy for a dispatch: a mismatch fails closed, the
    action prints the token's claims, and the policy is corrected before
-   step 3. Since each run is checked against its one event, an owner also
-   confirms before step 3 that the saved policy selects exactly
-   `schedule` and `workflow_dispatch`. Until step 3
+   step 3. A dispatch checks only one event and any one policy, so an
+   owner also confirms before step 3 that the App has exactly one saved
+   policy and that it requires every condition under "One policy per
+   App", both events included. Until step 3
    the old key still works, so the change can be reverted, deleting the
    policy, unless an incident has retired the key.
 3. **Retire the old key.** Delete the key secret and the App ID variable
