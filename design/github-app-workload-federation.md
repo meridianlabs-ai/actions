@@ -125,11 +125,17 @@ stays, so any other job, such as the fork sync's `notify`, gets no OIDC
 access. Each mint step keeps `actions/create-github-app-token`, pinned at a
 release with OIDC mode, and its `owner`, `repositories` and `permission-*`
 inputs as today, so each token keeps its scope and permissions; it drops
-`private-key` and `app-id` and takes `client-id` from a repository
-variable, `DEPENDABOT_MERGER_CLIENT_ID` or `SYNC_APP_CLIENT_ID` (or a
-literal; a client ID is not secret). Both jobs drop `environment`, and
-the environments are deleted with the keys they hold. Step order, the action's post-job revocation and the rest of
-each job are unchanged.
+`private-key` and `app-id` and takes `client-id` as a literal in the
+workflow file. A client ID is not secret, and as a literal it changes
+only through `main`, not through a repository variable that people
+without `main` access can edit. Both jobs drop `environment`, and the
+environments are deleted with the keys they hold. Without an environment,
+the job itself must still refuse to start anywhere but this repository's
+`main`: `merge` gains the job-level repository and `refs/heads/main`
+condition that `sync` already has, so a dispatch on another ref never
+reaches a runner holding OIDC access. The policy gates the mint; that
+condition gates the job. Step order, the action's post-job revocation and
+the rest of each job are unchanged.
 
 Guarantees:
 
@@ -212,15 +218,19 @@ or the mint inputs change with the code, as listed in rollout step 2.
     on `main`, which the new policy pins (decision: Ransom, 2026-12-29). A re-run keeps its original file,
     and a revision cannot choose the path its workflow runs from, so no
     earlier run, re-run or OIDC token matches the new policy. The commit
-    that adds the file at the new path contains the fix, and updates the
-    file's existing name checks and documentation.
-  - The owners lift the installation's suspension only once every
-    superseded policy, a failed or abandoned restore's included, has
-    stopped authorizing mints and every token it could have issued has
-    expired or been revoked, and at least one hour has passed since the
-    deletion of the last key or policy that could have minted took effect,
-    not since it was requested. While either is
-    uncertain, the hold stays. A failed or abandoned restore keeps the
+    that adds the file at the new path contains the fix, and updates
+    everything that names the old path: the tests and checks that name
+    it, the `push.paths` filter in `tests.yml`, and the documentation.
+  - The owners lift the installation's suspension only once both hold:
+    every superseded policy, a failed or abandoned restore's included, has
+    stopped authorizing mints, and every installation token that any
+    superseded policy or retired key could have issued has expired or been
+    revoked; and at least one hour has passed since the deletion of the
+    last key or policy that could have minted took effect, not since it
+    was requested. GitHub starts a token's hour when it issues the token
+    and does not say that an exchange already accepted when a deletion
+    takes effect is refused, so the hour is counted from the effective
+    deletion. While either condition is uncertain, the hold stays. A failed or abandoned restore keeps the
     suspension, or reinstates it at once, and deletes its policy.
 - **What outlives a cutoff.** An installation token already issued lasts
   until it is revoked or its hour is up; while its installation is
@@ -231,8 +241,8 @@ or the mint inputs change with the code, as listed in rollout step 2.
   another workflow file. A JWT signed with a copied key is accepted at most
   until its `exp`, which GitHub allows at most ten minutes ahead, and no
   longer once the key's retirement takes effect.
-- **Untrusted input.** None reaches new code: the change is inputs to a
-  first-party action, set by admins.
+- **Untrusted input.** None reaches new code: the change is literal
+  inputs to a first-party action, in a workflow file on `main`.
 - **`id-token: write`.** Both jobs run only first-party code, so they keep
   the `AGENTS.md` rule that a job running untrusted code never holds it.
   Where the Claude GitHub App is installed, such a job could exchange its
@@ -250,12 +260,12 @@ Dependabot merge first, then the fork sync.
 1. **GitHub.** An App owner confirms the App is installable "Only on this
    account", lists its keys by fingerprint with what uses each (the key in
    the job's environment secret is kept as the rollback key through step
-   2, and any backup of it), adds the policy above and sets the
-   repository's client-ID variable. Keep the environment main-only while
-   it holds the rollback key.
+   2, and any backup of it) and adds the policy above. Keep the
+   environment main-only while it holds the rollback key.
 2. **Code.** Change the job's workflow and its tests: OIDC mode at a
-   release that has it, `client-id`, `id-token: write` and no
-   `environment`; the job's tests that bind it to a main-only environment
+   release that has it, a literal `client-id`, `id-token: write`, the
+   job's repository and `main` condition, and no `environment`; the
+   job's tests that bind it to a main-only environment
    (`tests/test_dependabot_merge.py`, `tests/test_inspect_ai_fork_sync.py`)
    change with it. Update what names the key, the environment, the App ID
    variable or the mint inputs: `AGENTS.md`, its rules
@@ -286,9 +296,13 @@ Dependabot merge first, then the fork sync.
    delete every other key in the App's settings once nothing listed in
    step 1 still uses it, and delete every copy of their PEMs (the
    1Password backup included). The App's settings then list one key whose
-   PEM nobody holds. A re-run of a run from before the change whose
-   minting job runs uses its original workflow, which needs the deleted
-   environment and secret, and fails; start a fresh run on `main` instead.
+   PEM nobody holds. A re-run of a run from before the change uses its
+   original workflow file, whose mint step reads the deleted secret and
+   App ID variable; with those inputs empty the action refuses to mint,
+   and the run fails. Referencing the deleted environment can make GitHub
+   recreate it, empty and with no branch rule; it holds nothing, gates
+   nothing, and an owner deletes it again. Start a fresh run on `main`
+   instead.
 
 ## Not this design
 
