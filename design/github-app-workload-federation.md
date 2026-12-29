@@ -1,0 +1,291 @@
+# GitHub App tokens through workload federation
+
+## Overview
+
+The two jobs here that act as a GitHub App, the hourly Dependabot merge and
+the inspect_ai fork sync, stop holding the App's private key. Each App gets
+a workload federation policy in its own settings. The policy trusts one
+workflow file in this repository, on `main`, in its environment and for
+its scheduled and dispatched runs. At run time the job's token step sends
+GitHub the job's OIDC token instead of a JWT signed with the key, and gets
+back the same one-hour installation token it uses today. The private-key
+secrets leave the environments, and each App keeps one key that nobody
+ever read.
+
+## Why
+
+GitHub's guidance, [Managing private keys for GitHub Apps, "Storing private
+keys"](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps#storing-private-keys),
+calls the private key "the single most valuable secret for a GitHub App",
+and warns that a key in the environment lets an attacker who reaches it
+"gain persistent authentication as the GitHub App". The same page adds that
+"a source that the app trusts may not need a private key at all": a
+GitHub Actions run can "authenticate as the app with an OIDC token, which
+avoids storing the key as a secret".
+
+Both jobs keep the raw key in an environment secret. Each environment admits
+only `main` and requires no reviewer:
+
+- `dependabot-merge.yml` reads `DEPENDABOT_MERGER_PRIVATE_KEY`, the key of
+  `meridian-dependabot-merger`, from the `dependabot-merger` environment.
+  That App's approval meets each participating repository's one-approval
+  rule ([design](dependabot-merge.md#identity-and-credentials)).
+- `inspect-ai-fork-sync.yml`, the fork's upstream sync
+  ([design](inspect-ai-fork.md#keeping-the-fork-in-sync)), reads
+  `SYNC_APP_PRIVATE_KEY`, the key of `meridian-inspect-sync`, from the
+  `inspect-ai-fork-sync` environment. That App can update the fork's `main`
+  past its update ruleset and has Workflows write.
+
+So anyone who lands a workflow change on `main` can print or send either
+key, and a copied key keeps working, from anywhere, until someone notices
+and deletes it from the App.
+
+## Goals and non-goals
+
+Goals:
+
+- No readable copy of either App's private key exists, and neither job
+  holds one.
+- Each job keeps the token, grants and gate it has today, and the
+  first-party rule.
+
+Non-goals:
+
+- Changing who can change `main` here.
+- Other App keys held in Actions (see [Not this design](#not-this-design)).
+
+## Current behaviour
+
+- Both jobs run on `ubuntu-latest`, declare only `contents: read` for the
+  job token, use no cache, and run only first-party code (decision: Ransom,
+  2026-12-11; `tests/test_dependabot_merge.py`,
+  `tests/test_inspect_ai_fork_sync.py`). Neither holds `id-token: write`.
+- Each mints its token with `actions/create-github-app-token`, pinned at a
+  release that requires `private-key`, from its App ID variable
+  (`DEPENDABOT_MERGER_APP_ID`, `SYNC_APP_ID`) and key secret, with
+  `owner`, `repositories` and `permission-*` inputs that narrow the token.
+  The action masks the token, and its post-job step tries to revoke it,
+  logging a warning, not failing the job, when that fails.
+- From v3.5.0 the action has an OIDC mode: with `client-id` and no
+  `private-key`, in a job holding `id-token: write`, it requests an OIDC
+  token for audience `https://github.com/login/oauth` and presents it,
+  with the client ID, to GitHub's installation lookup and token endpoints
+  (the action's `lib/create-oidc-auth.js`). The same narrowing inputs and post-job
+  revocation apply. It requires a private App owned by the workflow
+  repository's organization.
+- GitHub's [workload federation for GitHub
+  Apps](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/creating-a-workload-federation-policy-for-a-github-app)
+  is a public preview, "subject to change". A policy, set in the App's
+  settings, trusts "one workflow file in one repository, running on one
+  branch", matched against the OIDC token's `repository`, `ref` and
+  `workflow_ref` claims, and the run's `event_name` against the events it
+  selects; it can also require other claims, such as `environment`. A
+  token must meet every condition of at least one policy; an App may have
+  up to 10. The App must be private ("Only on this account"). A policy
+  cannot limit the token's permissions: a matching run may request any of
+  the installation's.
+- `meridian-dependabot-merger` was created as installable "Only on this
+  account" ([setup](dependabot-merge.md#creating-the-app)); both Apps are owned by
+  `meridianlabs-ai`, the organization that owns this repository. GitHub
+  requires an App to keep at least one private key, and App owners can
+  add one at any time.
+
+## Design
+
+### One policy per App
+
+An App owner adds exactly one workload federation policy to each App, and
+the App has no other. The policy requires, each by exact match:
+
+- `repository`: `meridianlabs-ai/actions`;
+- `ref`: `refs/heads/main`;
+- `workflow_ref`: the job's top-level workflow file on `main`,
+  `meridianlabs-ai/actions/.github/workflows/<file>@refs/heads/main`, where
+  `<file>` is `dependabot-merge.yml` or `inspect-ai-fork-sync.yml`;
+- `environment`: the job's environment, `dependabot-merger` or
+  `inspect-ai-fork-sync`;
+- `event_name`: `schedule` or `workflow_dispatch`, the jobs' only triggers.
+
+This follows the `AGENTS.md` rule that an OIDC trust pins its own workflow
+file (decision: Ransom, 2026-12-29, from the PR review). Renaming or moving
+either workflow file, or its environment, changes the policy first; a run
+under the old name fails until then, and a re-run of an earlier run keeps
+the old name and keeps failing.
+
+### The jobs
+
+Only the minting jobs, `merge` and `sync`, get job-level permissions:
+`contents: read` and `id-token: write`. The workflow-level `contents: read`
+stays, so any other job, such as the fork sync's `notify`, gets no OIDC
+access. Each mint step keeps `actions/create-github-app-token`, pinned at a
+release with OIDC mode, and its `owner`, `repositories` and `permission-*`
+inputs as today; it drops `private-key` and `app-id` and takes `client-id`
+from a new environment variable, `DEPENDABOT_MERGER_CLIENT_ID` or
+`SYNC_APP_CLIENT_ID`. Each environment loses its key secret and App ID
+variable. Step order, the action's post-job revocation and the rest of
+each job are unchanged.
+
+Guarantees:
+
+- **No key in the job.** Nothing in either job holds or asks for an App
+  private key; the only credential the job presents is its own OIDC token.
+- **Same token as today.** Same App, installation, repositories and
+  permissions as the step it replaces, masked and revoked as today. Unless
+  revocation is confirmed, the token is treated as valid until its hour is
+  up.
+- **Minting fails closed, with no fallback.** A run that does not meet
+  every condition of the App's policy gets no token, and the job fails;
+  nothing falls back to a key or another identity.
+
+## Alternatives considered
+
+- **Sign the App JWT with a sign-only key in AWS KMS**, as GitHub's
+  storing-keys guidance recommends. It needs imported keys, an IAM role per
+  job trusted through GitHub OIDC, a minting script calling the AWS CLI
+  and a revoke step of its own. It keeps a key,
+  adds an AWS dependency and a second set of admins who can sign, and
+  needs its own incident procedure. Workload federation leaves no key in
+  use and changes one input of the existing step; it lost only on
+  maturity, since federation is a preview.
+- **Keep the key and rotate it.** A copied key still works until the next
+  rotation.
+
+## Compatibility and migration
+
+The two jobs' permissions, mint inputs and environment settings change;
+their triggers and what a successful run does do not. Neither job is
+reusable, so no caller workflow needs updating. Both jobs now depend on
+GitHub's workload federation preview (see Security, "Preview"). The
+repository's rules, tests and docs that name the key, the App ID variable
+or the mint inputs change with the code, as listed in rollout step 2.
+
+## Security
+
+- **Custody.** After rollout each App holds one private key, generated with
+  its PEM discarded unread because GitHub requires the App to keep one.
+  Nothing uses it. An App owner can still add a key or a policy at any
+  time, outside this design.
+- **Who can mint.** Every step of `merge` or `sync`, checkout included, can
+  mint for its App when the job runs its own workflow file from `main`, in
+  its environment, on a schedule or dispatch, since GitHub grants OIDC
+  access to the whole job; the fork sync's `notify` job cannot. A re-run of
+  such a run matches too, since a re-run keeps its commit, ref and event.
+  So anyone who can change `main` here can mint a token, as today, and
+  `main`'s ruleset remains the real gate. A widened environment branch
+  policy, a recreated environment or another trigger admits no other
+  branch, workflow or event, since the policy pins each. App owners and
+  organization owners can mint by adding a key or a policy, as they can
+  add a key today.
+- **What a minted token can do.** The policy cannot limit permissions: a
+  matching run can request any of the App's permissions on any repository
+  of its installation. The mint inputs limit what the jobs ask for, not
+  what a matching run could.
+- **Preview.** Federation is a public preview. The risk accepted is an
+  outage: if GitHub changes or withdraws it, or the action's OIDC mode,
+  minting fails closed and both jobs stop until this design changes, with
+  no key to fall back to (decision: Ransom, 2026-12-29).
+- **Containment.** These steps close the vulnerability. All start at once,
+  and none waits for another, for affected runs to stop or for the jobs to
+  run again.
+  - Cancel every running and queued attempt of the affected workflow and
+    confirm that each has stopped. Cancelling does not confirm that a
+    token the attempt held was revoked; see the last step.
+  - Delete the affected App's federation policy. No OIDC token, one an
+    affected run already fetched included, then matches a policy of the
+    App. GitHub does not document how soon a deletion takes effect; the
+    last step covers the gap.
+  - Retire every key the App holds, in case one was copied: generate a new
+    key and discard its PEM unread, then delete every other key as soon as
+    GitHub lists it. GitHub then accepts no JWT signed with a retired key.
+  - Have an owner of `meridianlabs-ai`, the organization both Apps are
+    installed on, suspend each affected installation in the organization's
+    settings, while responders revoke each exposed installation token
+    whose value they hold. Only the party that suspended an installation
+    can lift the suspension, so the hold does not depend on the App's
+    identity.
+- **Restoring.** The owners decide when (decision: Ransom, 2026-12-16).
+  Restoring keeps these rules; how its work is ordered and checked belongs
+  to a runbook written with the implementation.
+  - The new policy pins a newly named environment that no earlier run used,
+    and the old environment is deleted (decision: Ransom, 2026-12-17, from
+    the PR review). Every earlier run, re-run and OIDC token names the old
+    environment, so none matches it. The new environment admits only
+    `main` and holds the client ID; renaming updates the environment's
+    existing name checks and documentation in the same change.
+  - No affected revision, meaning any revision without the fix, can select
+    the new environment on a run or a re-run for as long as the policy
+    trusts it. GitHub allows expressions in an environment name, so both
+    jobs keep a literal one.
+  - The first revision of `main` that names the new environment contains
+    the fix: both jobs run hourly on the default branch and can be
+    dispatched on `main` as soon as the change lands.
+  - The owners lift the installation's suspension no sooner than one hour
+    after the last deletion of a policy or key that could have minted,
+    containment's or a failed restore's. A failed or abandoned restore
+    keeps the suspension, or reinstates it at once, and deletes its
+    policy.
+- **What outlives a cutoff.** An installation token already issued lasts
+  until it is revoked or its hour is up; while its installation is
+  suspended the App cannot access the organization's resources, which
+  covers the tokens nobody can revoke. A GitHub OIDC token already fetched
+  lasts until its own expiry but matches no policy once the old one is
+  deleted, nor the new one, which names another environment. A JWT signed
+  with a copied key stays valid until its `exp`, which GitHub accepts at
+  most ten minutes ahead, but GitHub accepts no new authentication under a
+  retired key.
+- **Untrusted input.** None reaches new code: the change is inputs to a
+  first-party action, set by admins.
+- **`id-token: write`.** Both jobs run only first-party code, so they keep
+  the `AGENTS.md` rule that a job running untrusted code never holds it.
+  Where the Claude GitHub App is installed, such a job could exchange its
+  OIDC token for that App's token ([`THREAT_MODEL.md`](../THREAT_MODEL.md));
+  these two join the list there.
+
+## Test environment
+
+None.
+
+## Implementation and rollout
+
+Dependabot merge first. The fork sync follows once an owner has confirmed
+that `inspect-ai-fork-sync.yml` runs from `main` here and that the fork's
+own `upstream-sync` environment and the sync key it held are deleted.
+
+1. **GitHub.** An App owner confirms the App is installable "Only on this
+   account", lists its keys by fingerprint with what uses each (the key in
+   the job's environment secret is kept as the rollback key through step
+   2, and any backup of it), adds the policy above and sets the
+   environment's client-ID variable. Keep the environment main-only while
+   it holds the rollback key.
+2. **Code.** Change the job's workflow and its tests: OIDC mode at a
+   release that has it, `client-id`, `id-token: write`. Update what names
+   the key, the App ID variable or the mint inputs: `tests/test_repository.py`'s
+   App-token check, so every mint still names its permissions;
+   `AGENTS.md`, its rules on where the job's key lives and which jobs hold
+   `id-token: write`; `THREAT_MODEL.md`, the job's key guarantees and the
+   list of jobs holding `id-token: write`; `README.md`, whose fork sync
+   entry names its key secret and App ID; and the job's design doc
+   (`design/dependabot-merge.md` or `design/inspect-ai-fork.md`). Merge,
+   and dispatch the workflow on `main` once: the minting job must run, not
+   be skipped by a guard, mint through federation and finish successfully
+   using that token (a run with nothing to change suffices). That first
+   mint checks the policy: a mismatch fails closed, the action prints the
+   token's claims, and the policy is corrected before step 3. Until step 3
+   the old key still works, so the change can be reverted, deleting the
+   policy, unless an incident has retired the key.
+3. **Retire the old key.** Delete the key secret and the App ID variable
+   from the environment, generate a new key and discard its PEM unread,
+   delete every other key in the App's settings once nothing listed in
+   step 1 still uses it, and delete every copy of their PEMs (the
+   1Password backup included). The App's settings then list one key whose
+   PEM nobody holds. A re-run of a run from before the change uses its
+   original workflow, which needs the deleted secret, and fails; start a
+   fresh run on `main` instead.
+
+## Not this design
+
+- The Release Please App key (`RELEASE_PLEASE_APP_PRIVATE_KEY`, an org
+  secret) used by the reusable release workflows in callers' repositories.
+  A policy cannot trust a reusable workflow for all its callers, so it
+  would need a policy per calling workflow, beyond the App's limit of 10.
+- Requiring an approval nobody can bypass on `main` here.
