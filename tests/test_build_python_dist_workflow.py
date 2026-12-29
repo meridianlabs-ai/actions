@@ -103,6 +103,9 @@ def test_the_build_tools_install_from_the_hashed_requirements_file():
     assert install["with"]["versions"] == "hashed-requirements"
     assert install["with"]["requirements-file"] == "scripts/build-dist/requirements.txt"
     assert install["with"]["package-format"] == "wheels-only"
+    # A [tool.uv] setting of the caller's (an unpinned constraint-dependencies
+    # entry, say) must not reach the --require-hashes install.
+    assert install["with"]["project-uv-settings"] == "ignore"
     assert install["with"]["python-version"] == "${{ inputs.python-version }}"
     assert install["with"]["environment-dir"] == "${{ runner.temp }}/build-venv"
 
