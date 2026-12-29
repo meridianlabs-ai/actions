@@ -129,12 +129,15 @@ inputs as today, so each token keeps its scope and permissions; it drops
 workflow file. A client ID is not secret, and as a literal it changes
 only through `main`, not through a repository variable that people
 without `main` access can edit. Both jobs drop `environment`, and the
-environments are deleted with the keys they hold. Without an environment,
-the job itself must still refuse to start anywhere but this repository's
-`main`: `merge` gains the job-level repository and `refs/heads/main`
-condition that `sync` already has, so a dispatch on another ref never
-reaches a runner holding OIDC access. The policy gates the mint; that
-condition gates the job. Step order, the action's post-job revocation and
+environments are deleted with the keys they hold. `merge` gains the
+job-level repository and `refs/heads/main` condition that `sync` already
+has, as a check against accidental dispatches on other refs. It is not an
+exact gate: GitHub's expressions compare strings ignoring case, and a
+dispatch runs the workflow as it is on the chosen ref, so only revisions
+that carry the condition apply it. A run that passes it, or runs a
+revision without it, can start a runner with OIDC access, but cannot
+mint: the App's policy, which matches `refs/heads/main` exactly, is the
+gate. Step order, the action's post-job revocation and
 the rest of each job are unchanged.
 
 Guarantees:
@@ -227,10 +230,12 @@ or the mint inputs change with the code, as listed in rollout step 2.
     superseded policy or retired key could have issued has expired or been
     revoked; and at least one hour has passed since the deletion of the
     last key or policy that could have minted took effect, not since it
-    was requested. GitHub starts a token's hour when it issues the token
-    and does not say that an exchange already accepted when a deletion
-    takes effect is refused, so the hour is counted from the effective
-    deletion. While either condition is uncertain, the hold stays. A failed or abandoned restore keeps the
+    was requested. That hour is a minimum, not proof of expiry: GitHub
+    starts a token's hour when it issues the token and does not say that
+    an exchange already accepted when a deletion takes effect is refused,
+    so a token may have been issued later. The expiry or revocation
+    condition stands on its own, and while either condition is uncertain
+    the hold stays. A failed or abandoned restore keeps the
     suspension, or reinstates it at once, and deletes its policy.
 - **What outlives a cutoff.** An installation token already issued lasts
   until it is revoked or its hour is up; while its installation is
@@ -297,11 +302,12 @@ Dependabot merge first, then the fork sync.
    step 1 still uses it, and delete every copy of their PEMs (the
    1Password backup included). The App's settings then list one key whose
    PEM nobody holds. A re-run of a run from before the change uses its
-   original workflow file, whose mint step reads the deleted secret and
-   App ID variable; with those inputs empty the action refuses to mint,
-   and the run fails. Referencing the deleted environment can make GitHub
-   recreate it, empty and with no branch rule; it holds nothing, gates
-   nothing, and an owner deletes it again. Start a fresh run on `main`
+   original workflow file; if it reaches the mint step, that step reads
+   the deleted secret and App ID variable, the action refuses to mint
+   with those inputs empty, and the job fails. A re-run of a job that
+   references the deleted environment can make GitHub recreate it, empty
+   and with no branch rule; it holds nothing, gates nothing, and an owner
+   deletes it again. Start a fresh run on `main`
    instead.
 
 ## Not this design
