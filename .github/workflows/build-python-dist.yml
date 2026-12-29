@@ -11,7 +11,10 @@ name: Build Python dist (reusable)
 # environment, no secrets and no `id-token: write`. The build tools install at
 # the versions and hashes in the caller's scripts/build-dist/requirements.txt
 # (see DEPENDENCIES.md), and `python -m build --no-isolation` builds with them
-# and nothing else.
+# and nothing else. That install ignores the caller's uv settings
+# (`project-uv-settings: ignore`): the file is compiled with `--no-config`,
+# and a `[tool.uv]` setting meant for the lock, such as an unpinned
+# `constraint-dependencies` entry, would otherwise fail `--require-hashes`.
 #
 # The publish job is not in this workflow. PyPI trusted publishing does not
 # accept a job inside a reusable workflow from another repo: PyPI compares the
@@ -178,12 +181,13 @@ jobs:
           SHA: ${{ steps.release.outputs.sha }}
         run: git update-ref "refs/tags/$TAG" "$SHA"
 
-      - uses: meridianlabs-ai/actions/install-python-dependencies@4e0837bf4c5b33db42a349f3bed4ea2cb1980269 # self, re-pin after each change
+      - uses: meridianlabs-ai/actions/install-python-dependencies@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # self, re-pin after each change
         with:
           versions: hashed-requirements
           python-version: ${{ inputs.python-version }}
           requirements-file: scripts/build-dist/requirements.txt
           package-format: wheels-only
+          project-uv-settings: ignore
           actions-cache: none
           environment-dir: ${{ runner.temp }}/build-venv
 
