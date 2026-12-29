@@ -190,10 +190,13 @@ or the mint inputs change with the code, as listed in rollout step 2.
   - Cancel every running and queued attempt of the affected workflow and
     confirm that each has stopped. Cancelling does not confirm that a
     token the attempt held was revoked; see the last step.
-  - Delete the affected App's federation policy. Once the deletion takes
-    effect, no OIDC token, one an affected run already fetched included,
-    matches a policy of the App. GitHub does not document how soon a deletion takes effect; the
-    last step covers the gap.
+  - Delete every workload federation policy on the affected App, not only
+    the one this design adds, and confirm none remain: GitHub accepts a
+    match against any of an App's policies, and an App manager may have
+    added another. Once the deletions take effect, no OIDC token, one an
+    affected run already fetched included, matches a policy of the App.
+    GitHub does not document how soon a deletion takes effect; the last
+    step covers the gap.
   - Retire every key the App holds, in case one was copied: generate a new
     key and discard its PEM unread, then delete every other key as soon as
     GitHub lists it. GitHub then accepts no JWT signed with a retired key.
@@ -209,8 +212,8 @@ or the mint inputs change with the code, as listed in rollout step 2.
   - The new policy pins a newly named environment that no earlier run used,
     and the old environment is deleted (decision: Ransom, 2026-12-17, from
     the PR review). Every earlier run, re-run and OIDC token names the old
-    environment, so none matches it. The new environment admits only
-    `main` and holds the client ID; renaming updates the environment's
+    environment, so none matches it. The new environment holds the client
+    ID; renaming updates the environment's
     existing name checks and documentation in the same change.
   - No affected revision, meaning any revision without the fix, can select
     the new environment on a run or a re-run for as long as the policy
@@ -223,7 +226,8 @@ or the mint inputs change with the code, as listed in rollout step 2.
     superseded policy, a failed or abandoned restore's included, has
     stopped authorizing mints and every token it could have issued has
     expired or been revoked, and at least one hour has passed since the
-    last deletion of a key that could have minted. While either is
+    deletion of the last key or policy that could have minted took effect,
+    not since it was requested. While either is
     uncertain, the hold stays. A failed or abandoned restore keeps the
     suspension, or reinstates it at once, and deletes its policy.
 - **What outlives a cutoff.** An installation token already issued lasts
@@ -249,9 +253,8 @@ None.
 
 ## Implementation and rollout
 
-Dependabot merge first. The fork sync follows once an owner has confirmed
-that `inspect-ai-fork-sync.yml` runs from `main` here and that the fork's
-own `upstream-sync` environment and the sync key it held are deleted.
+Dependabot merge first. The fork sync follows once
+`inspect-ai-fork-sync.yml` runs from `main` here.
 
 1. **GitHub.** An App owner confirms the App is installable "Only on this
    account", lists its keys by fingerprint with what uses each (the key in
@@ -266,10 +269,13 @@ own `upstream-sync` environment and the sync key it held are deleted.
    `THREAT_MODEL.md`, the job's key guarantees, its trust boundaries (a
    widened environment no longer admits another branch) and the list of
    jobs holding `id-token: write`; `README.md`, whose fork sync
-   entry names its key secret and App ID; and the job's design doc
-   (`design/dependabot-merge.md` or `design/inspect-ai-fork.md`), whose
-   guidance on revoking the job's access, today "delete the key", points
-   to Containment here, since deleting a key no longer stops minting. Merge,
+   entry names its key secret and App ID; and the job's design doc. Since
+   deleting a key no longer stops minting, every place that says to
+   delete the key to revoke access points to Containment here instead:
+   the revocation advice in `design/dependabot-merge.md`, a link beside
+   the credential description in `design/inspect-ai-fork.md`, and in
+   `THREAT_MODEL.md` the fork's cutoff explanation and the list of jobs
+   holding `id-token: write`. Merge,
    and dispatch the workflow on `main` once: the minting job must run, not
    be skipped by a guard, mint through federation and finish successfully
    using that token (a run with nothing to change suffices). That first
