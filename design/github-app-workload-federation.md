@@ -271,8 +271,10 @@ Dependabot merge first. The fork sync follows once
    jobs holding `id-token: write`; `README.md`, whose fork sync
    entry names its key secret and App ID; and the job's design doc. Since
    deleting a key no longer stops minting, every place that says to
-   delete the key to revoke access links to Containment here
-   (`github-app-workload-federation.md#containment`) instead:
+   delete the key to revoke access links to Containment here instead
+   (`github-app-workload-federation.md#containment` from the two designs,
+   `design/github-app-workload-federation.md#containment` from
+   `THREAT_MODEL.md` at the repository root):
    the revocation advice in `design/dependabot-merge.md`, a link beside
    the credential description in `design/inspect-ai-fork.md`, and in
    `THREAT_MODEL.md` the fork's cutoff explanation and the list of jobs
