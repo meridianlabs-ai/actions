@@ -5,12 +5,12 @@
 The two jobs here that act as a GitHub App, the hourly Dependabot merge and
 the inspect_ai fork sync, stop holding the App's private key. Each App gets
 a workload federation policy in its own settings. The policy trusts one
-workflow file in this repository, on `main`, in its environment and for
-its scheduled and dispatched runs. At run time the job's token step sends
+workflow file in this repository, on `main`, for its scheduled and
+dispatched runs. At run time the job's token step sends
 GitHub the job's OIDC token instead of a JWT signed with the key, and gets
 back the same one-hour installation token it uses today. The private-key
-secrets leave the environments, and each App keeps one key that nobody
-ever read.
+secrets and the environments that held them are deleted, and each App
+keeps one key that nobody ever read.
 
 ## Why
 
@@ -46,8 +46,9 @@ Goals:
 
 - No readable copy of either App's private key exists, and neither job
   holds one.
-- Each job keeps the token, grants and gate it has today, and the
-  first-party rule.
+- Each job keeps the token and grants it has today, still gated on `main`
+  here (by the policy instead of an environment), and the first-party
+  rule.
 
 Non-goals:
 
@@ -106,13 +107,12 @@ the App has no other. The policy requires, each by exact match:
 - `workflow_ref`: the job's top-level workflow file on `main`,
   `meridianlabs-ai/actions/.github/workflows/<file>@refs/heads/main`, where
   `<file>` is `dependabot-merge.yml` or `inspect-ai-fork-sync.yml`;
-- `environment`: the job's environment, `dependabot-merger` or
-  `inspect-ai-fork-sync`;
 - `event_name`: `schedule` or `workflow_dispatch`, the jobs' only triggers.
 
 This follows the `AGENTS.md` rule that an OIDC trust pins its own workflow
-file (decision: Ransom, 2026-12-29, from the PR review). Renaming or moving
-either workflow file, or its environment, needs a policy change: runs under
+file, and pins no environment: the policy's branch and workflow pins are
+the gate an environment gave (decisions: Ransom, 2026-12-29, from the PR
+review). Renaming or moving either workflow file needs a policy change: runs under
 the old name match until the policy changes, and after it they fail, a
 re-run of an old revision included; a fresh run under the new name
 matches.
@@ -124,10 +124,11 @@ Only the minting jobs, `merge` and `sync`, get job-level permissions:
 stays, so any other job, such as the fork sync's `notify`, gets no OIDC
 access. Each mint step keeps `actions/create-github-app-token`, pinned at a
 release with OIDC mode, and its `owner`, `repositories` and `permission-*`
-inputs as today, so each token keeps its scope and permissions; it drops `private-key` and `app-id` and takes `client-id`
-from a new environment variable, `DEPENDABOT_MERGER_CLIENT_ID` or
-`SYNC_APP_CLIENT_ID`. Each environment loses its key secret and App ID
-variable. Step order, the action's post-job revocation and the rest of
+inputs as today, so each token keeps its scope and permissions; it drops
+`private-key` and `app-id` and takes `client-id` from a repository
+variable, `DEPENDABOT_MERGER_CLIENT_ID` or `SYNC_APP_CLIENT_ID` (or a
+literal; a client ID is not secret). Both jobs drop `environment`, and
+the environments are deleted with the keys they hold. Step order, the action's post-job revocation and the rest of
 each job are unchanged.
 
 Guarantees:
@@ -147,8 +148,8 @@ Guarantees:
 
 ## Compatibility and migration
 
-The two jobs' permissions, mint inputs and environment settings change;
-their triggers and what a successful run does do not. Neither job is
+The two jobs' permissions and mint inputs change, and their environments
+are deleted; their triggers and what a successful run does do not. Neither job is
 reusable, so no caller workflow needs updating. Both jobs now depend on
 GitHub's workload federation preview (see Security, "Preview"). The
 repository's rules, tests and docs that name the key, the App ID variable
@@ -161,14 +162,12 @@ or the mint inputs change with the code, as listed in rollout step 2.
   Nothing uses it. An App owner can still add a key or a policy at any
   time, outside this design.
 - **Who can mint.** Every step of `merge` or `sync`, checkout included, can
-  mint for its App when the job runs its own workflow file from `main`, in
-  its environment, on a schedule or dispatch, since GitHub grants OIDC
+  mint for its App when the job runs its own workflow file from `main` on a
+  schedule or dispatch, since GitHub grants OIDC
   access to the whole job; the fork sync's `notify` job cannot. A re-run of
   such a run matches too, since a re-run keeps its commit, ref and event.
   So anyone who can change `main` here can mint a token, as today, and
-  `main`'s ruleset remains the real gate. A widened environment branch
-  policy, a recreated environment or another trigger admits no other
-  branch, workflow or event, since the policy pins each. Anyone who can
+  `main`'s ruleset remains the real gate. Anyone who can
   change the App's credentials or federation policies, its owners,
   organization owners and any delegated App managers, can mint by adding a
   key or a policy, as they can add a key today.
@@ -209,19 +208,12 @@ or the mint inputs change with the code, as listed in rollout step 2.
 - **Restoring.** The owners decide when (decision: Ransom, 2026-12-16).
   Restoring keeps these rules; how its work is ordered and checked belongs
   to a runbook written with the implementation.
-  - The new policy pins a newly named environment that no earlier run used,
-    and the old environment is deleted (decision: Ransom, 2026-12-17, from
-    the PR review). Every earlier run, re-run and OIDC token names the old
-    environment, so none matches it. The new environment holds the client
-    ID; renaming updates the environment's
-    existing name checks and documentation in the same change.
-  - No affected revision, meaning any revision without the fix, can select
-    the new environment on a run or a re-run for as long as the policy
-    trusts it. GitHub allows expressions in an environment name, so both
-    jobs keep a literal one.
-  - The first revision of `main` that names the new environment contains
-    the fix: both jobs run hourly on the default branch and can be
-    dispatched on `main` as soon as the change lands.
+  - Signing returns under a new workflow file path that has never existed
+    on `main`, which the new policy pins (decision: Ransom, 2026-12-29). A re-run keeps its original file,
+    and a revision cannot choose the path its workflow runs from, so no
+    earlier run, re-run or OIDC token matches the new policy. The commit
+    that adds the file at the new path contains the fix, and updates the
+    file's existing name checks and documentation.
   - The owners lift the installation's suspension only once every
     superseded policy, a failed or abandoned restore's included, has
     stopped authorizing mints and every token it could have issued has
@@ -236,7 +228,7 @@ or the mint inputs change with the code, as listed in rollout step 2.
   covers the tokens nobody can revoke. A GitHub OIDC token already fetched
   lasts until its own expiry but stops matching the old policy when its
   deletion takes effect, and never matches the new one, which names
-  another environment. A JWT signed with a copied key is accepted at most
+  another workflow file. A JWT signed with a copied key is accepted at most
   until its `exp`, which GitHub allows at most ten minutes ahead, and no
   longer once the key's retirement takes effect.
 - **Untrusted input.** None reaches new code: the change is inputs to a
@@ -253,28 +245,27 @@ None.
 
 ## Implementation and rollout
 
-Dependabot merge first. The fork sync follows once
-`inspect-ai-fork-sync.yml` runs from `main` here.
+Dependabot merge first, then the fork sync.
 
 1. **GitHub.** An App owner confirms the App is installable "Only on this
    account", lists its keys by fingerprint with what uses each (the key in
    the job's environment secret is kept as the rollback key through step
    2, and any backup of it), adds the policy above and sets the
-   environment's client-ID variable. Keep the environment main-only while
+   repository's client-ID variable. Keep the environment main-only while
    it holds the rollback key.
 2. **Code.** Change the job's workflow and its tests: OIDC mode at a
-   release that has it, `client-id`, `id-token: write`. Update what names
-   the key, the App ID variable or the mint inputs: `AGENTS.md`, its rules
+   release that has it, `client-id`, `id-token: write` and no
+   `environment`; the job's tests that bind it to a main-only environment
+   (`tests/test_dependabot_merge.py`, `tests/test_inspect_ai_fork_sync.py`)
+   change with it. Update what names the key, the environment, the App ID
+   variable or the mint inputs: `AGENTS.md`, its rules
    on where the job's key lives and which jobs hold `id-token: write`;
-   `THREAT_MODEL.md`, the job's key guarantees, its trust boundaries (a
-   widened environment no longer admits another branch) and the list of
+   `THREAT_MODEL.md`, the job's key guarantees, its trust boundaries (the
+   policy, not an environment, pins `main`) and the list of
    jobs holding `id-token: write`; `README.md`, whose fork sync
-   entry names its key secret and App ID; and the job's design doc. Since
+   entry names its environment, key secret and App ID; and the job's design doc. Since
    deleting a key no longer stops minting, every place that says to
-   delete the key to revoke access links to Containment here instead
-   (`github-app-workload-federation.md#containment` from the two designs,
-   `design/github-app-workload-federation.md#containment` from
-   `THREAT_MODEL.md` at the repository root):
+   delete the key to revoke access links to Containment here instead:
    the revocation advice in `design/dependabot-merge.md`, a link beside
    the credential description in `design/inspect-ai-fork.md`, and in
    `THREAT_MODEL.md` the fork's cutoff explanation and the list of jobs
@@ -290,14 +281,14 @@ Dependabot merge first. The fork sync follows once
    App", both events included. Until step 3
    the old key still works, so the change can be reverted, deleting the
    policy, unless an incident has retired the key.
-3. **Retire the old key.** Delete the key secret and the App ID variable
-   from the environment, generate a new key and discard its PEM unread,
+3. **Retire the old key.** Delete the job's environment, with the key
+   secret and App ID variable it holds, generate a new key and discard its PEM unread,
    delete every other key in the App's settings once nothing listed in
    step 1 still uses it, and delete every copy of their PEMs (the
    1Password backup included). The App's settings then list one key whose
    PEM nobody holds. A re-run of a run from before the change whose
-   minting job runs uses its original workflow, which needs the deleted secret, and fails; start a
-   fresh run on `main` instead.
+   minting job runs uses its original workflow, which needs the deleted
+   environment and secret, and fails; start a fresh run on `main` instead.
 
 ## Not this design
 
