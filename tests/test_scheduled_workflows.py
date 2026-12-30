@@ -731,6 +731,7 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
     import textwrap
     import time
     import traceback
+    import urllib.parse
     import zipfile
 
     # Non-repeating 160-char synthetic credential (216 Base64 chars, 3+ lines).
@@ -740,7 +741,7 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
     assert len(long_key) == 160
     # Short 36-char token (48 Base64 chars, min Base64 needle 40 chars):
     # wrapped mid-line at 76 cols gives 24 + 24 Base64 chars, so neither line
-    # alone matches any needle without wrap normalization or norm_tail overlap.
+    # alone matches any needle without wrap normalization or tail overlap.
     mid_key = "synth-mid36-" + hashlib.sha256(b"mid-36-key").hexdigest()[:24]
     assert len(mid_key) == 36
     # Short 30-char plaintext token (p24 = 24, s16 = 16): wrapped 15 + 15 so
@@ -748,7 +749,7 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
     short_plain_key = "synth-p30-" + hashlib.sha256(b"plain-30-key").hexdigest()[:20]
     assert len(short_plain_key) == 30
     # 19-char token ending in \u0 (no p24/s16) with an interior newline so only
-    # the EOF wrap_carry flush matches when placed at the exact end of a member.
+    # the EOF escape-carry flush matches when placed at the exact end of a member.
     eof_carry_key = "synth-eof-k7m3p9\\u0"
     assert len(eof_carry_key) == 19
 
@@ -813,7 +814,7 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         {"samples/1_epoch_1.json": mid_boundary_u},
     )
     #    Unwrapped Base64 of 36-char token split 24 / 24 across the 64 KiB boundary
-    #    (neither chunk alone holds a 40-char needle; only norm_tail catches it).
+    #    (neither chunk alone holds a 40-char needle; only normalized tail overlap catches it).
     mid_b64_exact = base64.b64encode(mid_key.encode())
     assert len(mid_b64_exact) == 48
     _write_eval_zip(
@@ -1079,6 +1080,48 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         tmp_path / "logs" / "pprint_json_splitlines.eval",
         {"samples/1_epoch_1.json": json.dumps(pprint.pformat(json.dumps(pp_bytes.splitlines()), width=60)).encode()},
     )
+    # 3j. Outer bytes literal wrapping escaped inner bytes literals (`b'...'`
+    #     containing `b\'...\'`), plus boundary split across 65535/65536.
+    pp_json_split_bytes = json.dumps(pprint.pformat(json.dumps(pp_bytes.splitlines()).encode(), width=60)).encode()
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_json_splitlines_bytes.eval",
+        {"samples/1_epoch_1.json": pp_json_split_bytes},
+    )
+    esc_b_idx = pp_json_split_bytes.index(b"b\\\\'")
+    pad_esc_b = 65535 - len(prefix_json) - (esc_b_idx + 2)
+    pp_json_split_bytes_bnd = prefix_json + b"w" * pad_esc_b + pp_json_split_bytes + b'"}'
+    assert pp_json_split_bytes_bnd[65533:65537] == b"b\\\\'"
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_json_splitlines_bytes_boundary.eval",
+        {"samples/1_epoch_1.json": pp_json_split_bytes_bnd},
+    )
+    # 3k. Percent-encoded wrapped JSON (`%5Cn` decodes to `\n` only after percent
+    #     decoding) and percent-encoded pprint bytes, in member data, across a
+    #     64 KiB boundary, and in a ZIP comment.
+    url_wrapped_json = urllib.parse.urlencode({"q": json.dumps(textwrap.fill(long_key, width=14))}).encode()
+    assert b"%5Cn" in url_wrapped_json
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded_wrapped_json.eval",
+        {"samples/1_epoch_1.json": b"https://example.invalid/?" + url_wrapped_json},
+    )
+    u_pct_idx = url_wrapped_json.index(b"%5Cn")
+    u_prefix = b"https://example.invalid/?"
+    pad_u_pct = 65534 - len(u_prefix) - u_pct_idx  # %5 at 65534..65535, Cn at 65536..65537
+    url_wrapped_bnd = u_prefix + b"k=" + b"a" * (pad_u_pct - 2) + url_wrapped_json
+    assert url_wrapped_bnd[65534:65538] == b"%5Cn"
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded_wrapped_json_boundary.eval",
+        {"samples/1_epoch_1.json": url_wrapped_bnd},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded_pprint_bytes.eval",
+        {"samples/1_epoch_1.json": b"https://example.invalid/?" + urllib.parse.urlencode({"q": pp_bytes}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded_wrapped_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=url_wrapped_json,
+    )
     # 4. Clean sibling archive with benign wrapped Base64, benign pprint output,
     #    and long backslash/quote runs (would trigger quadratic regex backtracking).
     benign_b64 = base64.encodebytes(b"ordinary-benign-image-or-output-data-" * 8).decode()
@@ -1161,13 +1204,19 @@ def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_s
         "pprint_rich_ansi_bytes.eval",
         "nested_b64_header_bytes.eval",
         "pprint_json_splitlines.eval",
+        "pprint_json_splitlines_bytes.eval",
+        "pprint_json_splitlines_bytes_boundary.eval",
+        "url_encoded_wrapped_json.eval",
+        "url_encoded_wrapped_json_boundary.eval",
+        "url_encoded_pprint_bytes.eval",
+        "url_encoded_wrapped_comment.eval",
     ):
         assert f"::warning::Skipped '{rejected}': matched a job credential" in r.stdout
     for secret_fragment in (long_key, mid_key, short_plain_key, short_r_key, b64_std[:40], b64_std[76:116]):
         assert secret_fragment not in r.stdout + r.stderr
 
     # EOF carry flush: key ending in \u0 with an internal wrap placed at exact
-    # EOF so \u0 stays in esc_carry until EOF (tested in its own single-key dir).
+    # EOF so \u0 stays in the escape decoder carry until EOF (tested in its own single-key dir).
     eof_dir = tmp_path / "eof_carry"
     _write_eval_zip(
         eof_dir / "logs" / "eof_wrap_carry.eval",
@@ -1292,22 +1341,87 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
     # Truncated prefix and suffix leaks.
     _write_eval_zip(tmp_path / "logs" / "prefix.eval", {"samples/1.json": f"key={stripped[:24]}...".encode()})
     _write_eval_zip(tmp_path / "logs" / "suffix.eval", {"samples/1.json": f"key=...{stripped[-16:]}".encode()})
-    # URL-encoded query parameter with reserved characters (/, +, =) so only
-    # the percent-encoded needles match (the 22-char key has no p24/s16).
+    # URL-encoded forms with reserved characters (/, +, =) and 22-char key
+    # (no p24/s16): full quoting, default path quoting (preserves /), lowercase
+    # hex, literal + in path, incomplete %/%2 across 64 KiB read boundaries,
+    # wrapped JSON URL with escaped slashes, and a clean sibling with benign URLs.
     url_key = "synth-url/k9m2+p7q4=x8"
     assert len(url_key) == 22
     url_dir = tmp_path / "url"
+    path_quoted = urllib.parse.quote(url_key)  # default safe="/" preserves /
+    assert "/" in path_quoted and "%2B" in path_quoted and "%3D" in path_quoted
+    path_lower = path_quoted.lower()
+    assert "%2b" in path_lower and "%3d" in path_lower
     _write_eval_zip(
         url_dir / "logs" / "url_encoded.eval",
         {"samples/1.json": f"https://example.invalid/?key={urllib.parse.quote(url_key, safe='')}".encode()},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_path_default.eval",
+        {"samples/1.json": f"https://example.invalid/v1/{path_quoted}/run".encode()},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_path_lowercase.eval",
+        {"samples/1.json": f"https://example.invalid/v1/{path_lower}/run".encode()},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_path_literal_plus.eval",
+        {"samples/1.json": b"https://example.invalid/v1/synth-url/k9m2+p7q4%3dx8/run"},
+    )
+    # Incomplete % and %2 escapes split right across the 64 KiB read boundary.
+    pct_idx = path_lower.index("%2b")
+    url_prefix = b"https://example.invalid/v1/"
+    pad_pct1 = 65535 - len(url_prefix) - pct_idx  # % at 65535, 2b at 65536
+    payload_pct1 = url_prefix + b"a" * pad_pct1 + path_lower.encode() + b"/end"
+    assert payload_pct1[65535:65538] == b"%2b"
+    _write_eval_zip(url_dir / "logs" / "url_pct_boundary_1.eval", {"samples/1.json": payload_pct1})
+    pad_pct2 = 65534 - len(url_prefix) - pct_idx  # %2 at 65534..65535, b at 65536
+    payload_pct2 = url_prefix + b"b" * pad_pct2 + path_lower.encode() + b"/end"
+    assert payload_pct2[65534:65537] == b"%2b"
+    _write_eval_zip(url_dir / "logs" / "url_pct_boundary_2.eval", {"samples/1.json": payload_pct2})
+    # JSON-escaped slashes + line wrap splitting %2b across lines.
+    _write_eval_zip(
+        url_dir / "logs" / "url_wrapped_json.eval",
+        {"samples/1.json": rb'{"url":"https:\/\/example.invalid\/synth-url\/k9m2%2\nbp7q4%3dx8"}'},
+    )
+    # Clean sibling containing benign percent-encoded paths and literal plus signs.
+    _write_eval_zip(
+        url_dir / "logs" / "url_clean_sibling.eval",
+        {"samples/1.json": b'{"url":"https://example.invalid/items/foo%20bar+baz%2fqux%3d1"}'},
     )
     r_url, staged_url = _run_stage_eval_logs(
         url_dir,
         env={"OPENAI_API_KEY": url_key, "ANTHROPIC_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
     )
     assert r_url.returncode == 0, r_url.stdout + r_url.stderr
-    assert list(staged_url.rglob("*.eval")) == []
-    assert "::warning::Skipped 'url_encoded.eval': matched a job credential" in r_url.stdout
+    assert [p.relative_to(staged_url).as_posix() for p in staged_url.rglob("*.eval")] == ["url_clean_sibling.eval"]
+    for rejected in (
+        "url_encoded.eval",
+        "url_path_default.eval",
+        "url_path_lowercase.eval",
+        "url_path_literal_plus.eval",
+        "url_pct_boundary_1.eval",
+        "url_pct_boundary_2.eval",
+        "url_wrapped_json.eval",
+    ):
+        assert f"::warning::Skipped '{rejected}': matched a job credential" in r_url.stdout
+    assert url_key not in r_url.stdout + r_url.stderr
+    # Query quote_plus with space + literal + in lowercase hex (keeps clean sibling).
+    qp_key = "synth-a/b+c d=k9m2p7q4"
+    assert len(qp_key) == 22
+    qp_dir = tmp_path / "url_qp"
+    _write_eval_zip(
+        qp_dir / "logs" / "url_quote_plus_lower.eval",
+        {"samples/1.json": f"https://example.invalid/?k={urllib.parse.quote_plus(qp_key).lower()}".encode()},
+    )
+    _write_eval_zip(qp_dir / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
+    r_qp, staged_qp = _run_stage_eval_logs(
+        qp_dir,
+        env={"OPENAI_API_KEY": qp_key, "ANTHROPIC_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_qp.returncode == 0, r_qp.stdout + r_qp.stderr
+    assert [p.relative_to(staged_qp).as_posix() for p in staged_qp.rglob("*.eval")] == ["clean.eval"]
+    assert "::warning::Skipped 'url_quote_plus_lower.eval': matched a job credential" in r_qp.stdout
     # Base64 Basic auth at all three byte alignments (prefix lengths 1, 2, 3).
     for idx, prefix in enumerate((b":", b"a:", b"ab:")):
         b64 = base64.b64encode(prefix + gh_token.encode()).decode()
@@ -1325,7 +1439,7 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
     _write_eval_zip(tmp_path / "logs" / f"dir-{gh_token}" / "clean_inside.eval", {"header.json": b'{"status":"success"}'})
     # Short 22-char credential containing `\x01` (< 24, so no p24/s16 needles)
     # bytes-repr-escaped (`\x01`) and split 11 / 11 across the 64 KiB read
-    # boundary: norm_needles does not decode `\x01`, so only raw_tail catches it.
+    # boundary: normalized needles do not decode `\x01`, so only raw tail overlap catches it.
     short_boundary_key = "synth-bnd\x0122-q8w3e7r1t"
     assert len(short_boundary_key) == 22
     escaped_boundary = repr(short_boundary_key.encode())[2:-1].encode()
@@ -1350,7 +1464,7 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
         },
     )
     # Run the short 22-char boundary archive in its own env with only one short key
-    # so raw_overlap is driven strictly by that key (and no other needle matches).
+    # so raw tail overlap is driven strictly by that key (and no other needle matches).
     bnd_dir = tmp_path / "bnd"
     _write_eval_zip(
         bnd_dir / "logs" / "boundary.eval",
@@ -1643,6 +1757,17 @@ def test_stage_eval_logs_fails_closed_when_no_credentials_are_in_env(tmp_path):
     r_dl, _ = _run_stage_eval_logs(dl_dir, env={"STAGE_DEADLINE_SECONDS": "0"})
     assert r_dl.returncode == 0, r_dl.stdout + r_dl.stderr
     assert "::warning::Staging time budget reached" in r_dl.stdout
+
+    # Logs are walked newest-first (reverse name order matches inspect_ai's
+    # ISO timestamp filenames), so if the budget trips on a huge run, the
+    # newest failing logs are staged before older passing ones.
+    order_dir = tmp_path / "order"
+    (order_dir / "logs").mkdir(parents=True)
+    (order_dir / "logs" / "2026-12-01T01-00-00_older.eval").write_bytes(b"not a zip")
+    (order_dir / "logs" / "2026-12-29T01-00-00_newer.eval").write_bytes(b"not a zip")
+    r_ord, _ = _run_stage_eval_logs(order_dir)
+    assert r_ord.returncode == 0, r_ord.stdout + r_ord.stderr
+    assert r_ord.stdout.index("2026-12-29T01-00-00_newer.eval") < r_ord.stdout.index("2026-12-01T01-00-00_older.eval")
 
 
 def test_slow_tests_use_the_classic_compose_builder():
