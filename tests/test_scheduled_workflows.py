@@ -1421,6 +1421,8 @@ def test_stage_eval_logs_refuses_each_job_credential_without_echoing_it(tmp_path
 
 def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_member_leaks(tmp_path):
     import base64
+    import pprint
+    import textwrap
     import urllib.parse
 
     key_with_space = "synthetic-openai-key-with-space-0123456789abcdef "
@@ -1494,6 +1496,75 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
         url_dir / "logs" / "url_parenthesized_bytes_concat_tight.eval",
         {"samples/1.json": b"b'synth-url/'+(b'k9m2+p7q4=x8')"},
     )
+    # Combined nested pprint on bytes + default path quoting, lowercase hex,
+    # literal `+` in path (pins stream 3 plus_space=False), textwrap.wrap array,
+    # split %2B across 64 KiB (including offsets that hit stream 3's _PctDecoder
+    # carry past _py_strip's 3-byte hold-back), lazy-fork state carries, ZIP
+    # comment metadata, and percent-encoded wrapped JSON on stream 3.
+    url_pp_inner = pprint.pformat({"Authorization": b"Bearer " + path_quoted.encode()}, width=28)
+    url_pp_outer = pprint.pformat(("error: " + url_pp_inner).encode(), width=60)
+    url_pp_json = json.dumps({"error": {"traceback": url_pp_outer}}).encode()
+    _write_eval_zip(url_dir / "logs" / "url_nested_pprint_default.eval", {"samples/1.json": url_pp_json})
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_textwrap.eval",
+        {"samples/1.json": json.dumps({"tb": textwrap.wrap(url_pp_outer, width=80)}).encode()},
+    )
+    url_pp_lower_inner = pprint.pformat({"Authorization": b"Bearer " + path_lower.encode()}, width=28)
+    url_pp_lower_outer = pprint.pformat(("error: " + url_pp_lower_inner).encode(), width=60)
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_lower.eval",
+        {"samples/1.json": json.dumps({"error": {"traceback": url_pp_lower_outer}}).encode()},
+    )
+    url_lit_inner = pprint.pformat({"Authorization": b"Bearer synth-url/k9m2+p7q4%3dx8"}, width=28)
+    url_lit_outer = pprint.pformat(("error: " + url_lit_inner).encode(), width=60)
+    url_lit_json = json.dumps({"error": {"traceback": url_lit_outer}}).encode()
+    _write_eval_zip(url_dir / "logs" / "url_nested_pprint_literal_plus.eval", {"samples/1.json": url_lit_json})
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_literal_plus_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=url_lit_json,
+    )
+    url_pp_pct = url_pp_json.index(b"%2B")
+    url_pp_b1 = b"a" * (65535 - url_pp_pct) + url_pp_json
+    assert url_pp_b1[65535:65538] == b"%2B"
+    _write_eval_zip(url_dir / "logs" / "url_nested_pprint_pct_boundary_1.eval", {"samples/1.json": url_pp_b1})
+    url_pp_b2 = b"a" * (65534 - url_pp_pct) + url_pp_json
+    assert url_pp_b2[65534:65537] == b"%2B"
+    _write_eval_zip(url_dir / "logs" / "url_nested_pprint_pct_boundary_2.eval", {"samples/1.json": url_pp_b2})
+    # Raw offsets 65532 and 65529 place `%` and `%2` directly into stream 3's
+    # _PctDecoder carry after _py_strip's 3-byte hold-back on chunk 0.
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_pct_carry_1.eval",
+        {"samples/1.json": b"a" * (65532 - url_pp_pct) + url_pp_json},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_pct_carry_2.eval",
+        {"samples/1.json": b"a" * (65529 - url_pp_pct) + url_pp_json},
+    )
+    # Chunk 0 keeps s3 == s2 with pending decoder carry (`%2` + 3-byte hold-back)
+    # and inner normalizer/scanner state (`%5C` + 3-byte hold-back) before chunk 1
+    # diverges s3 from s2, pinning copy.deepcopy of every nested state field.
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_lazy_fork_carry.eval",
+        {"samples/1.json": b"a" * (65536 - 19) + b"synth-url/k9m2%2" + b"   " + b'B" b"\'p7q4\' b" b"\'%3Dx8\'"'},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_lazy_fork_inner_norm.eval",
+        {"samples/1.json": b"a" * (65536 - 23) + b"synth-url/k9m2%2B%5C" + b"   " + b'n" b"\'p7q4\' b" b"\'%3Dx8\'"'},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=url_pp_json,
+    )
+    url_wrap_q = urllib.parse.urlencode({"q": json.dumps(textwrap.fill(url_key, width=10))})
+    assert "%5Cn" in url_wrap_q
+    url_wrap_pp_inner = pprint.pformat({"Authorization": b"Bearer " + url_wrap_q.encode()}, width=28)
+    url_wrap_pp_outer = pprint.pformat(("error: " + url_wrap_pp_inner).encode(), width=60)
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_wrapped_json.eval",
+        {"samples/1.json": json.dumps({"error": {"traceback": url_wrap_pp_outer}}).encode()},
+    )
     # Clean sibling containing benign percent-encoded paths and literal plus signs.
     _write_eval_zip(
         url_dir / "logs" / "url_clean_sibling.eval",
@@ -1515,16 +1586,41 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
         "url_wrapped_json.eval",
         "url_parenthesized_bytes_concat.eval",
         "url_parenthesized_bytes_concat_tight.eval",
+        "url_nested_pprint_default.eval",
+        "url_nested_pprint_textwrap.eval",
+        "url_nested_pprint_lower.eval",
+        "url_nested_pprint_literal_plus.eval",
+        "url_nested_pprint_literal_plus_comment.eval",
+        "url_nested_pprint_pct_boundary_1.eval",
+        "url_nested_pprint_pct_boundary_2.eval",
+        "url_nested_pprint_pct_carry_1.eval",
+        "url_nested_pprint_pct_carry_2.eval",
+        "url_nested_pprint_lazy_fork_carry.eval",
+        "url_nested_pprint_lazy_fork_inner_norm.eval",
+        "url_nested_pprint_comment.eval",
+        "url_nested_pprint_wrapped_json.eval",
     ):
         assert f"::warning::Skipped '{rejected}': matched a job credential" in r_url.stdout
     assert url_key not in r_url.stdout + r_url.stderr
-    # Query quote_plus with space + literal + in lowercase hex (keeps clean sibling).
-    qp_key = "synth-a/b+c d=k9m2p7q4"
+    # Query quote_plus with space + literal + (and space followed by `b` -> `+b'`)
+    # in lowercase hex, including inside nested pprint on bytes (stream and metadata).
+    qp_key = "synth-a/b+c b=k9m2p7q4"
     assert len(qp_key) == 22
     qp_dir = tmp_path / "url_qp"
+    qp_lower = urllib.parse.quote_plus(qp_key).lower()
+    assert "+b%3d" in qp_lower
     _write_eval_zip(
         qp_dir / "logs" / "url_quote_plus_lower.eval",
-        {"samples/1.json": f"https://example.invalid/?k={urllib.parse.quote_plus(qp_key).lower()}".encode()},
+        {"samples/1.json": f"https://example.invalid/?k={qp_lower}".encode()},
+    )
+    qp_pp_inner = pprint.pformat({"Authorization": b"Bearer " + qp_lower.encode()}, width=28)
+    qp_pp_outer = pprint.pformat(("error: " + qp_pp_inner).encode(), width=60)
+    qp_pp_json = json.dumps({"error": {"traceback": qp_pp_outer}}).encode()
+    _write_eval_zip(qp_dir / "logs" / "url_qp_nested_pprint.eval", {"samples/1.json": qp_pp_json})
+    _write_eval_zip(
+        qp_dir / "logs" / "url_qp_nested_pprint_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=qp_pp_json,
     )
     _write_eval_zip(qp_dir / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
     r_qp, staged_qp = _run_stage_eval_logs(
@@ -1533,11 +1629,16 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
     )
     assert r_qp.returncode == 0, r_qp.stdout + r_qp.stderr
     assert [p.relative_to(staged_qp).as_posix() for p in staged_qp.rglob("*.eval")] == ["clean.eval"]
-    assert "::warning::Skipped 'url_quote_plus_lower.eval': matched a job credential" in r_qp.stdout
+    for rejected in (
+        "url_quote_plus_lower.eval",
+        "url_qp_nested_pprint.eval",
+        "url_qp_nested_pprint_comment.eval",
+    ):
+        assert f"::warning::Skipped '{rejected}': matched a job credential" in r_qp.stdout
     # Raw-only URL credential (18 chars raw, but stripping structural delimiters
     # leaves 11 chars < MIN_SECRET_LEN, so only raw percent-decoding can match):
-    # pins raw percent-decoding, _PctDecoder carry across 65535/65536, and the
-    # _TailScanner mirror guard when chunk 2 has no '%' or '+'.
+    # pins raw percent-decoding, _PctDecoder carry across 65535/65536, the
+    # _TailScanner mirror guard, stream 3 raw matching, and forked raw scanner tail.
     raw_only_url_key = "synth-u'\"[](),k9m2"
     assert len(raw_only_url_key) == 18
     raw_only_q = urllib.parse.quote(raw_only_url_key).lower().encode()
@@ -1563,6 +1664,19 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
     ro_wrap = b"a" * (65535 - ro_pct) + ro_wrap_q + b"/end"
     assert ro_wrap[65535:65540] == b"%\\n27"
     _write_eval_zip(raw_only_dir / "logs" / "url_raw_only_wrapped_pct_boundary.eval", {"samples/1.json": ro_wrap})
+    ro_pp_inner = pprint.pformat({"Authorization": b"Bearer " + raw_only_q}, width=28)
+    ro_pp_outer = pprint.pformat(("error: " + ro_pp_inner).encode(), width=60)
+    ro_pp_json = json.dumps({"error": {"traceback": ro_pp_outer}}).encode()
+    _write_eval_zip(raw_only_dir / "logs" / "url_raw_only_nested_pprint.eval", {"samples/1.json": ro_pp_json})
+    _write_eval_zip(
+        raw_only_dir / "logs" / "url_raw_only_nested_pprint_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=ro_pp_json,
+    )
+    _write_eval_zip(
+        raw_only_dir / "logs" / "url_raw_only_lazy_fork_raw_tail.eval",
+        {"samples/1.json": b"a" * (65536 - 16) + raw_only_q[:20] + b'" b"\'' + raw_only_q[20:26] + b'\' b" b"\'' + raw_only_q[26:] + b'\'"'},
+    )
     _write_eval_zip(raw_only_dir / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
     r_ro, staged_ro = _run_stage_eval_logs(
         raw_only_dir,
@@ -1576,6 +1690,9 @@ def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_
         "url_raw_only_pct_boundary_2.eval",
         "url_raw_only_mirror_guard.eval",
         "url_raw_only_wrapped_pct_boundary.eval",
+        "url_raw_only_nested_pprint.eval",
+        "url_raw_only_nested_pprint_comment.eval",
+        "url_raw_only_lazy_fork_raw_tail.eval",
     ):
         assert f"::warning::Skipped '{rejected}': matched a job credential" in r_ro.stdout
     # Base64 Basic auth at all three byte alignments (prefix lengths 1, 2, 3).

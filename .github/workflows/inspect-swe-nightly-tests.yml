@@ -295,7 +295,7 @@ jobs:
         run: |
           py="$(command -v python3.14 || uv python find --no-python-downloads --no-project --system 3.14 || command -v python3)"
           "$py" -I -S - <<'PY'
-          import base64, json, lzma, os, re, shutil, stat, struct, time, urllib.parse, zipfile, zlib
+          import base64, copy, json, lzma, os, re, shutil, stat, struct, time, urllib.parse, zipfile, zlib
           from pathlib import Path, PurePosixPath, PureWindowsPath
 
           SECRET_ENV_VARS = ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN")
@@ -323,7 +323,7 @@ jobs:
           _PY_P = rb"(?<=[\s'\"\x1e\x1f)])\+(?=[\s'\"\x1e\x1f(]|b" + _Q + rb")"
           PY_OPEN_RE = re.compile(_PY_B + b"|" + _PY_P)
           PY_TOKEN_RE = re.compile(_PY_B + b"|" + _Q + b"|" + _PY_P)
-          PY_B_DROP_RE = re.compile(rb"(?<=[\s,\[(+:=])b(?=['\"\x1e\x1f])|(?<=['\"])b(?=[\x1e\x1f])|" + _PY_P)
+          PY_B_DROP_RE = re.compile(rb"(?<=[\s,\[(:=])b(?=['\"\x1e\x1f])|(?<=\")b(?=['\x1e\x1f])|(?<=')b(?=[\x1e\x1f])|" + _PY_P)
           PRE_ESC_DELIMS = b" \"'\x1e\x1f,()"
           STRUCT_DELIMS = b" \"'\x1e\x1f[],()"
           ESC_FAST = (b"\\", b"\x1b", b"\xe2", b"\r", b"\n", b"\t", b"|")
@@ -639,10 +639,10 @@ jobs:
             for plus in (False, True):
               if contains_needle(_PctDecoder(plus).feed(data, True), raw_n):
                 return True
-            s1, s2, s3 = normalize_streams(data)
-            if norm_n and any(contains_needle(s, norm_n) for s in (s1, s2, s3)):
+            uniq = list(dict.fromkeys(normalize_streams(data)))
+            if norm_n and any(contains_needle(s, norm_n) for s in uniq):
               return True
-            for s in (s1, s2) if s2 != s1 else (s1,):
+            for s in uniq:
               for plus in (False, True):
                 ps = _PctDecoder(plus).feed(s, True)
                 if contains_needle(ps, raw_n) or (norm_n and any(contains_needle(p, norm_n) for p in set(normalize_streams(ps)))):
@@ -654,7 +654,7 @@ jobs:
             raw_s = _TailScanner(raw_n)
             pct_raw = [(_PctDecoder(p), _TailScanner(raw_n)) for p in (False, True)]
             norm = _StreamNormalizer()
-            s_scans = [(_TailScanner(norm_n), [(_PctDecoder(p), _TailScanner(raw_n), _StreamNormalizer(), tuple(_TailScanner(norm_n) for _ in range(3))) for p in (False, True)] if i < 2 else ()) for i in range(3)]
+            s_scans = [[_TailScanner(norm_n), [(_PctDecoder(p), _TailScanner(raw_n), _StreamNormalizer(), tuple(_TailScanner(norm_n) for _ in range(3))) for p in (False, True)] if i < 2 else None] for i in range(3)]
             total = 0
             while True:
               if time.monotonic() >= deadline:
@@ -671,10 +671,14 @@ jobs:
                 out = dec.feed(chunk, eof)
                 scn.feed(out, raw_s if not eof and out == chunk else None, prev_raw)
               segs = norm.feed(chunk, eof)
+              if s_scans[2][1] is None and segs[2] != segs[1]:
+                s_scans[2][1] = copy.deepcopy(s_scans[1][1])
               prev_s2 = s_scans[1][0]._tail
               for idx, (seg, (scn, p_list)) in enumerate(zip(segs, s_scans)):
                 prev_s = scn._tail
                 scn.feed(seg, s_scans[1][0] if idx == 2 and not eof and seg == segs[1] else None, prev_s2 if idx == 2 else None)
+                if p_list is None:
+                  continue
                 ps0 = prev_pr0 = None
                 for j, (dec, pr_scn, pnorm, p_scns) in enumerate(p_list):
                   ps = dec.feed(seg, eof)
