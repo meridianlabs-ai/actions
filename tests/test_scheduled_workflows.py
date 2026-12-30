@@ -549,6 +549,1580 @@ def test_the_durations_artifact_is_uploaded_after_a_failed_run_too_and_cannot_fa
     assert upload["with"] == {"name": "test-durations-${{ matrix.mode }}", "path": "test-durations.tsv", "if-no-files-found": "ignore"}
 
 
+def _py314() -> str:
+    """A Python 3.14+ executable for creating real Zstandard .eval fixtures."""
+    import shutil
+
+    if found := shutil.which("python3.14"):
+        return found
+    if shutil.which("uv"):
+        r = subprocess.run(["uv", "python", "find", "--no-python-downloads", "3.14"], text=True, capture_output=True, check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        pytest.fail("Python 3.14 is not installed; tests.yml installs it")
+    pytest.skip("Python 3.14 is not installed (needed for stdlib Zstandard zipfile)")
+
+
+def _write_eval_zip(path: Path, members: dict[str, bytes] | list[tuple[str, bytes]], *, comment: bytes = b"") -> None:
+    import warnings
+    import zipfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = list(members.items()) if isinstance(members, dict) else members
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.comment = comment
+            for name, data in entries:
+                zf.writestr(name, data)
+
+
+def _write_zstd_eval_fixtures(tmp_path: Path, secret: str) -> None:
+    """Create Zstandard .eval fixtures using Python 3.14's stdlib zipfile:
+    - clean_zstd.eval: valid Zstandard archive
+    - superseded_zstd.eval: valid archive with a superseded Zstandard header holding `secret`
+      left behind in dead bytes (matching inspect_ai's in-place header replacement)
+    - corrupt_zstd.eval: Zstandard archive with corrupted compressed frame bytes (raises ZstdError)
+    """
+    script = r"""
+import pathlib, sys, zipfile
+
+logs = pathlib.Path(sys.argv[1])
+secret = sys.argv[2]
+logs.mkdir(parents=True, exist_ok=True)
+
+with zipfile.ZipFile(logs / "clean_zstd.eval", "w", compression=zipfile.ZIP_ZSTANDARD) as zf:
+    zf.writestr("header.json", b'{"status":"success"}')
+    zf.writestr("samples/1_epoch_1.json", b'{"score":0}')
+
+superseded = logs / "superseded_zstd.eval"
+with zipfile.ZipFile(superseded, "w", compression=zipfile.ZIP_ZSTANDARD) as zf:
+    zf.writestr("header.json", ('{"leaked":"' + secret + '"}').encode())
+    zf.writestr("samples/1_epoch_1.json", b'{"score":1}')
+with zipfile.ZipFile(superseded, "a", compression=zipfile.ZIP_ZSTANDARD) as zf:
+    zf.filelist = [i for i in zf.filelist if i.filename != "header.json"]
+    zf.NameToInfo.pop("header.json", None)
+    zf.writestr("header.json", b'{"status":"replaced"}')
+
+corrupt = logs / "corrupt_zstd.eval"
+with zipfile.ZipFile(corrupt, "w", compression=zipfile.ZIP_ZSTANDARD) as zf:
+    zf.writestr("samples/1_epoch_1.json", b'{"body":"' + b"abcdefgh" * 200 + b'"}')
+with zipfile.ZipFile(corrupt, "r") as zf:
+    info = zf.getinfo("samples/1_epoch_1.json")
+    offset = info.header_offset + 30 + len(info.filename) + len(info.extra)
+raw = bytearray(corrupt.read_bytes())
+raw[offset] ^= 0xFF
+raw[offset + 1] ^= 0xFF
+corrupt.write_bytes(bytes(raw))
+"""
+    subprocess.run([_py314(), "-I", "-S", "-c", script, str(tmp_path / "logs"), secret], check=True)
+
+
+def _run_stage_eval_logs(tmp_path: Path, *, env: dict[str, str] | None = None, stage_dir: Path | None = None) -> tuple[subprocess.CompletedProcess, Path]:
+    staged = stage_dir if stage_dir is not None else tmp_path / "staged" / "eval-logs"
+    # Stand-in values share no 8+ char substring so each per-credential test
+    # can only pass when its own env var is scanned.
+    base_env = {
+        "ANTHROPIC_API_KEY": "synth-anth-k9m2p7q4x8v1w5z3b6c0d2f4g8h1",
+        "GOOGLE_API_KEY": "synth-goog-n3r6t9y2u5i8o1p4a7s0d3f6g9j2",
+        "OPENAI_API_KEY": "synth-open-e4w7q0r3t6y9u2i5o8p1a4s7d0f3 ",
+        "GITHUB_TOKEN": "synth-ghtk-z8x5c2v9b6n3m0l7k4j1h8g5f2d9",
+        "STAGE_DIR": str(staged),
+    }
+    if env is not None:
+        base_env.update(env)
+    s = step(NIGHTLY, "nightly-tests", "Stage eval logs")
+    r = run_bash(s["run"], cwd=tmp_path, env=base_env)
+    return r, staged
+
+
+def test_the_nightly_stages_and_uploads_eval_logs_only_on_failure():
+    job = workflow_jobs(NIGHTLY)["nightly-tests"]
+    names = [str(s.get("name", "")) for s in job["steps"]]
+    order = [next(i for i, n in enumerate(names) if n.startswith(prefix)) for prefix in ("Run tests (fast + slow)", "Stage eval logs", "Upload eval logs", "Cleanup Docker resources")]
+    assert order == sorted(order), names
+    run_step = step(NIGHTLY, "nightly-tests", "Run tests (fast + slow)")
+    stage = step(NIGHTLY, "nightly-tests", "Stage eval logs")
+    upload = step(NIGHTLY, "nightly-tests", "Upload eval logs")
+    assert "continue-on-error" not in run_step
+    assert stage["id"] == "stage_eval_logs"
+    assert stage["if"] == "failure()"
+    assert stage["continue-on-error"] is True
+    assert stage["shell"] == "bash"
+    assert '"$py" -I -S' in stage["run"]
+    # Every secret or token given to the test step must also be scanned by staging
+    # (both passed in env: and listed in the staging script's SECRET_ENV_VARS).
+    secret_env = {k: v for k, v in run_step["env"].items() if "secrets." in str(v) or "github.token" in str(v)}
+    assert secret_env
+    assert stage["env"] == {**secret_env, "STAGE_DIR": "${{ runner.temp }}/eval-logs"}
+    import ast
+
+    m = re.search(r"<<'PY'\n(.*)\nPY\s*$", stage["run"], re.DOTALL)
+    assert m is not None, "expected embedded Python script in Stage eval logs"
+    tree = ast.parse(m.group(1))
+    script_vars = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "SECRET_ENV_VARS":
+                    script_vars = ast.literal_eval(node.value)
+    assert isinstance(script_vars, tuple), f"expected SECRET_ENV_VARS tuple, got {script_vars!r}"
+    assert len(script_vars) == len(set(script_vars))
+    assert set(script_vars) == set(secret_env)
+    assert upload["if"] == "failure() && steps.stage_eval_logs.outcome == 'success'"
+    assert upload["continue-on-error"] is True
+    assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", upload["uses"]), upload["uses"]
+    assert upload["with"] == {
+        "name": "eval-logs",
+        "path": "${{ runner.temp }}/eval-logs/**/*.eval",
+        "retention-days": 14,
+        "if-no-files-found": "ignore",
+    }
+    # Keep the run block free of GitHub Actions ${{ }} expressions (for
+    # injection safety) and under GitHub's documented 21,000-character run limit.
+    assert "${{" not in stage["run"]
+    assert len(stage["run"]) <= 21_000, f"Stage eval logs run block is {len(stage['run'])} chars (> 21,000)"
+    # tests.yml provisions Python 3.14 so the Zstandard staging test always runs in CI,
+    # and Stage eval logs looks up the same Python minor version Set up uv installs
+    # without falling back to the project's .venv.
+    setup_uv = step(NIGHTLY, "nightly-tests", "Set up uv")
+    py_ver = setup_uv["with"]["python-version"]
+    assert f"python{py_ver}" in stage["run"]
+    assert f"uv python find --no-python-downloads --no-project --system {py_ver}" in stage["run"]
+    test_steps = yaml.safe_load((ROOT / ".github" / "workflows" / "tests.yml").read_text())["jobs"]["pytest"]["steps"]
+    [install] = [s for s in test_steps if s.get("uses") == "./install-python-dependencies"]
+    assert install["with"]["python-version"] == py_ver
+
+
+def test_the_nightly_reserves_ten_minutes_for_recovery_even_with_slow_setup():
+    job = workflow_jobs(NIGHTLY)["nightly-tests"]
+    job_steps = job["steps"]
+    names = [str(s.get("name", "")) for s in job_steps]
+    run_idx = names.index("Run tests (fast + slow)")
+    stage_idx = names.index("Stage eval logs")
+    assert run_idx < stage_idx
+    setup_steps = job_steps[:run_idx]
+    assert setup_steps, "expected setup steps before Run tests"
+    for s in setup_steps:
+        timeout = s.get("timeout-minutes")
+        assert isinstance(timeout, int) and timeout > 0, f"{s.get('name')!r} must cap timeout-minutes"
+    run_timeout = job_steps[run_idx].get("timeout-minutes")
+    assert isinstance(run_timeout, int) and run_timeout > 0
+    # Even a slow setup consuming every setup step's full cap (at least 10m)
+    # must leave at least 10 minutes after the test step times out before the
+    # job timeout cancels the run.
+    worst_case_setup = sum(s["timeout-minutes"] for s in setup_steps)
+    assert worst_case_setup >= 10
+    recovery_reserve = job["timeout-minutes"] - worst_case_setup - run_timeout
+    assert recovery_reserve >= 10, (
+        f"job={job['timeout-minutes']}m - setup={worst_case_setup}m - tests={run_timeout}m = {recovery_reserve}m < 10m"
+    )
+    stage_timeout = job_steps[stage_idx].get("timeout-minutes")
+    upload_idx = names.index("Upload eval logs")
+    upload_timeout = job_steps[upload_idx].get("timeout-minutes")
+    assert isinstance(stage_timeout, int) and stage_timeout > 0
+    assert isinstance(upload_timeout, int) and upload_timeout > 0
+    assert stage_timeout + upload_timeout <= recovery_reserve
+
+
+def test_stage_eval_logs_rejects_line_wrapped_plaintext_and_base64_in_json_and_stays_linear(tmp_path):
+    import base64
+    import hashlib
+    import pprint
+    import textwrap
+    import time
+    import traceback
+    import urllib.parse
+    import zipfile
+
+    # Non-repeating 160-char synthetic credential (216 Base64 chars, 3+ lines).
+    long_key = "synthetic-long-openai-" + "".join(
+        hashlib.sha256(f"long-key-{i}".encode()).hexdigest() for i in range(2)
+    ) + "-end019283"
+    assert len(long_key) == 160
+    # Short 36-char token (48 Base64 chars, min Base64 needle 40 chars):
+    # wrapped mid-line at 76 cols gives 24 + 24 Base64 chars, so neither line
+    # alone matches any needle without wrap normalization or tail overlap.
+    mid_key = "synth-mid36-" + hashlib.sha256(b"mid-36-key").hexdigest()[:24]
+    assert len(mid_key) == 36
+    # Short 30-char plaintext token (p24 = 24, s16 = 16): wrapped 15 + 15 so
+    # neither line alone matches without wrap normalization.
+    short_plain_key = "synth-p30-" + hashlib.sha256(b"plain-30-key").hexdigest()[:20]
+    assert len(short_plain_key) == 30
+    # 19-char token ending in \u0 (no p24/s16) with an interior newline so only
+    # the EOF escape-carry flush matches when placed at the exact end of a member.
+    eof_carry_key = "synth-eof-k7m3p9\\u0"
+    assert len(eof_carry_key) == 19
+
+    def wrap_lines(b64_text: str, width: int, sep: str) -> str:
+        return sep.join(b64_text[i : i + width] for i in range(0, len(b64_text), width))
+
+    prefix_json = b'{"pad":"'
+
+    # 0. Wrapped plaintext credentials:
+    #    - 30-char key split 15 + 15 in JSON (neither p24 nor s16 fits on a line).
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_short_plain_15_15.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": short_plain_key[:15] + "\n" + short_plain_key[15:]}).encode()},
+    )
+    #    - textwrap.fill on an httpcore LocalProtocolError stored as JSON, plus
+    #      a wrapped plaintext key straddling the 64 KiB read boundary.
+    wrapped_plain = textwrap.fill(
+        f"httpcore.LocalProtocolError: Illegal header value b'Bearer {long_key} '"
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_plaintext_json.eval",
+        {"samples/1_epoch_1.json": json.dumps({"diagnostic": wrapped_plain}).encode()},
+    )
+    plain_json_chunk = json.dumps(wrapped_plain)[1:-1].encode()
+    plain_slash = plain_json_chunk.index(b"\\n")
+    plain_pad = 65535 - len(prefix_json) - plain_slash
+    plain_boundary_payload = prefix_json + b"z" * plain_pad + plain_json_chunk + b'"}'
+    assert plain_boundary_payload[65535:65537] == b"\\n"
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_plaintext_boundary.eval",
+        {"samples/1_epoch_1.json": plain_boundary_payload},
+    )
+    # 1. Mid-line 76-char MIME wrapped Base64 of 36-char token (52 prefix chars
+    #    + 24 token chars on line 1, 24 token chars on line 2; no single line
+    #    contains any 40-char Base64 needle).
+    mid_b64_wrapped = base64.encodebytes(b"A" * 39 + mid_key.encode()).decode()
+    mid_lines = mid_b64_wrapped.splitlines()
+    assert len(mid_lines[0]) == 76 and len(mid_lines[1]) == 24
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_midline_76.eval",
+        {"samples/1_epoch_1.json": json.dumps({"diagnostic": mid_b64_wrapped}).encode()},
+    )
+    #    Same mid-line 76-char wrapped Base64 with JSON \n split across 65535/65536.
+    mid_escaped = json.dumps(mid_b64_wrapped)[1:-1].encode()
+    mid_slash = mid_escaped.index(b"\\n")
+    mid_pad_n = 65535 - len(prefix_json) - mid_slash
+    mid_boundary_n = prefix_json + b"p" * mid_pad_n + mid_escaped + b'"}'
+    assert mid_boundary_n[65535:65537] == b"\\n"
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_midline_boundary_n.eval",
+        {"samples/1_epoch_1.json": mid_boundary_n},
+    )
+    #    Same mid-line 76-char wrapped Base64 with JSON \u000a split across 65532/65538.
+    mid_b64_flat = base64.b64encode(b"A" * 39 + mid_key.encode()).decode()
+    mid_u000a = wrap_lines(mid_b64_flat, 76, r"\u000a").encode()
+    mid_u_idx = mid_u000a.index(b"\\u000a")
+    mid_pad_u = 65532 - len(prefix_json) - mid_u_idx
+    mid_boundary_u = prefix_json + b"q" * mid_pad_u + mid_u000a + b'"}'
+    assert mid_boundary_u[65532:65538] == b"\\u000a"
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_midline_boundary_u000a.eval",
+        {"samples/1_epoch_1.json": mid_boundary_u},
+    )
+    #    Unwrapped Base64 of 36-char token split 24 / 24 across the 64 KiB boundary
+    #    (neither chunk alone holds a 40-char needle; only normalized tail overlap catches it).
+    mid_b64_exact = base64.b64encode(mid_key.encode())
+    assert len(mid_b64_exact) == 48
+    _write_eval_zip(
+        tmp_path / "logs" / "unwrapped_b64_norm_overlap.eval",
+        {"samples/1_epoch_1.json": b"x" * (65536 - 24) + mid_b64_exact + b"y" * 64},
+    )
+    # 2. 64-char CRLF wrapping, double-JSON escaping, and URL-safe Base64 of long key.
+    wrapped_76 = base64.encodebytes(long_key.encode()).decode()
+    b64_std = base64.b64encode(long_key.encode()).decode()
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_json_64_crlf.eval",
+        {"samples/1_epoch_1.json": json.dumps({"diagnostic": wrap_lines(b64_std, 64, "\r\n")}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_double_json.eval",
+        {"samples/1_epoch_1.json": json.dumps({"nested": json.dumps({"b64": wrapped_76})}).encode()},
+    )
+    b64_urlsafe = base64.urlsafe_b64encode(long_key.encode()).decode()
+    _write_eval_zip(
+        tmp_path / "logs" / "wrapped_raw_urlsafe.eval",
+        {"samples/1_epoch_1.json": wrap_lines(b64_urlsafe, 64, "\r\n").encode()},
+    )
+    # 3. pprint.pformat() of nested dicts splitting credentials across narrow
+    #    adjacent Python bytes/str literals (neither p24 nor s16 fits on a line).
+    pp_bytes = pprint.pformat({"outer": {"headers": {"Authorization": b"Bearer " + long_key.encode()}}}, width=50)
+    assert long_key[:24] not in pp_bytes and long_key[-16:] not in pp_bytes
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_bytes_json.eval",
+        {"samples/1_epoch_1.json": json.dumps({"traceback": pp_bytes}).encode()},
+    )
+    # Adjacent single-quoted Python str literal continuation (15-char pieces).
+    pp_str = "'\n '".join(["Bearer " + long_key[:15], *(long_key[i : i + 15] for i in range(15, len(long_key), 15))])
+    pp_str = f"'{pp_str}'"
+    assert long_key[:24] not in pp_str and long_key[-16:] not in pp_str
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_str_json.eval",
+        {"samples/1_epoch_1.json": json.dumps({"traceback": pp_str}).encode()},
+    )
+    pp_dquote = pprint.pformat({"outer": {"headers": {"Authorization": b"Bearer '" + long_key.encode() + b"'"}}}, width=50)
+    assert long_key[:24] not in pp_dquote and long_key[-16:] not in pp_dquote
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_dquote_json.eval",
+        {"samples/1_epoch_1.json": json.dumps({"traceback": pp_dquote}).encode()},
+    )
+    pp_escaped = json.dumps(pp_bytes)[1:-1].encode()
+    pp_join = pp_escaped.index(b"'\\n") + 1  # place \ of \n at byte 65535
+    pp_pad = 65535 - len(prefix_json) - pp_join
+    pp_boundary = prefix_json + b"m" * pp_pad + pp_escaped + b'"}'
+    assert pp_boundary[65535:65537] == b"\\n"
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_bytes_boundary.eval",
+        {"samples/1_epoch_1.json": pp_boundary},
+    )
+    # 3b. ExceptionGroup tracebacks prefix wrapped lines with `|` (and nested
+    #     groups with `| |`), splitting pprint bytes literals and textwrap output.
+    exc_group = ExceptionGroup(
+        "unhandled errors in a TaskGroup",
+        [ExceptionGroup("inner", [ValueError(pp_bytes)])],
+    )
+    eg_trace = "".join(traceback.format_exception(type(exc_group), exc_group, None))
+    assert "| " in eg_trace and long_key[:24] not in eg_trace and long_key[-16:] not in eg_trace
+    _write_eval_zip(
+        tmp_path / "logs" / "exception_group_pprint.eval",
+        {"samples/1_epoch_1.json": json.dumps({"error": {"traceback": eg_trace}}).encode()},
+    )
+    eg_plain = ExceptionGroup(
+        "outer",
+        [ValueError(short_plain_key[:15] + "\n" + short_plain_key[15:])],
+    )
+    eg_plain_trace = "".join(traceback.format_exception(type(eg_plain), eg_plain, None))
+    assert "| " in eg_plain_trace and short_plain_key[:24] not in eg_plain_trace and short_plain_key[-16:] not in eg_plain_trace
+    _write_eval_zip(
+        tmp_path / "logs" / "exception_group_plain.eval",
+        {"samples/1_epoch_1.json": json.dumps({"error": {"traceback": eg_plain_trace}}).encode()},
+    )
+    # 3c. Rich-formatted ExceptionGroup tracebacks with Unicode box borders (│)
+    #     and ANSI styling (both JSON \u2502/\u001b and raw UTF-8/ESC), plus
+    #     splitlines() JSON arrays of pprint bytes and wrapped Base64.
+    rich_plain = "\n".join(f"│ {line} │" for line in pp_bytes.splitlines())
+    rich_ansi = "\n".join(
+        f"\x1b[2m│\x1b[0m \x1b[38;2;120;200;80m{line}\x1b[0m \x1b[2m│\x1b[0m"
+        for line in pp_bytes.splitlines()
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "rich_box_plain.eval",
+        {"samples/1_epoch_1.json": json.dumps({"stderr": rich_plain}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "rich_box_ansi_ascii.eval",
+        {"samples/1_epoch_1.json": json.dumps({"stderr": rich_ansi}, ensure_ascii=True).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "rich_box_ansi_utf8.eval",
+        {"samples/1_epoch_1.json": json.dumps({"stderr": rich_ansi}, ensure_ascii=False).encode()},
+    )
+    #     Rich box borders serialized as Python bytes repr (`\xe2\x94\x82`), both
+    #     single-read and split across the 64 KiB read boundary.
+    rich_bytes_repr = repr(rich_plain.encode())
+    _write_eval_zip(
+        tmp_path / "logs" / "rich_box_bytes_repr.eval",
+        {"samples/1_epoch_1.json": json.dumps({"stderr": rich_bytes_repr}).encode()},
+    )
+    rich_bytes_json = json.dumps(rich_bytes_repr)[1:-1].encode()
+    rb_cut = rich_bytes_json.index(b"\\\\xe2\\\\x94\\\\x82") + 8  # split between \xe2\ and x94\x82
+    rb_pad = 65536 - len(prefix_json) - rb_cut
+    rb_boundary = prefix_json + b"r" * rb_pad + rich_bytes_json + b'"}'
+    assert b"x94" in rb_boundary[65534:65544]
+    _write_eval_zip(
+        tmp_path / "logs" / "rich_box_bytes_repr_boundary.eval",
+        {"samples/1_epoch_1.json": rb_boundary},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_splitlines_json.eval",
+        {"samples/1_epoch_1.json": json.dumps({"lines": pp_bytes.splitlines()}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b64_splitlines_json.eval",
+        {"samples/1_epoch_1.json": json.dumps({"lines": mid_lines}).encode()},
+    )
+    #     splitlines() JSON array of pprint bytes with the `", "` join straddling 65536.
+    pp_lines_json = json.dumps(pp_bytes.splitlines()).encode()
+    pp_comma = pp_lines_json.index(b'", "') + 1  # place `,` at byte 65535
+    pp_lines_pad = 65535 - len(prefix_json) - pp_comma
+    pp_lines_boundary = prefix_json + b"c" * pp_lines_pad + pp_lines_json + b'"}'
+    assert pp_lines_boundary[65534:65538] == b'", "'
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_splitlines_boundary.eval",
+        {"samples/1_epoch_1.json": pp_lines_boundary},
+    )
+    # 3d. Python list repr() of splitlines() (`['part1', 'part2']` and
+    #     `[b'part1', b'part2']`) for wrapped Base64 and plaintext, including a
+    #     chunk boundary right inside `', b'`, plus `+` literal concatenation.
+    _write_eval_zip(
+        tmp_path / "logs" / "pylist_b64_str.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": f"ValueError: {mid_lines!r}"}).encode()},
+    )
+    mid_bytes_lines = [line.encode() for line in mid_lines]
+    _write_eval_zip(
+        tmp_path / "logs" / "pylist_b64_bytes.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": f"ValueError: {mid_bytes_lines!r}"}).encode()},
+    )
+    pylist_bytes_json = json.dumps(f"ValueError: {mid_bytes_lines!r}")[1:-1].encode()
+    pylist_sep = pylist_bytes_json.index(b"', b'") + 2  # split right after `',`
+    pylist_pad = 65536 - len(prefix_json) - pylist_sep
+    pylist_boundary = prefix_json + b"l" * pylist_pad + pylist_bytes_json + b'"}'
+    assert pylist_boundary[65534:65539] == b"', b'"
+    _write_eval_zip(
+        tmp_path / "logs" / "pylist_b64_bytes_boundary.eval",
+        {"samples/1_epoch_1.json": pylist_boundary},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "py_concat_bytes.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": f"b'{short_plain_key[:15]}' + b'{short_plain_key[15:]}'"}).encode()},
+    )
+    # 3e. Nested Python bytes literal wrapping (repr(pp_bytes.encode().splitlines())
+    #     and pprint.pformat(pp_bytes.encode())).
+    _write_eval_zip(
+        tmp_path / "logs" / "nested_bytes_list.eval",
+        {"samples/1_epoch_1.json": json.dumps({"traceback": f"ValueError: {pp_bytes.encode().splitlines()!r}"}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "nested_pprint_bytes.eval",
+        {"samples/1_epoch_1.json": json.dumps({"traceback": pprint.pformat(pp_bytes.encode())}).encode()},
+    )
+    # 3f. B1: JSON line array with long blank-line separator (> 48 bytes) in both
+    #     a single read and spanning the 64 KiB read boundary at an offset where
+    #     a 48-byte lookback cuts a separator right after `,`.
+    blank_lines_arr = [short_plain_key[:15]] + [""] * 60 + [short_plain_key[15:]]
+    blank_lines_json = json.dumps({"lines": blank_lines_arr}).encode()
+    _write_eval_zip(
+        tmp_path / "logs" / "b1_blank_lines_single_read.eval",
+        {"samples/1_epoch_1.json": blank_lines_json},
+    )
+    blank_arr_raw = json.dumps(blank_lines_arr).encode()
+    # Place byte 65536 inside the 60-blank-line run where a 48-byte lookback
+    # cuts a separator right after `,` (reproducing `win,ter`).
+    mid_blank_idx = blank_arr_raw.index(b'""') + 66
+    blank_pad = 65536 - len(prefix_json) - mid_blank_idx
+    blank_boundary = prefix_json + b"w" * blank_pad + blank_arr_raw + b'"}'
+    assert blank_boundary[65534:65540] == b'"", ""'
+    _write_eval_zip(
+        tmp_path / "logs" / "b1_blank_lines_chunk_boundary.eval",
+        {"samples/1_epoch_1.json": blank_boundary},
+    )
+    # 3g. B2: Quoted 1-character middle fragments (`"r"`, `" r"`) must be
+    #     preserved when joining JSON arrays and Python bytes lists.
+    short_r_key = "synth-winte" + "r" + "time-k9m2p"
+    assert len(short_r_key) == 22
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_json_middle_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"lines": ["synth-winte", "r", "time-k9m2p"]}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_json_middle_space_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"lines": ["synth-winte", " r", "time-k9m2p"]}).encode()},
+    )
+    space_r_arr = json.dumps(["synth-winte", " r", "time-k9m2p"]).encode()
+    space_r_cut = space_r_arr.index(b'" r"') + 2  # split right before `r`
+    space_r_pad = 65536 - len(prefix_json) - space_r_cut
+    space_r_boundary = prefix_json + b"s" * space_r_pad + space_r_arr + b'"}'
+    assert space_r_boundary[65534:65538] == b'" r"'
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_json_middle_space_r_boundary.eval",
+        {"samples/1_epoch_1.json": space_r_boundary},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_py_bytes_middle_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": repr([b"synth-winte", b"r", b"time-k9m2p"])}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_py_bytes_indented_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"msg": "it doesn't work", "err": repr([b"synth-winte", b" r", b"time-k9m2p"])}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b2_py_bytes_nested_indented_r.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": repr([b"b'synth-winte'", b"b' r'", b"b'time-k9m2p'"])}).encode()},
+    )
+    # 3h. B3: Nested groups of lines (nested arrays/lists) and repeatedly
+    #     serialized JSON (4x/5x json.dumps with 7–15 backslashes).
+    def repeat_json(obj: object, depth: int) -> bytes:
+        cur: object = obj
+        for _ in range(depth):
+            cur = json.dumps(cur)
+        assert isinstance(cur, str)
+        return cur.encode()
+
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_nested_line_groups.eval",
+        {"samples/1_epoch_1.json": json.dumps({"groups": [[short_plain_key[:15]], [short_plain_key[15:]]]}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_deep_nested_bytes_groups.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": repr([[b"synth-winte"], [b"r"], [b"time-k9m2p"]])}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_repeat_json_4x_array.eval",
+        {"samples/1_epoch_1.json": repeat_json([short_plain_key[:15], short_plain_key[15:]], 4)},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_repeat_json_5x_nested.eval",
+        {"samples/1_epoch_1.json": repeat_json([["synth-winte"], ["r"], ["time-k9m2p"]], 5)},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_repeat_json_4x_pp_dquote.eval",
+        {"samples/1_epoch_1.json": repeat_json(pp_dquote, 4)},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "b3_repeat_json_4x_b64.eval",
+        {"samples/1_epoch_1.json": repeat_json(mid_b64_wrapped, 4)},
+    )
+    # 3i. Escapes split across pprint bytes literals, nested bytes literals with
+    #     Basic auth headers, and pprint(json.dumps(pp_bytes.splitlines())).
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_rich_ansi_bytes.eval",
+        {"samples/1_epoch_1.json": json.dumps({"tb": pprint.pformat(rich_ansi.encode())}).encode()},
+    )
+    b64_auth_header = b"Basic " + base64.b64encode(b"a:" + long_key.encode())
+    _write_eval_zip(
+        tmp_path / "logs" / "nested_b64_header_bytes.eval",
+        {"samples/1_epoch_1.json": json.dumps({"tb": pprint.pformat({"stderr": b"Illegal header value " + repr(b64_auth_header).encode()})}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_json_splitlines.eval",
+        {"samples/1_epoch_1.json": json.dumps(pprint.pformat(json.dumps(pp_bytes.splitlines()), width=60)).encode()},
+    )
+    # 3j. Outer bytes literal wrapping escaped inner bytes literals (`b'...'`
+    #     containing `b\'...\'`), plus boundary split across 65535/65536.
+    pp_json_split_bytes = json.dumps(pprint.pformat(json.dumps(pp_bytes.splitlines()).encode(), width=60)).encode()
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_json_splitlines_bytes.eval",
+        {"samples/1_epoch_1.json": pp_json_split_bytes},
+    )
+    esc_b_idx = pp_json_split_bytes.index(b"b\\\\'")
+    pad_esc_b = 65535 - len(prefix_json) - (esc_b_idx + 2)
+    pp_json_split_bytes_bnd = prefix_json + b"w" * pad_esc_b + pp_json_split_bytes + b'"}'
+    assert pp_json_split_bytes_bnd[65533:65537] == b"b\\\\'"
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_json_splitlines_bytes_boundary.eval",
+        {"samples/1_epoch_1.json": pp_json_split_bytes_bnd},
+    )
+    # 3k. Percent-encoded wrapped JSON (`%5Cn` decodes to `\n` only after percent
+    #     decoding) and percent-encoded pprint bytes, in member data, across a
+    #     64 KiB boundary, and in a ZIP comment.
+    url_wrapped_json = urllib.parse.urlencode({"q": json.dumps(textwrap.fill(long_key, width=14))}).encode()
+    assert b"%5Cn" in url_wrapped_json
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded_wrapped_json.eval",
+        {"samples/1_epoch_1.json": b"https://example.invalid/?" + url_wrapped_json},
+    )
+    u_pct_idx = url_wrapped_json.index(b"%5Cn")
+    u_prefix = b"https://example.invalid/?"
+    pad_u_pct = 65534 - len(u_prefix) - u_pct_idx  # %5 at 65534..65535, Cn at 65536..65537
+    url_wrapped_bnd = u_prefix + b"k=" + b"a" * (pad_u_pct - 2) + url_wrapped_json
+    assert url_wrapped_bnd[65534:65538] == b"%5Cn"
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded_wrapped_json_boundary.eval",
+        {"samples/1_epoch_1.json": url_wrapped_bnd},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded_pprint_bytes.eval",
+        {"samples/1_epoch_1.json": b"https://example.invalid/?" + urllib.parse.urlencode({"q": pp_bytes}).encode()},
+    )
+    _write_eval_zip(
+        tmp_path / "logs" / "url_encoded_wrapped_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=url_wrapped_json,
+    )
+    # 3l. Nested pprint on bytes splitting an inner `b'` prefix across outer
+    #     lines (width 60 and narrow width 24 where data `b` also lands right
+    #     before an inner closing quote), plus a 64 KiB boundary split.
+    inner_pp_28 = pprint.pformat({"Authorization": b"Bearer " + long_key.encode()}, width=28)
+    outer_pp_60 = pprint.pformat(("error: " + inner_pp_28).encode(), width=60)
+    assert 'b"\n b"\'' in outer_pp_60
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_nested_bytes_split_prefix.eval",
+        {"samples/1_epoch_1.json": json.dumps({"error": {"traceback": outer_pp_60}}).encode()},
+    )
+    outer_pp_24 = pprint.pformat(("error: " + inner_pp_28).encode(), width=24)
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_nested_bytes_narrow_width24.eval",
+        {"samples/1_epoch_1.json": json.dumps({"error": {"traceback": outer_pp_24}}).encode()},
+    )
+    outer_pp_60_json = json.dumps({"error": {"traceback": outer_pp_60}}).encode()
+    split_mark = outer_pp_60_json.index(b'b\\"\\n b\\"')
+    pad_split = 65535 - len(prefix_json) - (split_mark + 3)
+    outer_pp_60_bnd = prefix_json + b"v" * pad_split + outer_pp_60_json + b'"}'
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_nested_bytes_split_boundary.eval",
+        {"samples/1_epoch_1.json": outer_pp_60_bnd},
+    )
+    outer_pp_60_lines_json = json.dumps({"traceback": outer_pp_60.splitlines()}).encode()
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_nested_bytes_splitlines_json.eval",
+        {"samples/1_epoch_1.json": outer_pp_60_lines_json},
+    )
+    outer_pp_60_stripped_json = json.dumps({"traceback": [s.strip() for s in outer_pp_60.splitlines()]}).encode()
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_nested_bytes_stripped_lines.eval",
+        {"samples/1_epoch_1.json": outer_pp_60_stripped_json},
+    )
+    sep_idx = outer_pp_60_lines_json.index(b'", "')
+    pad_sep = 65535 - len(prefix_json) - (sep_idx + 1)
+    _write_eval_zip(
+        tmp_path / "logs" / "pprint_nested_bytes_splitlines_boundary.eval",
+        {"samples/1_epoch_1.json": prefix_json + b"u" * pad_sep + outer_pp_60_lines_json + b'"}'},
+    )
+    # 4. Clean sibling archive with benign wrapped Base64, benign pprint output,
+    #    and long backslash/quote runs (would trigger quadratic regex backtracking).
+    benign_b64 = base64.encodebytes(b"ordinary-benign-image-or-output-data-" * 8).decode()
+    benign_pp = pprint.pformat({"headers": {"User-Agent": b"inspect-swe-nightly-" * 8}}, width=50)
+    clean_body = json.dumps(
+        {
+            "status": "success",
+            "attachment": benign_b64,
+            "debug": benign_pp,
+            "slashes": "\\" * 20000 + "X",
+            "quotes": '\\"' * 5000,
+        }
+    ).encode()
+    _write_eval_zip(
+        tmp_path / "logs" / "clean_sibling.eval",
+        {"header.json": b'{"status":"success"}', "samples/1_epoch_1.json": clean_body},
+    )
+
+    started = time.monotonic()
+    r, staged = _run_stage_eval_logs(
+        tmp_path,
+        env={
+            "OPENAI_API_KEY": long_key + " ",
+            "GITHUB_TOKEN": mid_key,
+            "GOOGLE_API_KEY": short_plain_key,
+            "ANTHROPIC_API_KEY": short_r_key,
+        },
+    )
+    elapsed = time.monotonic() - started
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert elapsed < 10.0, f"staging took {elapsed:.2f}s (possible regex backtracking)"
+    assert [p.relative_to(staged).as_posix() for p in staged.rglob("*.eval")] == ["clean_sibling.eval"]
+    with zipfile.ZipFile(staged / "clean_sibling.eval", "r") as zf:
+        assert zf.read("samples/1_epoch_1.json") == clean_body
+    for rejected in (
+        "wrapped_short_plain_15_15.eval",
+        "wrapped_plaintext_json.eval",
+        "wrapped_plaintext_boundary.eval",
+        "wrapped_midline_76.eval",
+        "wrapped_midline_boundary_n.eval",
+        "wrapped_midline_boundary_u000a.eval",
+        "unwrapped_b64_norm_overlap.eval",
+        "wrapped_json_64_crlf.eval",
+        "wrapped_double_json.eval",
+        "wrapped_raw_urlsafe.eval",
+        "pprint_bytes_json.eval",
+        "pprint_str_json.eval",
+        "pprint_dquote_json.eval",
+        "pprint_bytes_boundary.eval",
+        "exception_group_pprint.eval",
+        "exception_group_plain.eval",
+        "rich_box_plain.eval",
+        "rich_box_ansi_ascii.eval",
+        "rich_box_ansi_utf8.eval",
+        "rich_box_bytes_repr.eval",
+        "rich_box_bytes_repr_boundary.eval",
+        "pprint_splitlines_json.eval",
+        "b64_splitlines_json.eval",
+        "pprint_splitlines_boundary.eval",
+        "pylist_b64_str.eval",
+        "pylist_b64_bytes.eval",
+        "pylist_b64_bytes_boundary.eval",
+        "py_concat_bytes.eval",
+        "nested_bytes_list.eval",
+        "nested_pprint_bytes.eval",
+        "b1_blank_lines_single_read.eval",
+        "b1_blank_lines_chunk_boundary.eval",
+        "b2_json_middle_r.eval",
+        "b2_json_middle_space_r.eval",
+        "b2_json_middle_space_r_boundary.eval",
+        "b2_py_bytes_middle_r.eval",
+        "b2_py_bytes_indented_r.eval",
+        "b2_py_bytes_nested_indented_r.eval",
+        "b3_nested_line_groups.eval",
+        "b3_deep_nested_bytes_groups.eval",
+        "b3_repeat_json_4x_array.eval",
+        "b3_repeat_json_5x_nested.eval",
+        "b3_repeat_json_4x_pp_dquote.eval",
+        "b3_repeat_json_4x_b64.eval",
+        "pprint_rich_ansi_bytes.eval",
+        "nested_b64_header_bytes.eval",
+        "pprint_json_splitlines.eval",
+        "pprint_json_splitlines_bytes.eval",
+        "pprint_json_splitlines_bytes_boundary.eval",
+        "url_encoded_wrapped_json.eval",
+        "url_encoded_wrapped_json_boundary.eval",
+        "url_encoded_pprint_bytes.eval",
+        "url_encoded_wrapped_comment.eval",
+        "pprint_nested_bytes_split_prefix.eval",
+        "pprint_nested_bytes_narrow_width24.eval",
+        "pprint_nested_bytes_split_boundary.eval",
+        "pprint_nested_bytes_splitlines_json.eval",
+        "pprint_nested_bytes_stripped_lines.eval",
+        "pprint_nested_bytes_splitlines_boundary.eval",
+    ):
+        assert f"::warning::Skipped '{rejected}': matched a job credential" in r.stdout
+    for secret_fragment in (long_key, mid_key, short_plain_key, short_r_key, b64_std[:40], b64_std[76:116]):
+        assert secret_fragment not in r.stdout + r.stderr
+
+    # EOF carry flush: key ending in \u0 with an internal wrap placed at exact
+    # EOF so \u0 stays in the escape decoder carry until EOF (tested in its own single-key dir).
+    eof_dir = tmp_path / "eof_carry"
+    _write_eval_zip(
+        eof_dir / "logs" / "eof_wrap_carry.eval",
+        {"samples/1_epoch_1.json": b"prefix=" + eof_carry_key[:10].encode() + b"\n" + eof_carry_key[10:].encode()},
+    )
+    r_eof, staged_eof = _run_stage_eval_logs(
+        eof_dir,
+        env={"ANTHROPIC_API_KEY": eof_carry_key, "OPENAI_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_eof.returncode == 0, r_eof.stdout + r_eof.stderr
+    assert list(staged_eof.rglob("*.eval")) == []
+    assert "::warning::Skipped 'eof_wrap_carry.eval': matched a job credential" in r_eof.stdout
+    assert eof_carry_key not in r_eof.stdout + r_eof.stderr
+
+    # Indented `b' b'` literal inside a bytes list and adjacent bytes literals
+    # (tested with matching key so literal data `b` is never dropped).
+    ind_b_dir = tmp_path / "ind_b"
+    ind_b_key = "synth-wintebtime-k9m2p"
+    _write_eval_zip(
+        ind_b_dir / "logs" / "b2_py_bytes_indented_b.eval",
+        {"samples/1_epoch_1.json": json.dumps({"err": repr([b"synth-winte", b" b", b"time-k9m2p"])}).encode()},
+    )
+    _write_eval_zip(
+        ind_b_dir / "logs" / "b2_py_bytes_adjacent_b.eval",
+        {"samples/1_epoch_1.json": b"b'synth-winte' b' b' b'time-k9m2p'"},
+    )
+    _write_eval_zip(
+        ind_b_dir / "logs" / "b2_py_bytes_adjacent_b_boundary.eval",
+        {"samples/1_epoch_1.json": b" " * 65513 + b"b'synth-winte' b' b' b'time-k9m2p'"},
+    )
+    r_ib, staged_ib = _run_stage_eval_logs(
+        ind_b_dir,
+        env={"ANTHROPIC_API_KEY": ind_b_key, "OPENAI_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_ib.returncode == 0, r_ib.stdout + r_ib.stderr
+    assert list(staged_ib.rglob("*.eval")) == []
+    assert "::warning::Skipped 'b2_py_bytes_indented_b.eval': matched a job credential" in r_ib.stdout
+    assert "::warning::Skipped 'b2_py_bytes_adjacent_b.eval': matched a job credential" in r_ib.stdout
+    assert "::warning::Skipped 'b2_py_bytes_adjacent_b_boundary.eval': matched a job credential" in r_ib.stdout
+
+    # Nested pprint switching between single and double quotes around a 21-char
+    # credential (no p24/s16) must not leak a stray `b` into the normalized key;
+    # also test true mid-key 64 KiB boundary splits for nested prefix and line-array
+    # layouts (where neither 64 KiB half alone contains the 21-char key).
+    dq_dir = tmp_path / "nested_dq"
+    dq_key = "synth-dquote-k9m2p7q4"
+    assert len(dq_key) == 21
+    dq_inner = pprint.pformat({"Authorization": b'Bearer "' + dq_key.encode() + b'"'}, width=36)
+    dq_outer = pprint.pformat(dq_inner.encode(), width=42)
+    dq_json = json.dumps({"traceback": dq_outer}).encode()
+    _write_eval_zip(dq_dir / "logs" / "pprint_nested_dquote_switch.eval", {"samples/1_epoch_1.json": dq_json})
+    _write_eval_zip(
+        dq_dir / "logs" / "pprint_nested_dquote_switch_boundary.eval",
+        {"samples/1_epoch_1.json": b" " * (65536 - len(dq_json) // 2) + dq_json},
+    )
+    dq_pp28 = pprint.pformat({"Authorization": b"Bearer " + dq_key.encode()}, width=28)
+    dq_pp60 = pprint.pformat(("error: " + dq_pp28).encode(), width=60)
+    dq_pp60_json = json.dumps({"traceback": dq_pp60}).encode()
+    dq_mid_sep = dq_pp60_json.index(b'b\\"\\n b\\"', dq_pp60_json.index(b"ynth"))
+    _write_eval_zip(
+        dq_dir / "logs" / "pprint_nested_midkey_split_boundary.eval",
+        {"samples/1_epoch_1.json": b" " * (65536 - (dq_mid_sep + 3)) + dq_pp60_json},
+    )
+    dq_pp60_lines = json.dumps({"traceback": [s.strip() for s in dq_pp60.splitlines()]}).encode()
+    dq_line_sep = dq_pp60_lines.index(b'", "', dq_pp60_lines.index(b"ynth"))
+    _write_eval_zip(
+        dq_dir / "logs" / "pprint_nested_midkey_lines_boundary.eval",
+        {"samples/1_epoch_1.json": b" " * (65536 - (dq_line_sep + 2)) + dq_pp60_lines},
+    )
+    r_dq, staged_dq = _run_stage_eval_logs(
+        dq_dir,
+        env={"OPENAI_API_KEY": dq_key, "ANTHROPIC_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_dq.returncode == 0, r_dq.stdout + r_dq.stderr
+    assert list(staged_dq.rglob("*.eval")) == []
+    for rejected in (
+        "pprint_nested_dquote_switch.eval",
+        "pprint_nested_dquote_switch_boundary.eval",
+        "pprint_nested_midkey_split_boundary.eval",
+        "pprint_nested_midkey_lines_boundary.eval",
+    ):
+        assert f"::warning::Skipped '{rejected}': matched a job credential" in r_dq.stdout
+
+    # Short accepted secrets (12 and 14 chars) must get 3-alignment Base64 coverage.
+    for short_b64_key in ("short-key-12", "short-key-here"):
+        sb_dir = tmp_path / f"sb_{len(short_b64_key)}"
+        for idx, prefix in enumerate((b":", b"a:", b"ab:")):
+            b64_val = base64.b64encode(prefix + short_b64_key.encode()).decode()
+            _write_eval_zip(
+                sb_dir / "logs" / f"b64_short_{idx}.eval",
+                {"samples/1.json": json.dumps({"error": f"Basic {b64_val}"}).encode()},
+            )
+        r_sb, staged_sb = _run_stage_eval_logs(
+            sb_dir,
+            env={"GOOGLE_API_KEY": short_b64_key, "ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": "", "GITHUB_TOKEN": ""},
+        )
+        assert r_sb.returncode == 0, r_sb.stdout + r_sb.stderr
+        assert list(staged_sb.rglob("*.eval")) == []
+        for idx in range(3):
+            assert f"::warning::Skipped 'b64_short_{idx}.eval': matched a job credential" in r_sb.stdout
+
+
+def test_stage_eval_logs_copies_clean_archives_and_clears_stale_stage_dir(tmp_path):
+    import zipfile
+
+    staged = tmp_path / "runner-temp" / "eval-logs"
+    _write_eval_zip(staged / "planted.eval", {"header.json": b'{"status":"planted"}'})
+    _write_eval_zip(tmp_path / "logs" / "flat.eval", {"header.json": b'{"status":"success"}', "samples/1.json": b'{"score":0}'})
+    _write_eval_zip(tmp_path / "logs" / "nested" / "sub.eval", {"header.json": b'{"status":"success"}'})
+    (tmp_path / "logs" / "notes.txt").write_text("not an eval")
+
+    r, _ = _run_stage_eval_logs(tmp_path, stage_dir=staged)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (staged / "planted.eval").exists()
+    with zipfile.ZipFile(staged / "flat.eval", "r") as zf:
+        assert sorted(zf.namelist()) == ["header.json", "samples/1.json"]
+        assert zf.read("header.json") == b'{"status":"success"}'
+        assert zf.read("samples/1.json") == b'{"score":0}'
+    with zipfile.ZipFile(staged / "nested" / "sub.eval", "r") as zf:
+        assert zf.read("header.json") == b'{"status":"success"}'
+    assert not (staged / "notes.txt").exists()
+    assert not list(staged.rglob("*.part"))
+    assert "Staged 2 eval log(s) (0 skipped)." in r.stdout
+
+
+def test_stage_eval_logs_clears_stale_files_when_no_logs_dir_exists(tmp_path):
+    staged = tmp_path / "runner-temp" / "eval-logs"
+    _write_eval_zip(staged / "planted.eval", {"header.json": b"{}"})
+
+    r, _ = _run_stage_eval_logs(tmp_path, stage_dir=staged)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not staged.exists()
+
+
+@pytest.mark.parametrize("var", ["ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN"])
+def test_stage_eval_logs_refuses_each_job_credential_without_echoing_it(tmp_path, var):
+    import hashlib
+
+    # Unique per-var value sharing no 8+ char substring with any other stand-in key.
+    secret = f"cred-{var[:4].lower()}-{hashlib.sha256(var.encode()).hexdigest()[:24]}"
+    _write_eval_zip(tmp_path / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
+    _write_eval_zip(
+        tmp_path / "logs" / "leaked.eval",
+        {"header.json": b"{}", "samples/1_epoch_1.json": json.dumps({"env": {var: secret}}).encode()},
+    )
+
+    r, staged = _run_stage_eval_logs(tmp_path, env={var: secret})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (staged / "clean.eval").exists()
+    assert not (staged / "leaked.eval").exists()
+    assert not list(staged.rglob("*.part"))
+    assert "::warning::Skipped 'leaked.eval': matched a job credential" in r.stdout
+    assert secret not in r.stdout + r.stderr
+
+
+def test_stage_eval_logs_catches_traceback_encoded_truncated_path_and_duplicate_member_leaks(tmp_path):
+    import base64
+    import pprint
+    import textwrap
+    import urllib.parse
+
+    key_with_space = "synthetic-openai-key-with-space-0123456789abcdef "
+    stripped = key_with_space.strip()
+    key_with_newline = "synthetic-anthropic-key-with-nl-012345\n6789abcdef"
+    gh_token = "synthetic-github-token-0123456789abcdef01"
+    google_key = "synthetic-google-key-0123456789abcdef0123"
+
+    # Codex repro: httpcore2.LocalProtocolError with trailing space in traceback.
+    _write_eval_zip(
+        tmp_path / "logs" / "httpcore_space.eval",
+        {"samples/1.json": json.dumps({"traceback": f"httpcore2.LocalProtocolError: Illegal header value b'Bearer {key_with_space}'"}).encode()},
+    )
+    # Embedded newline in Python bytes repr inside JSON.
+    _write_eval_zip(
+        tmp_path / "logs" / "repr_newline.eval",
+        {"samples/1.json": json.dumps({"traceback": f"Illegal header value {repr(key_with_newline.encode())}"}).encode()},
+    )
+    # Truncated prefix and suffix leaks.
+    _write_eval_zip(tmp_path / "logs" / "prefix.eval", {"samples/1.json": f"key={stripped[:24]}...".encode()})
+    _write_eval_zip(tmp_path / "logs" / "suffix.eval", {"samples/1.json": f"key=...{stripped[-16:]}".encode()})
+    # URL-encoded forms with reserved characters (/, +, =) and 22-char key
+    # (no p24/s16): full quoting, default path quoting (preserves /), lowercase
+    # hex, literal + in path, incomplete %/%2 across 64 KiB read boundaries,
+    # wrapped JSON URL with escaped slashes, and a clean sibling with benign URLs.
+    url_key = "synth-url/k9m2+p7q4=x8"
+    assert len(url_key) == 22
+    url_dir = tmp_path / "url"
+    path_quoted = urllib.parse.quote(url_key)  # default safe="/" preserves /
+    assert "/" in path_quoted and "%2B" in path_quoted and "%3D" in path_quoted
+    path_lower = path_quoted.lower()
+    assert "%2b" in path_lower and "%3d" in path_lower
+    _write_eval_zip(
+        url_dir / "logs" / "url_encoded.eval",
+        {"samples/1.json": f"https://example.invalid/?key={urllib.parse.quote(url_key, safe='')}".encode()},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_path_default.eval",
+        {"samples/1.json": f"https://example.invalid/v1/{path_quoted}/run".encode()},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_path_lowercase.eval",
+        {"samples/1.json": f"https://example.invalid/v1/{path_lower}/run".encode()},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_path_literal_plus.eval",
+        {"samples/1.json": b"https://example.invalid/v1/synth-url/k9m2+p7q4%3dx8/run"},
+    )
+    # Incomplete % and %2 escapes split right across the 64 KiB read boundary.
+    pct_idx = path_lower.index("%2b")
+    url_prefix = b"https://example.invalid/v1/"
+    pad_pct1 = 65535 - len(url_prefix) - pct_idx  # % at 65535, 2b at 65536
+    payload_pct1 = url_prefix + b"a" * pad_pct1 + path_lower.encode() + b"/end"
+    assert payload_pct1[65535:65538] == b"%2b"
+    _write_eval_zip(url_dir / "logs" / "url_pct_boundary_1.eval", {"samples/1.json": payload_pct1})
+    pad_pct2 = 65534 - len(url_prefix) - pct_idx  # %2 at 65534..65535, b at 65536
+    payload_pct2 = url_prefix + b"b" * pad_pct2 + path_lower.encode() + b"/end"
+    assert payload_pct2[65534:65537] == b"%2b"
+    _write_eval_zip(url_dir / "logs" / "url_pct_boundary_2.eval", {"samples/1.json": payload_pct2})
+    # JSON-escaped slashes + line wrap splitting %2b across lines.
+    _write_eval_zip(
+        url_dir / "logs" / "url_wrapped_json.eval",
+        {"samples/1.json": rb'{"url":"https:\/\/example.invalid\/synth-url\/k9m2%2\nbp7q4%3dx8"}'},
+    )
+    # Parenthesized Python bytes concatenation (spaced and unspaced) preserving legitimate `+`.
+    _write_eval_zip(
+        url_dir / "logs" / "url_parenthesized_bytes_concat.eval",
+        {"samples/1.json": b"b'synth-url/' + (b'k9m2+p7q4=x8')"},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_parenthesized_bytes_concat_tight.eval",
+        {"samples/1.json": b"b'synth-url/'+(b'k9m2+p7q4=x8')"},
+    )
+    # Combined nested pprint on bytes + default path quoting, lowercase hex,
+    # literal `+` in path (pins stream 3 plus_space=False), textwrap.wrap array,
+    # split %2B across 64 KiB (including offsets that hit stream 3's _PctDecoder
+    # carry past _py_strip's 3-byte hold-back), lazy-fork state carries, ZIP
+    # comment metadata, and percent-encoded wrapped JSON on stream 3.
+    url_pp_inner = pprint.pformat({"Authorization": b"Bearer " + path_quoted.encode()}, width=28)
+    url_pp_outer = pprint.pformat(("error: " + url_pp_inner).encode(), width=60)
+    url_pp_json = json.dumps({"error": {"traceback": url_pp_outer}}).encode()
+    _write_eval_zip(url_dir / "logs" / "url_nested_pprint_default.eval", {"samples/1.json": url_pp_json})
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_textwrap.eval",
+        {"samples/1.json": json.dumps({"tb": textwrap.wrap(url_pp_outer, width=80)}).encode()},
+    )
+    url_pp_lower_inner = pprint.pformat({"Authorization": b"Bearer " + path_lower.encode()}, width=28)
+    url_pp_lower_outer = pprint.pformat(("error: " + url_pp_lower_inner).encode(), width=60)
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_lower.eval",
+        {"samples/1.json": json.dumps({"error": {"traceback": url_pp_lower_outer}}).encode()},
+    )
+    url_lit_inner = pprint.pformat({"Authorization": b"Bearer synth-url/k9m2+p7q4%3dx8"}, width=28)
+    url_lit_outer = pprint.pformat(("error: " + url_lit_inner).encode(), width=60)
+    url_lit_json = json.dumps({"error": {"traceback": url_lit_outer}}).encode()
+    _write_eval_zip(url_dir / "logs" / "url_nested_pprint_literal_plus.eval", {"samples/1.json": url_lit_json})
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_literal_plus_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=url_lit_json,
+    )
+    url_pp_pct = url_pp_json.index(b"%2B")
+    url_pp_b1 = b"a" * (65535 - url_pp_pct) + url_pp_json
+    assert url_pp_b1[65535:65538] == b"%2B"
+    _write_eval_zip(url_dir / "logs" / "url_nested_pprint_pct_boundary_1.eval", {"samples/1.json": url_pp_b1})
+    url_pp_b2 = b"a" * (65534 - url_pp_pct) + url_pp_json
+    assert url_pp_b2[65534:65537] == b"%2B"
+    _write_eval_zip(url_dir / "logs" / "url_nested_pprint_pct_boundary_2.eval", {"samples/1.json": url_pp_b2})
+    # Raw offsets 65532 and 65529 place `%` and `%2` directly into stream 3's
+    # _PctDecoder carry after _py_strip's 3-byte hold-back on chunk 0.
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_pct_carry_1.eval",
+        {"samples/1.json": b"a" * (65532 - url_pp_pct) + url_pp_json},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_pct_carry_2.eval",
+        {"samples/1.json": b"a" * (65529 - url_pp_pct) + url_pp_json},
+    )
+    # Chunk 0 keeps s3 == s2 with pending decoder carry (`%2` + 3-byte hold-back)
+    # and inner normalizer/scanner state (`%5C` + 3-byte hold-back) before chunk 1
+    # diverges s3 from s2, pinning copy.deepcopy of every nested state field.
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_lazy_fork_carry.eval",
+        {"samples/1.json": b"a" * (65536 - 19) + b"synth-url/k9m2%2" + b"   " + b'B" b"\'p7q4\' b" b"\'%3Dx8\'"'},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_lazy_fork_inner_norm.eval",
+        {"samples/1.json": b"a" * (65536 - 23) + b"synth-url/k9m2%2B%5C" + b"   " + b'n" b"\'p7q4\' b" b"\'%3Dx8\'"'},
+    )
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=url_pp_json,
+    )
+    url_wrap_q = urllib.parse.urlencode({"q": json.dumps(textwrap.fill(url_key, width=10))})
+    assert "%5Cn" in url_wrap_q
+    url_wrap_pp_inner = pprint.pformat({"Authorization": b"Bearer " + url_wrap_q.encode()}, width=28)
+    url_wrap_pp_outer = pprint.pformat(("error: " + url_wrap_pp_inner).encode(), width=60)
+    _write_eval_zip(
+        url_dir / "logs" / "url_nested_pprint_wrapped_json.eval",
+        {"samples/1.json": json.dumps({"error": {"traceback": url_wrap_pp_outer}}).encode()},
+    )
+    # Clean sibling containing benign percent-encoded paths and literal plus signs.
+    _write_eval_zip(
+        url_dir / "logs" / "url_clean_sibling.eval",
+        {"samples/1.json": b'{"url":"https://example.invalid/items/foo%20bar+baz%2fqux%3d1"}'},
+    )
+    r_url, staged_url = _run_stage_eval_logs(
+        url_dir,
+        env={"OPENAI_API_KEY": url_key, "ANTHROPIC_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_url.returncode == 0, r_url.stdout + r_url.stderr
+    assert [p.relative_to(staged_url).as_posix() for p in staged_url.rglob("*.eval")] == ["url_clean_sibling.eval"]
+    for rejected in (
+        "url_encoded.eval",
+        "url_path_default.eval",
+        "url_path_lowercase.eval",
+        "url_path_literal_plus.eval",
+        "url_pct_boundary_1.eval",
+        "url_pct_boundary_2.eval",
+        "url_wrapped_json.eval",
+        "url_parenthesized_bytes_concat.eval",
+        "url_parenthesized_bytes_concat_tight.eval",
+        "url_nested_pprint_default.eval",
+        "url_nested_pprint_textwrap.eval",
+        "url_nested_pprint_lower.eval",
+        "url_nested_pprint_literal_plus.eval",
+        "url_nested_pprint_literal_plus_comment.eval",
+        "url_nested_pprint_pct_boundary_1.eval",
+        "url_nested_pprint_pct_boundary_2.eval",
+        "url_nested_pprint_pct_carry_1.eval",
+        "url_nested_pprint_pct_carry_2.eval",
+        "url_nested_pprint_lazy_fork_carry.eval",
+        "url_nested_pprint_lazy_fork_inner_norm.eval",
+        "url_nested_pprint_comment.eval",
+        "url_nested_pprint_wrapped_json.eval",
+    ):
+        assert f"::warning::Skipped '{rejected}': matched a job credential" in r_url.stdout
+    assert url_key not in r_url.stdout + r_url.stderr
+    # Query quote_plus with space + literal + (and space followed by `b` -> `+b'`)
+    # in lowercase hex, including inside nested pprint on bytes (stream and metadata).
+    qp_key = "synth-a/b+c b=k9m2p7q4"
+    assert len(qp_key) == 22
+    qp_dir = tmp_path / "url_qp"
+    qp_lower = urllib.parse.quote_plus(qp_key).lower()
+    assert "+b%3d" in qp_lower
+    _write_eval_zip(
+        qp_dir / "logs" / "url_quote_plus_lower.eval",
+        {"samples/1.json": f"https://example.invalid/?k={qp_lower}".encode()},
+    )
+    qp_pp_inner = pprint.pformat({"Authorization": b"Bearer " + qp_lower.encode()}, width=28)
+    qp_pp_outer = pprint.pformat(("error: " + qp_pp_inner).encode(), width=60)
+    qp_pp_json = json.dumps({"error": {"traceback": qp_pp_outer}}).encode()
+    _write_eval_zip(qp_dir / "logs" / "url_qp_nested_pprint.eval", {"samples/1.json": qp_pp_json})
+    _write_eval_zip(
+        qp_dir / "logs" / "url_qp_nested_pprint_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=qp_pp_json,
+    )
+    _write_eval_zip(qp_dir / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
+    r_qp, staged_qp = _run_stage_eval_logs(
+        qp_dir,
+        env={"OPENAI_API_KEY": qp_key, "ANTHROPIC_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_qp.returncode == 0, r_qp.stdout + r_qp.stderr
+    assert [p.relative_to(staged_qp).as_posix() for p in staged_qp.rglob("*.eval")] == ["clean.eval"]
+    for rejected in (
+        "url_quote_plus_lower.eval",
+        "url_qp_nested_pprint.eval",
+        "url_qp_nested_pprint_comment.eval",
+    ):
+        assert f"::warning::Skipped '{rejected}': matched a job credential" in r_qp.stdout
+    # Raw-only URL credential (18 chars raw, but stripping structural delimiters
+    # leaves 11 chars < MIN_SECRET_LEN, so only raw percent-decoding can match):
+    # pins raw percent-decoding, _PctDecoder carry across 65535/65536, the
+    # _TailScanner mirror guard, stream 3 raw matching, and forked raw scanner tail.
+    raw_only_url_key = "synth-u'\"[](),k9m2"
+    assert len(raw_only_url_key) == 18
+    raw_only_q = urllib.parse.quote(raw_only_url_key).lower().encode()
+    raw_only_dir = tmp_path / "url_raw_only"
+    _write_eval_zip(raw_only_dir / "logs" / "url_raw_only_lower.eval", {"samples/1.json": b"u=" + raw_only_q})
+    ro_pct = raw_only_q.index(b"%27")
+    ro_b1 = b"a" * (65535 - ro_pct) + raw_only_q + b"/end"
+    assert ro_b1[65535:65538] == b"%27"
+    _write_eval_zip(raw_only_dir / "logs" / "url_raw_only_pct_boundary_1.eval", {"samples/1.json": ro_b1})
+    ro_b2 = b"a" * (65534 - ro_pct) + raw_only_q + b"/end"
+    assert ro_b2[65534:65537] == b"%27"
+    _write_eval_zip(raw_only_dir / "logs" / "url_raw_only_pct_boundary_2.eval", {"samples/1.json": ro_b2})
+    ro_pre = urllib.parse.quote(raw_only_url_key[:10]).lower().encode()
+    ro_suf = raw_only_url_key[10:].encode()
+    assert b"%" not in ro_suf and b"+" not in ro_suf
+    ro_mirror = b"a" * (65536 - len(ro_pre)) + ro_pre + ro_suf + b"z" * 16
+    assert ro_mirror[65536 : 65536 + len(ro_suf)] == ro_suf
+    _write_eval_zip(raw_only_dir / "logs" / "url_raw_only_mirror_guard.eval", {"samples/1.json": ro_mirror})
+    # JSON-escaped newline inserted between `%` and `27` across byte 65535/65536
+    # of a raw-only URL key (caught by scanning post-normalized percent-decoded
+    # bytes against raw needles).
+    ro_wrap_q = raw_only_q[: ro_pct + 1] + b"\\n" + raw_only_q[ro_pct + 1 :]
+    ro_wrap = b"a" * (65535 - ro_pct) + ro_wrap_q + b"/end"
+    assert ro_wrap[65535:65540] == b"%\\n27"
+    _write_eval_zip(raw_only_dir / "logs" / "url_raw_only_wrapped_pct_boundary.eval", {"samples/1.json": ro_wrap})
+    ro_pp_inner = pprint.pformat({"Authorization": b"Bearer " + raw_only_q}, width=28)
+    ro_pp_outer = pprint.pformat(("error: " + ro_pp_inner).encode(), width=60)
+    ro_pp_json = json.dumps({"error": {"traceback": ro_pp_outer}}).encode()
+    _write_eval_zip(raw_only_dir / "logs" / "url_raw_only_nested_pprint.eval", {"samples/1.json": ro_pp_json})
+    _write_eval_zip(
+        raw_only_dir / "logs" / "url_raw_only_nested_pprint_comment.eval",
+        {"header.json": b'{"status":"ok"}'},
+        comment=ro_pp_json,
+    )
+    _write_eval_zip(
+        raw_only_dir / "logs" / "url_raw_only_lazy_fork_raw_tail.eval",
+        {"samples/1.json": b"a" * (65536 - 16) + raw_only_q[:20] + b'" b"\'' + raw_only_q[20:26] + b'\' b" b"\'' + raw_only_q[26:] + b'\'"'},
+    )
+    _write_eval_zip(raw_only_dir / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
+    r_ro, staged_ro = _run_stage_eval_logs(
+        raw_only_dir,
+        env={"OPENAI_API_KEY": raw_only_url_key, "ANTHROPIC_API_KEY": "", "GOOGLE_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r_ro.returncode == 0, r_ro.stdout + r_ro.stderr
+    assert [p.relative_to(staged_ro).as_posix() for p in staged_ro.rglob("*.eval")] == ["clean.eval"]
+    for rejected in (
+        "url_raw_only_lower.eval",
+        "url_raw_only_pct_boundary_1.eval",
+        "url_raw_only_pct_boundary_2.eval",
+        "url_raw_only_mirror_guard.eval",
+        "url_raw_only_wrapped_pct_boundary.eval",
+        "url_raw_only_nested_pprint.eval",
+        "url_raw_only_nested_pprint_comment.eval",
+        "url_raw_only_lazy_fork_raw_tail.eval",
+    ):
+        assert f"::warning::Skipped '{rejected}': matched a job credential" in r_ro.stdout
+    # Base64 Basic auth at all three byte alignments (prefix lengths 1, 2, 3).
+    for idx, prefix in enumerate((b":", b"a:", b"ab:")):
+        b64 = base64.b64encode(prefix + gh_token.encode()).decode()
+        _write_eval_zip(tmp_path / "logs" / f"b64_{idx}.eval", {"samples/1.json": f"Basic {b64}".encode()})
+    # Zip comment leak and duplicate zip member name leak (second entry carries the secret).
+    _write_eval_zip(tmp_path / "logs" / "comment.eval", {"header.json": b"{}"}, comment=google_key.encode())
+    _write_eval_zip(
+        tmp_path / "logs" / "duplicate.eval",
+        [("samples/1.json", b'{"clean": true}'), ("samples/1.json", google_key.encode())],
+    )
+    # Credential inside a zip member's filename (clean body).
+    _write_eval_zip(tmp_path / "logs" / "member_name.eval", {f"samples/{gh_token}.json": b'{"status":"success"}'})
+    # Credential inside the filename or parent directory name of an otherwise clean archive.
+    _write_eval_zip(tmp_path / "logs" / f"run-{google_key}.eval", {"header.json": b'{"status":"success"}'})
+    _write_eval_zip(tmp_path / "logs" / f"dir-{gh_token}" / "clean_inside.eval", {"header.json": b'{"status":"success"}'})
+    # Short 22-char credential containing `\x01` (< 24, so no p24/s16 needles)
+    # bytes-repr-escaped (`\x01`) and split 11 / 11 across the 64 KiB read
+    # boundary: normalized needles do not decode `\x01`, so only raw tail overlap catches it.
+    short_boundary_key = "synth-bnd\x0122-q8w3e7r1t"
+    assert len(short_boundary_key) == 22
+    escaped_boundary = repr(short_boundary_key.encode())[2:-1].encode()
+    assert b"\\x01" in escaped_boundary
+    # Duplicate member where only the superseded first entry carried a secret:
+    # inspect_ai deliberately writes duplicate member names on sample re-log
+    # (readers take the last entry), so staging keeps the clean latest entry
+    # and strips the superseded one.
+    _write_eval_zip(
+        tmp_path / "logs" / "duplicate_superseded.eval",
+        [("samples/1.json", google_key.encode()), ("samples/1.json", b'{"clean": "latest"}')],
+    )
+    _write_eval_zip(tmp_path / "logs" / "clean.eval", {"header.json": b'{"status":"success"}'})
+
+    r, staged = _run_stage_eval_logs(
+        tmp_path,
+        env={
+            "OPENAI_API_KEY": key_with_space,
+            "ANTHROPIC_API_KEY": key_with_newline,
+            "GITHUB_TOKEN": gh_token,
+            "GOOGLE_API_KEY": google_key,
+        },
+    )
+    # Run the short 22-char boundary archive in its own env with only one short key
+    # so raw tail overlap is driven strictly by that key (and no other needle matches).
+    bnd_dir = tmp_path / "bnd"
+    _write_eval_zip(
+        bnd_dir / "logs" / "boundary.eval",
+        {"samples/1.json": b"x" * (65536 - 11) + escaped_boundary + b"y" * 100},
+    )
+    r_bnd, staged_bnd = _run_stage_eval_logs(
+        bnd_dir,
+        env={
+            "OPENAI_API_KEY": short_boundary_key,
+            "ANTHROPIC_API_KEY": "",
+            "GOOGLE_API_KEY": "",
+            "GITHUB_TOKEN": "",
+        },
+    )
+    assert r_bnd.returncode == 0, r_bnd.stdout + r_bnd.stderr
+    assert list(staged_bnd.rglob("*.eval")) == []
+    assert "::warning::Skipped 'boundary.eval': matched a job credential" in r_bnd.stdout
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(p.relative_to(staged).as_posix() for p in staged.rglob("*.eval")) == ["clean.eval", "duplicate_superseded.eval"]
+    assert "::warning::Skipped 'member_name.eval': matched a job credential" in r.stdout
+    import zipfile
+
+    rebuilt_dup = staged / "duplicate_superseded.eval"
+    assert rebuilt_dup.read_bytes().count(b"PK\x03\x04") == 1
+    assert google_key.encode() not in rebuilt_dup.read_bytes()
+    with zipfile.ZipFile(rebuilt_dup, "r") as zf:
+        assert zf.namelist() == ["samples/1.json"]
+        assert zf.read("samples/1.json") == b'{"clean": "latest"}'
+    for leaked in (stripped, stripped[:24], gh_token, google_key):
+        assert leaked not in r.stdout + r.stderr
+
+
+def test_stage_eval_logs_handles_zstd_strips_superseded_bytes_and_skips_corrupt_zstd(tmp_path):
+    import zipfile
+
+    secret = "synthetic-superseded-openai-key-0123456789abcdef"
+    _write_zstd_eval_fixtures(tmp_path, secret)
+
+    r, staged = _run_stage_eval_logs(tmp_path, env={"OPENAI_API_KEY": secret})
+    assert r.returncode == 0, r.stdout + r.stderr
+    staged_names = sorted(p.relative_to(staged).as_posix() for p in staged.rglob("*.eval"))
+    assert staged_names == ["clean_zstd.eval", "superseded_zstd.eval"]
+    assert "::warning::Skipped 'corrupt_zstd.eval': ZstdError" in r.stdout
+
+    # The rebuilt archive keeps the live members and drops superseded dead bytes.
+    assert (tmp_path / "logs" / "superseded_zstd.eval").read_bytes().count(b"PK\x03\x04") == 3
+    rebuilt_raw = (staged / "superseded_zstd.eval").read_bytes()
+    assert rebuilt_raw.count(b"PK\x03\x04") == 2
+    assert secret.encode() not in rebuilt_raw
+    with zipfile.ZipFile(staged / "superseded_zstd.eval", "r") as zf:
+        assert zf.read("header.json") == b'{"status":"replaced"}'
+        assert zf.read("samples/1_epoch_1.json") == b'{"score":1}'
+        for info in zf.infolist():
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(staged / "clean_zstd.eval", "r") as zf:
+        assert zf.read("header.json") == b'{"status":"success"}'
+        assert zf.read("samples/1_epoch_1.json") == b'{"score":0}'
+
+
+def test_stage_eval_logs_handles_multi_frame_zstd_members(tmp_path):
+    import zipfile
+
+    secret = "synth-zstd2-k9p4m7q2x5"
+    assert len(secret) == 22
+    # Build ZIP archives whose ZIP_ZSTANDARD (method 93) members contain
+    # concatenated Zstandard frames (matching inspect_ai's multi-frame writer
+    # when a member exceeds one frame).
+    script = """
+import compression.zstd as zstd
+import pathlib, struct, sys, zlib
+
+logs = pathlib.Path(sys.argv[1])
+secret = sys.argv[2].encode()
+logs.mkdir(parents=True, exist_ok=True)
+
+def write_zstd_zip(path: pathlib.Path, members: list[tuple[str, bytes, bytes, int | None]]) -> None:
+    # Each tuple: (filename, uncompressed_bytes, compressed_zstd_bytes, crc_override)
+    local_parts = bytearray()
+    central_parts = bytearray()
+    for name, raw, comp, crc_override in members:
+        name_b = name.encode("utf-8")
+        crc = zlib.crc32(raw) & 0xFFFFFFFF if crc_override is None else crc_override
+        offset = len(local_parts)
+        local_parts.extend(struct.pack(
+            "<4sHHHHHIIIHH",
+            b"PK\\x03\\x04", 20, 0, 93, 0, 0, crc, len(comp), len(raw), len(name_b), 0,
+        ))
+        local_parts.extend(name_b)
+        local_parts.extend(comp)
+        central_parts.extend(struct.pack(
+            "<4sHHHHHHIIIHHHHHII",
+            b"PK\\x01\\x02", 20, 20, 0, 93, 0, 0, crc, len(comp), len(raw),
+            len(name_b), 0, 0, 0, 0, 0, offset,
+        ))
+        central_parts.extend(name_b)
+    eocd = struct.pack(
+        "<4sHHHHIIH",
+        b"PK\\x05\\x06", 0, 0, len(members), len(members), len(central_parts), len(local_parts), 0,
+    )
+    path.write_bytes(bytes(local_parts) + bytes(central_parts) + eocd)
+
+p1 = b'{"part":1,"data":"' + b"a" * 4096 + b'",'
+p2 = b'"part":2,"data":"' + b"b" * 4096 + b'"}'
+skip_frame = b"\\x50\\x2a\\x4d\\x18\\x04\\x00\\x00\\x00skip"
+write_zstd_zip(
+    logs / "clean_multiframe.eval",
+    [
+        ("header.json", b'{"status":"success"}', zstd.compress(b'{"status":"success"}'), None),
+        ("samples/1_epoch_1.json", p1 + p2, skip_frame + zstd.compress(p1) + zstd.compress(b"") + zstd.compress(p2), None),
+    ],
+)
+write_zstd_zip(
+    logs / "leak_frame2.eval",
+    [
+        ("samples/1_epoch_1.json", p1 + secret, zstd.compress(p1) + zstd.compress(secret), None),
+    ],
+)
+write_zstd_zip(
+    logs / "leak_across_frames.eval",
+    [
+        ("samples/1_epoch_1.json", p1 + secret + p2, zstd.compress(p1 + secret[:11]) + zstd.compress(secret[11:] + p2), None),
+    ],
+)
+write_zstd_zip(
+    logs / "corrupt_frame2.eval",
+    [
+        ("samples/1_epoch_1.json", p1 + p2, zstd.compress(p1) + zstd.compress(p2)[:6], None),
+    ],
+)
+write_zstd_zip(
+    logs / "badcrc_multiframe.eval",
+    [
+        ("samples/1_epoch_1.json", p1 + p2, zstd.compress(p1) + zstd.compress(p2), 0x12345678),
+    ],
+)
+"""
+    subprocess.run([_py314(), "-I", "-S", "-c", script, str(tmp_path / "logs"), secret], check=True)
+
+    r, staged = _run_stage_eval_logs(tmp_path, env={"OPENAI_API_KEY": secret})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [p.relative_to(staged).as_posix() for p in staged.rglob("*.eval")] == ["clean_multiframe.eval"]
+    with zipfile.ZipFile(staged / "clean_multiframe.eval", "r") as zf:
+        assert zf.read("header.json") == b'{"status":"success"}'
+        expected = b'{"part":1,"data":"' + b"a" * 4096 + b'","part":2,"data":"' + b"b" * 4096 + b'"}'
+        assert zf.read("samples/1_epoch_1.json") == expected
+        for info in zf.infolist():
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+    assert "::warning::Skipped 'leak_frame2.eval': matched a job credential" in r.stdout
+    assert "::warning::Skipped 'leak_across_frames.eval': matched a job credential" in r.stdout
+    assert "::warning::Skipped 'corrupt_frame2.eval':" in r.stdout
+    assert "::warning::Skipped 'badcrc_multiframe.eval': BadZipFile" in r.stdout
+    assert secret not in r.stdout + r.stderr
+
+
+def test_stage_eval_logs_fails_closed_on_corrupt_fifo_symlink_and_oversized_archives(tmp_path):
+    import struct
+    import time
+    import zlib
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    _write_eval_zip(logs / "clean.eval", {"header.json": b"{}"})
+    # Truncated / non-zip file.
+    (logs / "corrupt.eval").write_bytes(b"not a zip archive")
+    # Valid zip with a corrupted CRC in its payload.
+    import zipfile
+
+    with zipfile.ZipFile(logs / "badcrc.eval", "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("samples/1.json", b"hello world" * 100)
+    raw = bytearray((logs / "badcrc.eval").read_bytes())
+    payload_pos = raw.index(b"hello world")
+    raw[payload_pos] ^= 0xFF
+    (logs / "badcrc.eval").write_bytes(bytes(raw))
+    # FIFO ending in .eval must not block waiting for a writer.
+    os.mkfifo(logs / "pipe.eval")
+    # Symlink to a file outside logs/ and symlinked subdirectory.
+    outside = tmp_path / "outside.eval"
+    _write_eval_zip(outside, {"header.json": b"{}"})
+    (logs / "link.eval").symlink_to(outside)
+    outside_dir = tmp_path / "outside_dir"
+    _write_eval_zip(outside_dir / "escape.eval", {"header.json": b"{}"})
+    (logs / "sublink").symlink_to(outside_dir)
+    # Artifact-incompatible filenames must be skipped so upload-artifact does
+    # not reject the entire batch.
+    _write_eval_zip(logs / "A|B.eval", {"header.json": b"{}"})
+    _write_eval_zip(logs / "bad:name.eval", {"header.json": b"{}"})
+    _write_eval_zip(logs / "bad?dir" / "inside.eval", {"header.json": b"{}"})
+    # Zip bomb exceeding the 256 MiB decompressed cap (compresses to ~260 KiB).
+    _write_eval_zip(logs / "bomb.eval", {"samples/huge.json": b"\x00" * (260 * 1024 * 1024)})
+    # Oversized archive exceeding the 100 MiB compressed cap (sparse file).
+    with open(logs / "oversized.eval", "wb") as f:
+        f.truncate(100 * 1024 * 1024 + 1)
+    # Archive exceeding MAX_MEMBERS (10,000).
+    with zipfile.ZipFile(logs / "too_many_members.eval", "w", compression=zipfile.ZIP_STORED) as zf:
+        for idx in range(10_001):
+            zf.writestr(f"m/{idx}", b"")
+    # Archives with unsafe member names (POSIX and Windows traversal/absolute/drive
+    # paths, plus a legacy CP437 name whose UTF-8 encoding exceeds the 65,535-byte
+    # ZIP header field limit).
+    _write_eval_zip(logs / "traversal_member.eval", {"../escape.json": b"{}"})
+    _write_eval_zip(logs / "abs_member.eval", {"/abs.json": b"{}"})
+    _write_eval_zip(logs / "win_traversal_member.eval", {"..\\outside.json": b"{}"})
+    _write_eval_zip(logs / "win_drive_abs_member.eval", {"C:/outside.json": b"{}"})
+    _write_eval_zip(logs / "win_drive_rel_member.eval", {"C:outside.json": b"{}"})
+    _write_eval_zip(logs / "win_root_member.eval", {"\\outside.json": b"{}"})
+    long_cp437 = logs / "long_cp437_name.eval"
+    _write_eval_zip(long_cp437, {"A" * 33_000: b"{}"})
+    long_cp437.write_bytes(long_cp437.read_bytes().replace(b"A" * 33_000, b"\x82" * 33_000))
+    # Archive with a NUL-containing member name (`header.json\x00x`) that Python's
+    # zipfile truncates to `header.json`: must be rejected before deduplication.
+    nul_zip = logs / "nul_shadow_member.eval"
+    local_parts = bytearray()
+    central_parts = bytearray()
+    for raw_name, body in ((b"header.json", b'{"status":"real"}'), (b"header.json\x00x", b'{"status":"shadow"}')):
+        crc = zlib.crc32(body) & 0xFFFFFFFF
+        off = len(local_parts)
+        local_parts.extend(struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, crc, len(body), len(body), len(raw_name), 0))
+        local_parts.extend(raw_name + body)
+        central_parts.extend(
+            struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, crc, len(body), len(body), len(raw_name), 0, 0, 0, 0, 0, off)
+        )
+        central_parts.extend(raw_name)
+    eocd = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 2, 2, len(central_parts), len(local_parts), 0)
+    nul_zip.write_bytes(bytes(local_parts) + bytes(central_parts) + eocd)
+
+    started = time.monotonic()
+    r, staged = _run_stage_eval_logs(tmp_path)
+    elapsed = time.monotonic() - started
+    assert r.returncode == 0, r.stdout + r.stderr
+    # Preflight declared-size check must skip bomb.eval without decompressing 256 MiB.
+    assert elapsed < 10.0, f"staging took {elapsed:.2f}s (expected declared-size preflight to skip bomb.eval quickly)"
+    assert [p.relative_to(staged).as_posix() for p in staged.rglob("*.eval")] == ["clean.eval"]
+    assert not list(staged.rglob("*.part"))
+    assert "::warning::Skipped 'corrupt.eval':" in r.stdout
+    assert "::warning::Skipped 'badcrc.eval':" in r.stdout
+    assert "::warning::Skipped 'pipe.eval': not a regular file" in r.stdout
+    assert "::warning::Skipped 'link.eval': symlink" in r.stdout
+    assert "::warning::Skipped 'A|B.eval': artifact-incompatible path" in r.stdout
+    assert "::warning::Skipped 'bad:name.eval': artifact-incompatible path" in r.stdout
+    assert "::warning::Skipped 'bad?dir/inside.eval': artifact-incompatible path" in r.stdout
+    assert "::warning::Skipped 'bomb.eval': size limit exceeded" in r.stdout
+    assert "::warning::Skipped 'oversized.eval': archive exceeds size limit" in r.stdout
+    assert "::warning::Skipped 'too_many_members.eval': too many archive members" in r.stdout
+    assert "::warning::Skipped 'traversal_member.eval': unsafe archive member name" in r.stdout
+    assert "::warning::Skipped 'abs_member.eval': unsafe archive member name" in r.stdout
+    assert "::warning::Skipped 'win_traversal_member.eval': unsafe archive member name" in r.stdout
+    assert "::warning::Skipped 'win_drive_abs_member.eval': unsafe archive member name" in r.stdout
+    assert "::warning::Skipped 'win_drive_rel_member.eval': unsafe archive member name" in r.stdout
+    assert "::warning::Skipped 'win_root_member.eval': unsafe archive member name" in r.stdout
+    assert "::warning::Skipped 'long_cp437_name.eval': unsafe archive member name" in r.stdout
+    assert "::warning::Skipped 'nul_shadow_member.eval': unsafe archive member name" in r.stdout
+
+    # Top-level logs/ symlink must be rejected without walking outside the tree.
+    symlink_root = tmp_path / "symlink_root"
+    symlink_root.mkdir()
+    real_logs = tmp_path / "real_outside_logs"
+    _write_eval_zip(real_logs / "clean.eval", {"header.json": b"{}"})
+    (symlink_root / "logs").symlink_to(real_logs)
+    r_sym, staged_sym = _run_stage_eval_logs(symlink_root)
+    assert r_sym.returncode == 0, r_sym.stdout + r_sym.stderr
+    assert "::warning::Skipped logs: symlink is not allowed" in r_sym.stdout
+    assert not staged_sym.exists()
+
+
+def test_stage_eval_logs_fails_closed_when_no_credentials_are_in_env(tmp_path):
+    _write_eval_zip(tmp_path / "logs" / "clean.eval", {"header.json": b"{}"})
+    r, staged = _run_stage_eval_logs(
+        tmp_path,
+        env={"ANTHROPIC_API_KEY": "", "GOOGLE_API_KEY": "", "OPENAI_API_KEY": "", "GITHUB_TOKEN": ""},
+    )
+    assert r.returncode == 1
+    assert not staged.exists()
+    assert "::error::No job credentials found in environment" in r.stdout
+
+    # A nonempty secret shorter than MIN_SECRET_LEN (even when other secrets are
+    # valid) must also refuse staging rather than silently skip scanning it.
+    for short_secret in ("XXXXXX1", "short-key11", "   "):
+        _write_eval_zip(tmp_path / "logs" / "short_leak.eval", {"header.json": json.dumps({"err": short_secret}).encode()})
+        r_short, staged_short = _run_stage_eval_logs(tmp_path, env={"OPENAI_API_KEY": short_secret})
+        assert r_short.returncode == 1
+        assert not staged_short.exists()
+        assert "::error::Refusing to stage eval logs: OPENAI_API_KEY is too short to scan safely" in r_short.stdout
+        if short_secret.strip():
+            assert short_secret not in r_short.stdout + r_short.stderr
+
+    # Soft staging deadline exits 0 so already-staged logs still upload instead
+    # of letting timeout-minutes: 5 kill the step and skip Upload eval logs.
+    # Test both the per-file check (0s) and the mid-stream per-chunk check
+    # (stages the tiny newest log, then trips inside a large compressible log
+    # without leaving .part files behind).
+    dl_dir = tmp_path / "deadline"
+    _write_eval_zip(dl_dir / "logs" / "a.eval", {"header.json": b"{}"})
+    r_dl, _ = _run_stage_eval_logs(dl_dir, env={"STAGE_DEADLINE_SECONDS": "0"})
+    assert r_dl.returncode == 0, r_dl.stdout + r_dl.stderr
+    assert "::warning::Staging time budget reached" in r_dl.stdout
+
+    # Candidate discovery caps walk time so a deep directory tree cannot starve
+    # staging, and per-file deadline stops between archives deterministically.
+    stage_src = re.search(r"<<'PY'\n(.*)\nPY\s*$", step(NIGHTLY, "nightly-tests", "Stage eval logs")["run"], re.DOTALL)
+    assert stage_src is not None
+    ns: dict = {}
+    exec(stage_src.group(1).rsplit("raise SystemExit", 1)[0], ns)
+    visited: list[int] = []
+
+    def _fake_walk(*_args, **_kwargs):
+        for idx in range(5):
+            visited.append(idx)
+            yield f"logs/dir_{idx}", [], ["a.eval"]
+
+    walk_dir = tmp_path / "walk_deadline"
+    _write_eval_zip(walk_dir / "logs" / "dir_0" / "a.eval", {"header.json": b"{}"})
+    _write_eval_zip(walk_dir / "logs" / "dir_1" / "b.eval", {"header.json": b"{}"})
+    orig_cwd = os.getcwd()
+    orig_walk = ns["os"].walk
+    orig_mono = ns["time"].monotonic
+    orig_env = os.environ.copy()
+    try:
+        os.chdir(walk_dir)
+        ns["os"].walk = _fake_walk
+        os.environ.update(
+            STAGE_DIR=str(walk_dir / "staged"),
+            STAGE_DEADLINE_SECONDS="0",
+            OPENAI_API_KEY="synthetic-deadline-walk-key-012345",
+            ANTHROPIC_API_KEY="",
+            GOOGLE_API_KEY="",
+            GITHUB_TOKEN="",
+        )
+        assert ns["main"]() == 0
+        assert visited == [0], f"expected 0s deadline to stop walk on first dir, visited {visited}"
+
+        # Deterministic clock: discovery finishes dir_0, trips walk_deadline on
+        # dir_1 (with overall deadline still ahead), stages dir_0/a.eval, then
+        # trips the per-file deadline before dir_1/b.eval.
+        visited.clear()
+        ticks = iter([0.0, 0.0, 1.0, 6.0, 10.0, 10.0, 10.0, 10.0, 300.0])
+
+        def _walk_two(*_args, **_kwargs):
+            visited.append(0)
+            yield "logs/dir_0", [], ["a.eval"]
+            visited.append(1)
+            yield "logs/dir_1", [], ["b.eval"]
+            visited.append(2)
+            yield "logs/dir_2", [], ["c.eval"]
+
+        ns["os"].walk = _walk_two
+        ns["time"].monotonic = lambda: next(ticks, 300.0)
+        os.environ["STAGE_DEADLINE_SECONDS"] = "240"
+        assert ns["main"]() == 0
+        assert visited == [0, 1], f"expected walk_deadline to break before dir_2, visited {visited}"
+        assert (walk_dir / "staged" / "dir_0" / "a.eval").exists()
+        assert not (walk_dir / "staged" / "dir_1" / "b.eval").exists()
+    finally:
+        ns["os"].walk = orig_walk
+        ns["time"].monotonic = orig_mono
+        os.chdir(orig_cwd)
+        os.environ.clear()
+        os.environ.update(orig_env)
+
+    mid_dl_dir = tmp_path / "mid_deadline"
+    _write_eval_zip(mid_dl_dir / "logs" / "2026-12-29T02-00-00_first.eval", {"header.json": b'{"status":"ok"}'})
+    heavy_unit = b'{"msg":"hello %20 world + \'quotes\' \\"esc\\" \\n line"}\n'
+    _write_eval_zip(mid_dl_dir / "logs" / "2026-12-01T01-00-00_huge.eval", {"samples/1.json": heavy_unit * 1_200_000})
+    r_mid, staged_mid = _run_stage_eval_logs(mid_dl_dir, env={"STAGE_DEADLINE_SECONDS": "0.5"})
+    assert r_mid.returncode == 0, r_mid.stdout + r_mid.stderr
+    assert [p.relative_to(staged_mid).as_posix() for p in staged_mid.rglob("*.eval")] == ["2026-12-29T02-00-00_first.eval"]
+    assert not list(staged_mid.rglob("*.part"))
+    assert "::warning::Staging time budget reached after 1 eval log(s) (0 skipped)" in r_mid.stdout
+
+    # Logs are sorted newest-first across both siblings and subdirectories
+    # (reverse filename order matches inspect_ai's ISO timestamp filenames), so
+    # if the budget trips on a huge run, newer failing logs stage before older ones.
+    order_dir = tmp_path / "order"
+    (order_dir / "logs" / "sub").mkdir(parents=True)
+    (order_dir / "logs" / "2026-12-01T01-00-00_older.eval").write_bytes(b"not a zip")
+    (order_dir / "logs" / "2026-12-15T01-00-00_mid.eval").write_bytes(b"not a zip")
+    (order_dir / "logs" / "sub" / "2026-12-29T01-00-00_newer.eval").write_bytes(b"not a zip")
+    r_ord, _ = _run_stage_eval_logs(order_dir)
+    assert r_ord.returncode == 0, r_ord.stdout + r_ord.stderr
+    assert (
+        r_ord.stdout.index("sub/2026-12-29T01-00-00_newer.eval")
+        < r_ord.stdout.index("2026-12-15T01-00-00_mid.eval")
+        < r_ord.stdout.index("2026-12-01T01-00-00_older.eval")
+    )
+
+
 def test_slow_tests_use_the_classic_compose_builder():
     # Compose 2.38's bake builder gives projects that build the same
     # Dockerfile one shared image ID, so one project's cleanup can delete the

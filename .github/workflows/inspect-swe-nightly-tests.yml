@@ -31,6 +31,11 @@ name: Inspect SWE Nightly Tests
 # sends it to api.github.com when resolving agent releases, because the
 # unauthenticated 60/hour per-IP limit fails the suite (2026-10-20). It can
 # read public repos and nothing else, and it expires with the job.
+#
+# On failure, nightly-tests scans each `logs/**/*.eval` archive against the
+# job's credentials, rebuilds clean archives from verified members (failing
+# closed on matches or unreadable archives), and uploads them as `eval-logs`
+# for people to inspect. No job or later run consumes it.
 
 "on":
   schedule:
@@ -49,8 +54,7 @@ name: Inspect SWE Nightly Tests
         default: ""
         type: string
 
-# Read-only job token; nothing in this workflow reads or writes this
-# repository's Actions data.
+# Read-only job token; no job queries this repository's Actions API.
 permissions:
   contents: read
 
@@ -154,7 +158,12 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      # Each setup step and the test step carry explicit timeout-minutes caps
+      # (5 + 5 + 10 + 85 = 105m) under the 120m job limit, reserving at least
+      # 10 minutes (plus 5m runner-startup slack) for eval-log staging, upload,
+      # and Docker cleanup even after a slow setup and a test-step timeout.
       - name: Checkout inspect_swe repository
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: meridianlabs-ai/inspect_swe
@@ -174,12 +183,14 @@ jobs:
       # the fast tests on 3.11, and test_terminal_bench needs inspect-harbor
       # (added to the dev extra by inspect_swe#287), which needs 3.12+.
       - name: Set up uv
+        timeout-minutes: 5
         uses: meridianlabs-ai/actions/setup-uv@330f3df6492418d6b25dc2631fc31143489f4674 # self, re-pin after each change
         with:
           python-version: "3.14"
           actions-cache: none
 
       - name: Install from uv.lock
+        timeout-minutes: 10
         uses: meridianlabs-ai/actions/install-python-dependencies@330f3df6492418d6b25dc2631fc31143489f4674 # self, re-pin after each change
         with:
           versions: locked
@@ -188,7 +199,10 @@ jobs:
           actions-cache: none
 
       - name: Run tests (fast + slow)
-        timeout-minutes: 120
+        # Capped so worst-case setup (20m) + tests (85m) stays at 105m under
+        # the 120m job limit, leaving >= 10m for failure() staging/upload and
+        # Docker cleanup instead of letting the job timeout cancel the run.
+        timeout-minutes: 85
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
@@ -248,6 +262,597 @@ jobs:
           # --durations=15 keeps that measurement coming, so the ceiling can
           # be re-tuned from data instead of guesswork.
           uv run --no-sync pytest --runslow -n auto --timeout=900 --timeout-method=signal --durations=15 --tb=short -o log_level=warning "${extra_args[@]}"
+
+      # Keep the .eval transcripts from a failed run for debugging; the CI log
+      # prints only the filename, not the agent transcript or scorer details.
+      # Because this repository is public and GitHub does not mask secrets in
+      # artifacts (and inspect_ai's redaction does not cover tracebacks,
+      # sandbox exec env events, or older dispatched commits), scan each
+      # archive's latest active members against the job's credentials and
+      # rebuild clean archives from verified members only (stripping superseded
+      # duplicate entries, dead compressed records, comments, and trailing
+      # bytes). The staging script runs under Python 3.14 (`-I -S`, outside
+      # .venv; falling back to `python3` only for local dev/test hosts without
+      # 3.14) with no `${{ }}` expressions in `run:`, stages newer `.eval`
+      # filenames first under a 240s soft deadline inside the 5m step cap so
+      # already-staged logs still upload, and fails closed on matches, short
+      # (<12-char) nonempty secrets, unsafe/artifact-incompatible paths,
+      # non-regular files, symlinks, or unreadable/oversized archives. No job or later run consumes this
+      # artifact. Both steps are best effort (continue-on-error) so an upload
+      # or staging issue cannot mask the test failure.
+      - name: Stage eval logs
+        id: stage_eval_logs
+        if: failure()
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STAGE_DIR: ${{ runner.temp }}/eval-logs
+        run: |
+          py="$(command -v python3.14 || uv python find --no-python-downloads --no-project --system 3.14 || command -v python3)"
+          "$py" -I -S - <<'PY'
+          import base64, copy, json, lzma, os, re, shutil, stat, struct, time, urllib.parse, zipfile, zlib
+          from pathlib import Path, PurePosixPath, PureWindowsPath
+
+          SECRET_ENV_VARS = ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN")
+          MIN_SECRET_LEN = 12
+          CHUNK_SIZE = 65536
+          MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
+          MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+          MAX_MEMBERS = 10_000
+          ZIP_ZSTANDARD = 93
+          LOCAL_HDR = struct.Struct("<4sHHHHHIIIHH")
+          INVALID_ARTIFACT_CHARS = set('":<>|*?\r\n\\')
+          SLASH_RUN_RE = re.compile(rb"\\+")
+          STAGE1_RE = re.compile(
+            rb"\\(?:[rnt/\"']|u000[9aAdD]|u0020|u25[0-9][0-9a-fA-F]|(?:u001[bB]|x1[bB])\[[0-9;?]{0,40}[A-Za-z]"
+            rb"|x[eE]2\\(?:x9[45]\\x[89aAbB][0-9a-fA-F]|x96\\x[89][0-9a-fA-F]))"
+            rb"|\x1b\[[0-9;?]{0,40}[A-Za-z]|\xe2(?:[\x94\x95][\x80-\xbf]|\x96[\x80-\x9f])|[\r\n\t|]+"
+          )
+          ESC_TAIL_RE = re.compile(
+            rb"(?:\xe2[\x94\x95\x96]?|\x1b(?:\[[0-9;?]{0,40})?"
+            rb"|\\(?:u(?:0(?:0(?:[012]|1[bB](?:\[[0-9;?]{0,40})?)?)?|2(?:5[0-9]?)?)?"
+            rb"|x(?:1(?:[bB](?:\[[0-9;?]{0,40})?)?|[eE](?:2(?:\\x(?:9(?:[45](?:\\x[89aAbB]?)?|6(?:\\x[89]?)?)?)?)?)?)?))\Z"
+          )
+          _Q = rb"['\"\x1e\x1f]"
+          _PY_B = rb"(?<=[\s,\[(+:'\"\x1e\x1f=])b" + _Q
+          _PY_P = rb"(?<=[\s'\"\x1e\x1f)])\+(?=[\s'\"\x1e\x1f(]|b" + _Q + rb")"
+          PY_OPEN_RE = re.compile(_PY_B + b"|" + _PY_P)
+          PY_TOKEN_RE = re.compile(_PY_B + b"|" + _Q + b"|" + _PY_P)
+          PY_B_DROP_RE = re.compile(rb"(?<=[\s,\[(:=])b(?=['\"\x1e\x1f])|(?<=\")b(?=['\x1e\x1f])|(?<=')b(?=[\x1e\x1f])|" + _PY_P)
+          PRE_ESC_DELIMS = b" \"'\x1e\x1f,()"
+          STRUCT_DELIMS = b" \"'\x1e\x1f[],()"
+          ESC_FAST = (b"\\", b"\x1b", b"\xe2", b"\r", b"\n", b"\t", b"|")
+          PY_FAST = (b"b'", b'b"', b"b\x1e", b"b\x1f", b"+")
+          PCT_RE = re.compile(rb"%[0-9a-fA-F]{2}")
+          PCT_TAIL_RE = re.compile(rb"%[0-9a-fA-F]?\Z")
+
+
+          class _SkipArchive(Exception):
+            pass
+
+
+          class _DeadlineReached(Exception):
+            pass
+
+
+          class _PctDecoder:
+            def __init__(self, plus_space=False):
+              self._carry = b""
+              self._plus = plus_space
+
+            def feed(self, chunk, eof=False):
+              buf = self._carry + chunk
+              self._carry = b""
+              if not eof and buf:
+                m = PCT_TAIL_RE.search(buf, max(0, len(buf) - 2))
+                if m is not None:
+                  self._carry = buf[m.start() :]
+                  buf = buf[: m.start()]
+              if not buf:
+                return b""
+              if self._plus and b"+" in buf:
+                buf = buf.replace(b"+", b" ")
+              return PCT_RE.sub(lambda m: bytes((int(m.group(0)[1:], 16),)), buf) if b"%" in buf else buf
+
+
+          def _replace_stage1(match):
+            tok = match.group(0)
+            if tok[0] != 92 or len(tok) != 2:
+              return b" "
+            c = tok[1]
+            return b"/" if c == 47 else (b"\x1f" if c == 34 else (b"\x1e" if c == 39 else b" "))
+
+
+          class _EscDecoder:
+            def __init__(self):
+              self._in_slash = False
+              self._carry = b""
+
+            def feed(self, chunk, eof=False):
+              if not self._in_slash and not self._carry and not any(t in chunk for t in ESC_FAST):
+                return chunk
+              buf = (b"\\" if self._in_slash else b"") + chunk
+              self._in_slash = False
+              if not eof and buf.endswith(b"\\"):
+                buf = buf.rstrip(b"\\")
+                self._in_slash = True
+              collapsed = SLASH_RUN_RE.sub(rb"\\", buf) if b"\\\\" in buf else buf
+              buf = self._carry + collapsed
+              self._carry = b""
+              if not eof and buf:
+                m = ESC_TAIL_RE.search(buf, max(0, len(buf) - 56))
+                if m is not None:
+                  self._carry = buf[m.start() :]
+                  buf = buf[: m.start()]
+              return STAGE1_RE.sub(_replace_stage1, buf) if buf else b""
+
+
+          class _StreamNormalizer:
+            def __init__(self):
+              self._esc0, self._esc1, self._esc2, self._esc3 = _EscDecoder(), _EscDecoder(), _EscDecoder(), _EscDecoder()
+              self._py_prev, self._py_carry = b" ", b""
+              self._stack = []
+
+            def _py_strip(self, decoded, eof):
+              work = self._py_prev + self._py_carry + decoded
+              if not eof and len(work) <= 4:
+                self._py_carry = work[1:]
+                return b"", b""
+              end = len(work) if eof else len(work) - 3
+              if not eof and end > 1 and work[end - 1] in b"b+":
+                end -= 1
+              search_end = len(work) if eof else end + 3
+              self._py_prev, self._py_carry = (b" ", b"") if eof else (work[end - 1 : end], work[end:])
+              stack = self._stack
+              has_py = any(t in work for t in PY_FAST)
+              if not stack and not has_py:
+                plain = work[1:end]
+                return plain, plain
+              m = (PY_TOKEN_RE if stack else PY_OPEN_RE).search(work, 1, search_end)
+              if m is None or m.start() >= end:
+                p2 = work[1:end]
+              else:
+                out, pos = bytearray(), 1
+                while m is not None and m.start() < end:
+                  out.extend(work[pos : m.start()])
+                  tok = m.group(0)
+                  if len(tok) == 2:
+                    q = tok[1]
+                    if q in stack:
+                      del stack[stack.index(q) :]
+                      out.extend(tok)
+                    else:
+                      stack.append(q)
+                      out.append(q)
+                  elif tok != b"+":
+                    if tok[0] in stack:
+                      del stack[stack.index(tok[0]) :]
+                    out.extend(tok)
+                  elif stack:
+                    out.extend(tok)
+                  pos = m.end()
+                  m = (PY_TOKEN_RE if stack else PY_OPEN_RE).search(work, pos, search_end)
+                out.extend(work[pos:end])
+                p2 = bytes(out)
+              if not has_py:
+                p3 = work[1:end]
+              else:
+                m3 = PY_B_DROP_RE.search(work, 1, search_end)
+                if m3 is None or m3.start() >= end:
+                  p3 = work[1:end]
+                else:
+                  out3, pos = bytearray(), 1
+                  while m3 is not None and m3.start() < end:
+                    out3.extend(work[pos : m3.start()])
+                    pos = m3.end()
+                    m3 = PY_B_DROP_RE.search(work, pos, search_end)
+                  out3.extend(work[pos:end])
+                  p3 = bytes(out3)
+              return p2, p3
+
+            def feed(self, chunk, eof=False):
+              d = self._esc0.feed(chunk, eof)
+              s1 = self._esc1.feed(d.translate(None, PRE_ESC_DELIMS), eof).translate(None, STRUCT_DELIMS)
+              p2, p3 = self._py_strip(d, eof)
+              s2 = self._esc2.feed(p2.translate(None, PRE_ESC_DELIMS), eof).translate(None, STRUCT_DELIMS)
+              s3 = self._esc3.feed(p3.translate(None, PRE_ESC_DELIMS), eof).translate(None, STRUCT_DELIMS)
+              return s1, s2, s3
+
+
+          def normalize_streams(data):
+            return _StreamNormalizer().feed(data, eof=True)
+
+
+          def is_valid_artifact_relpath(rel):
+            for part in rel.parts:
+              if not part or part in (".", "..") or part.endswith((" ", ".")):
+                return False
+              if any(ch in INVALID_ARTIFACT_CHARS or ord(ch) < 0x20 for ch in part):
+                return False
+            return True
+
+
+          ARCHIVE_ERRORS = (
+            _SkipArchive, zipfile.BadZipFile, zipfile.LargeZipFile, struct.error,
+            zlib.error, lzma.LZMAError, EOFError, RuntimeError, OSError, ValueError, NotImplementedError,
+          )
+          try:
+            import compression.zstd as _zstd
+            from compression.zstd import ZstdError
+          except ImportError:
+            _zstd = None
+          else:
+            ARCHIVE_ERRORS = (*ARCHIVE_ERRORS, ZstdError)
+
+
+          class _MultiFrameZstdReader:
+            def __init__(self, path, info):
+              if _zstd is None:
+                raise NotImplementedError("compression type 93 (zstandard)")
+              if info.compress_size < 0 or info.file_size < 0:
+                raise zipfile.BadZipFile("invalid zstd sizes")
+              self._info = info
+              self._fp = open(path, "rb")
+              try:
+                self._fp.seek(info.header_offset)
+                hdr = self._fp.read(LOCAL_HDR.size)
+                if len(hdr) != LOCAL_HDR.size:
+                  raise zipfile.BadZipFile("truncated local header")
+                sig, _, _, method, _, _, _, _, _, flen, elen = LOCAL_HDR.unpack(hdr)
+                if sig != b"PK\x03\x04" or method != ZIP_ZSTANDARD:
+                  raise zipfile.BadZipFile("bad zstd local header")
+                self._fp.seek(flen + elen, os.SEEK_CUR)
+              except Exception:
+                self._fp.close()
+                raise
+              self._rem = info.compress_size
+              self._dec = _zstd.ZstdDecompressor()
+              self._frames = 1
+              self._pending = b""
+              self._crc = self._size = 0
+              self._eof = self._seen = False
+
+            def __enter__(self):
+              return self
+
+            def __exit__(self, *_):
+              self._fp.close()
+
+            def read(self, n=CHUNK_SIZE):
+              if self._eof:
+                return b""
+              if self._rem == 0 and not self._pending and not self._seen:
+                if self._info.file_size != 0 or self._info.CRC != 0:
+                  raise zipfile.BadZipFile("truncated zstd member")
+                self._eof = True
+                return b""
+              while True:
+                if self._dec.eof:
+                  self._pending = self._dec.unused_data + self._pending
+                  if not self._pending and self._rem == 0:
+                    self._eof = True
+                    if self._size != self._info.file_size or (self._crc & 0xFFFFFFFF) != self._info.CRC:
+                      raise zipfile.BadZipFile("bad zstd CRC-32")
+                    return b""
+                  self._frames += 1
+                  if self._frames > MAX_MEMBERS:
+                    raise zipfile.BadZipFile("too many zstd frames")
+                  self._dec = _zstd.ZstdDecompressor()
+                if self._dec.needs_input:
+                  if self._pending:
+                    src, self._pending = self._pending, b""
+                  elif self._rem > 0:
+                    src = self._fp.read(min(CHUNK_SIZE, self._rem))
+                    if not src:
+                      raise EOFError("unexpected zstd EOF")
+                    self._rem -= len(src)
+                  else:
+                    raise zipfile.BadZipFile("truncated zstd frame")
+                  self._seen = True
+                else:
+                  src = b""
+                out = self._dec.decompress(src, max_length=n)
+                if out:
+                  self._size += len(out)
+                  if self._size > self._info.file_size:
+                    raise zipfile.BadZipFile("zstd size exceeds header")
+                  self._crc = zlib.crc32(out, self._crc)
+                  return out
+
+
+          def open_archive_member(src_zf, src_copy, info):
+            if info.compress_type == ZIP_ZSTANDARD:
+              with src_zf.open(info, "r"):
+                pass
+              return _MultiFrameZstdReader(src_copy, info)
+            return src_zf.open(info, "r")
+
+
+          def enc_b(s):
+            return s.encode("utf-8", errors="surrogateescape")
+
+
+          def build_needles():
+            raw_n, norm_n = set(), set()
+
+            def add_norm(b):
+              norm_n.update(x for x in normalize_streams(b) if len(x) >= MIN_SECRET_LEN)
+
+            for var in SECRET_ENV_VARS:
+              val = os.environ.get(var, "")
+              for s in {f for f in (val, val.strip()) if len(f) >= MIN_SECRET_LEN}:
+                raw = enc_b(s)
+                raw_n.add(raw)
+                add_norm(raw)
+                if len(s) >= 24:
+                  for pb in (enc_b(s[:24]), enc_b(s[-16:])):
+                    raw_n.add(pb)
+                    add_norm(pb)
+                j1, r_s, r_b = json.dumps(s)[1:-1], repr(s)[1:-1], repr(raw)[2:-1]
+                q1, q2 = urllib.parse.quote(s, safe=""), urllib.parse.quote_plus(s)
+                for text in (j1, json.dumps(j1)[1:-1], r_s, json.dumps(r_s)[1:-1], r_b, json.dumps(r_b)[1:-1], q1, q2):
+                  b = enc_b(text)
+                  if len(b) >= MIN_SECRET_LEN:
+                    raw_n.add(b)
+                for qt in (q1, q2):
+                  add_norm(enc_b(qt))
+                for b64_in in ([raw, raw[:32]] if len(raw) >= 32 else [raw]):
+                  for enc in (base64.b64encode, base64.urlsafe_b64encode):
+                    norm_n.add(enc(b64_in))
+                    for pad in (b"", b"x", b"xx"):
+                      sub = enc(pad + b64_in)[4 if pad else 0 : ((len(pad) + len(b64_in)) // 3) * 4]
+                      if len(sub) >= MIN_SECRET_LEN:
+                        norm_n.add(sub)
+            return sorted(raw_n, key=len, reverse=True), sorted(norm_n, key=len, reverse=True)
+
+
+          def contains_needle(data, needles):
+            return any(n in data for n in needles)
+
+
+          class _TailScanner:
+            def __init__(self, needles):
+              self._needles = needles
+              self._ov = max((len(n) for n in needles), default=1) - 1
+              self._tail = b""
+
+            def feed(self, data, mirror=None, prev_tail=None):
+              if not data or not self._needles:
+                return
+              if mirror is not None and self._tail == prev_tail:
+                self._tail = mirror._tail
+                return
+              win = self._tail + data
+              if contains_needle(win, self._needles):
+                raise _SkipArchive("matched a job credential")
+              self._tail = win[-self._ov :] if self._ov > 0 else b""
+
+
+          def contains_credential(data, raw_n, norm_n):
+            if contains_needle(data, raw_n):
+              return True
+            for plus in (False, True):
+              if contains_needle(_PctDecoder(plus).feed(data, True), raw_n):
+                return True
+            uniq = list(dict.fromkeys(normalize_streams(data)))
+            if norm_n and any(contains_needle(s, norm_n) for s in uniq):
+              return True
+            for s in uniq:
+              for plus in (False, True):
+                ps = _PctDecoder(plus).feed(s, True)
+                if contains_needle(ps, raw_n) or (norm_n and any(contains_needle(p, norm_n) for p in set(normalize_streams(ps)))):
+                  return True
+            return False
+
+
+          def scan_and_copy_stream(src_stream, dst_stream, raw_n, norm_n, limit, deadline):
+            raw_s = _TailScanner(raw_n)
+            pct_raw = [(_PctDecoder(p), _TailScanner(raw_n)) for p in (False, True)]
+            norm = _StreamNormalizer()
+            s_scans = [[_TailScanner(norm_n), [(_PctDecoder(p), _TailScanner(raw_n), _StreamNormalizer(), tuple(_TailScanner(norm_n) for _ in range(3))) for p in (False, True)] if i < 2 else None] for i in range(3)]
+            total = 0
+            while True:
+              if time.monotonic() >= deadline:
+                raise _DeadlineReached()
+              chunk = src_stream.read(CHUNK_SIZE)
+              eof = not chunk
+              prev_raw = raw_s._tail
+              if not eof:
+                total += len(chunk)
+                if total > limit:
+                  raise _SkipArchive("size limit exceeded")
+                raw_s.feed(chunk)
+              for dec, scn in pct_raw:
+                out = dec.feed(chunk, eof)
+                scn.feed(out, raw_s if not eof and out == chunk else None, prev_raw)
+              segs = norm.feed(chunk, eof)
+              if s_scans[2][1] is None and segs[2] != segs[1]:
+                s_scans[2][1] = copy.deepcopy(s_scans[1][1])
+              prev_s2 = s_scans[1][0]._tail
+              for idx, (seg, (scn, p_list)) in enumerate(zip(segs, s_scans)):
+                prev_s = scn._tail
+                scn.feed(seg, s_scans[1][0] if idx == 2 and not eof and seg == segs[1] else None, prev_s2 if idx == 2 else None)
+                if p_list is None:
+                  continue
+                ps0 = prev_pr0 = None
+                for j, (dec, pr_scn, pnorm, p_scns) in enumerate(p_list):
+                  ps = dec.feed(seg, eof)
+                  if j == 0:
+                    prev_pr0 = pr_scn._tail
+                    pr_scn.feed(ps, raw_s if not eof and ps == chunk else None, prev_raw)
+                    ps0 = ps
+                  else:
+                    pr_scn.feed(ps, p_list[0][1] if not eof and ps == ps0 else None, prev_pr0)
+                  p_segs = pnorm.feed(ps, eof)
+                  prev_pa, prev_pb = p_scns[0]._tail, p_scns[1]._tail
+                  p_scns[0].feed(p_segs[0], scn if not eof and p_segs[0] == seg else None, prev_s)
+                  p_scns[1].feed(p_segs[1], p_scns[0] if not eof and p_segs[1] == p_segs[0] else None, prev_pa)
+                  p_scns[2].feed(p_segs[2], p_scns[1] if not eof and p_segs[2] == p_segs[1] else None, prev_pb)
+              if eof:
+                return total
+              if dst_stream is not None:
+                dst_stream.write(chunk)
+
+
+          def copy_regular_file(src, dst):
+            fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+            try:
+              st = os.fstat(fd)
+              if not stat.S_ISREG(st.st_mode):
+                raise _SkipArchive("not a regular file")
+              if st.st_size > MAX_ARCHIVE_BYTES:
+                raise _SkipArchive("archive exceeds size limit")
+              written = 0
+              with os.fdopen(fd, "rb") as sf, open(dst, "wb") as df:
+                fd = -1
+                while chunk := sf.read(CHUNK_SIZE):
+                  written += len(chunk)
+                  if written > MAX_ARCHIVE_BYTES:
+                    raise _SkipArchive("archive exceeds size limit")
+                  df.write(chunk)
+            finally:
+              if fd >= 0:
+                os.close(fd)
+
+
+          def stage_clean_archive(src_copy, dst_part, raw_n, norm_n, deadline):
+            with zipfile.ZipFile(src_copy, "r") as src_zf:
+              if contains_credential(src_zf.comment, raw_n, norm_n):
+                raise _SkipArchive("matched a job credential")
+              infos = src_zf.infolist()
+              if len(infos) > MAX_MEMBERS:
+                raise _SkipArchive("too many archive members")
+              latest = {}
+              for info in infos:
+                if "\x00" in info.orig_filename or info.orig_filename != info.filename:
+                  raise _SkipArchive("unsafe archive member name")
+                latest.pop(info.filename, None)
+                latest[info.filename] = info
+              if sum(i.file_size for i in latest.values()) > MAX_UNCOMPRESSED_BYTES:
+                raise _SkipArchive("size limit exceeded")
+              uncompressed = 0
+              with zipfile.ZipFile(dst_part, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
+                for info in latest.values():
+                  name = info.filename
+                  pp, wp = PurePosixPath(name), PureWindowsPath(name)
+                  nb = enc_b(name)
+                  if not name or "\x00" in name or len(nb) > 0xFFFF or pp.is_absolute() or wp.is_absolute() or wp.drive or wp.root or ".." in pp.parts or ".." in wp.parts:
+                    raise _SkipArchive("unsafe archive member name")
+                  if contains_credential(nb, raw_n, norm_n) or contains_credential(info.comment, raw_n, norm_n):
+                    raise _SkipArchive("matched a job credential")
+                  if info.is_dir():
+                    with open_archive_member(src_zf, src_copy, info) as member:
+                      uncompressed += scan_and_copy_stream(member, None, raw_n, norm_n, MAX_UNCOMPRESSED_BYTES - uncompressed, deadline)
+                    dst_zf.writestr(name, b"")
+                  else:
+                    with open_archive_member(src_zf, src_copy, info) as member, dst_zf.open(name, "w") as out:
+                      uncompressed += scan_and_copy_stream(member, out, raw_n, norm_n, MAX_UNCOMPRESSED_BYTES - uncompressed, deadline)
+
+
+          def main():
+            stage_str = os.environ.get("STAGE_DIR", "")
+            if not stage_str:
+              print("::error::STAGE_DIR is not set")
+              return 1
+            stage_dir = Path(stage_str)
+            if stage_dir.resolve(strict=False) == Path("/"):
+              print("::error::Refusing to use / as STAGE_DIR")
+              return 1
+            if stage_dir.is_symlink() or stage_dir.is_file():
+              stage_dir.unlink()
+            elif stage_dir.exists():
+              shutil.rmtree(stage_dir)
+            for var in SECRET_ENV_VARS:
+              val = os.environ.get(var, "")
+              if val and len(val.strip()) < MIN_SECRET_LEN:
+                print(f"::error::Refusing to stage eval logs: {var} is too short to scan safely")
+                return 1
+            raw_n, norm_n = build_needles()
+            if not raw_n and not norm_n:
+              print("::error::No job credentials found in environment; refusing to stage eval logs")
+              return 1
+            logs_dir = Path("logs")
+            if logs_dir.is_symlink():
+              print("::warning::Skipped logs: symlink is not allowed")
+              return 0
+            if not logs_dir.is_dir():
+              print("No logs directory found; nothing to stage.")
+              return 0
+            deadline = time.monotonic() + min(240.0, float(os.environ.get("STAGE_DEADLINE_SECONDS") or "240"))
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            src_part, dst_part = stage_dir / ".src.part", stage_dir / ".dst.part"
+            staged = skipped = 0
+
+            def skip(label, reason):
+              nonlocal skipped
+              print(f"::warning::Skipped {label}: {reason} (not uploaded)")
+              skipped += 1
+
+            try:
+              walk_deadline = min(deadline, time.monotonic() + 5.0)
+              candidates = []
+              for dirpath, _, filenames in os.walk(logs_dir, followlinks=False):
+                if time.monotonic() >= walk_deadline:
+                  if time.monotonic() >= deadline:
+                    raise _DeadlineReached()
+                  break
+                cur = Path(dirpath)
+                for name in filenames:
+                  if name.endswith(".eval"):
+                    src = cur / name
+                    rel = src.relative_to(logs_dir)
+                    candidates.append((name, rel.as_posix(), src, rel))
+              candidates.sort(reverse=True)
+              for _, rel_str, src, rel in candidates:
+                if time.monotonic() >= deadline:
+                  raise _DeadlineReached()
+                if contains_credential(enc_b(rel_str), raw_n, norm_n):
+                  skip("<redacted>", "path matched a job credential")
+                  continue
+                safe_rel = repr(rel_str)
+                if not is_valid_artifact_relpath(rel):
+                  skip(safe_rel, "artifact-incompatible path")
+                  continue
+                if src.is_symlink():
+                  skip(safe_rel, "symlink")
+                  continue
+                dest = stage_dir / rel
+                try:
+                  copy_regular_file(src, src_part)
+                  stage_clean_archive(src_part, dst_part, raw_n, norm_n, deadline)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  os.replace(dst_part, dest)
+                  staged += 1
+                except ARCHIVE_ERRORS as exc:
+                  skip(safe_rel, str(exc) if isinstance(exc, _SkipArchive) else type(exc).__name__)
+                finally:
+                  src_part.unlink(missing_ok=True)
+                  dst_part.unlink(missing_ok=True)
+            except _DeadlineReached:
+              print(f"::warning::Staging time budget reached after {staged} eval log(s) ({skipped} skipped); uploading staged logs.")
+              return 0
+            print(f"Staged {staged} eval log(s) ({skipped} skipped).")
+            return 0
+
+
+          raise SystemExit(main())
+          PY
+
+      - name: Upload eval logs
+        if: failure() && steps.stage_eval_logs.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-logs
+          path: ${{ runner.temp }}/eval-logs/**/*.eval
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Cleanup Docker resources
         if: always()
