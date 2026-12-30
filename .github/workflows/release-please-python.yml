@@ -357,8 +357,8 @@ jobs:
       # never prints a rejected tag. Its reads are retried; if they still
       # fail, Release Please has already taken the pending label off the PR,
       # so rerunning this workflow will not return that release. For jobs
-      # that depend on these outputs, a maintainer publishes that version by
-      # hand; if a separate workflow publishes on the release event, check
+      # that depend on these outputs, follow the recovery rules under
+      # "Publishing in the release run" in README.md; if a separate workflow publishes on the release event, check
       # that run first.
       - name: Created release
         id: created
@@ -378,7 +378,10 @@ jobs:
 
       # Approval ping (retrofit style: publish runs in this same run, so
       # github.run_id is the run that will pause on the pypi environment).
+      # The release exists by now and the build and publish jobs need this
+      # job to succeed, so a failed fetch or post must not fail it.
       - name: Fetch Slack ID map
+        continue-on-error: true
         if: ${{ inputs.approval-ping && steps.release.outputs.release_created == 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -390,6 +393,7 @@ jobs:
           path: _meridian_actions
 
       - name: Notify Slack — release awaiting publish approval
+        continue-on-error: true
         if: ${{ inputs.approval-ping && steps.release.outputs.release_created == 'true' }}
         env:
           SLACK_APPROVALS_WEBHOOK_URL: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
@@ -419,6 +423,6 @@ jobs:
             done
           fi
           text=":rocket: *${REPO}* ${TAG} release created — PyPI publish is *awaiting approval*.${mentions} Review: ${RUN_URL}"
-          curl -sf -X POST -H 'Content-type: application/json' \
+          curl -sf --max-time 30 -X POST -H 'Content-type: application/json' \
             --data "$(jq -n --arg t "$text" '{text: $t}')" \
             "$SLACK_APPROVALS_WEBHOOK_URL"

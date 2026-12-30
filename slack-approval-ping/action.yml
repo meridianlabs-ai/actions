@@ -10,7 +10,7 @@ description: >-
 #   - uses: meridianlabs-ai/actions/slack-approval-ping@<commit SHA on main> # main
 #     with:
 #       webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
-#       approvers: "dragonstyle jjallaire epatey"
+#       approvers: "dragonstyle epatey"
 #       message: ":rocket: *${{ github.repository }}* ${{ needs.release-please.outputs.tag_name }} — PyPI publish awaiting approval."
 #       run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
