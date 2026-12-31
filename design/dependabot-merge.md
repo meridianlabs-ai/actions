@@ -5,10 +5,10 @@ meridianlabs-ai/agents, and runs live here.
 
 ## Goal
 
-Routine Dependabot version bumps across Meridian repos merge without a
-person, once the repo's required CI checks pass. One scheduled job in this
-repo does it for every participating repo, so no repo needs its own workflow
-file or config to take part. A bump merges only when the merge policy allows
+Routine Dependabot version and security updates across Meridian repos merge
+without a person, once the repo's required CI checks pass. One scheduled job
+in this repo does it for every participating repo, so no repo needs its own
+workflow file or config to take part. A bump merges only when the merge policy allows
 it and the required checks pass. Anything else stays open for a person.
 
 Out of scope: GitHub Actions bumps (see [Identity](#identity-and-credentials))
@@ -18,7 +18,7 @@ and inspect_ai on UKGovernmentBEIS.
 
 ```mermaid
 flowchart LR
-    D[Dependabot<br/><i>opens version-bump PRs</i>]
+    D[Dependabot<br/><i>opens update PRs</i>]
     subgraph actions [actions repo]
         J[Scheduled job<br/><i>hourly, holds the App key</i>]
     end
@@ -235,7 +235,9 @@ A dependency type left out of `allow` never merges on its own;
 `github_actions` waits for a person until the App has Workflows: write.
 Every bump type merges for Python and npm. To make major bumps wait for a
 person in every repo, change `["patch", "minor", "major"]` to `["patch", "minor"]`. To
-hold back one package, add its name to `always_ask`.
+hold back one package, add its name to `always_ask`. Python names compare
+without their extras on both sides, so `setuptools-scm` holds
+`setuptools-scm[toml]`, and `pyjwt[crypto]` holds `pyjwt` and `pyjwt[cli]`.
 
 **How the job reads a PR.** The dependency type comes from Dependabot's branch
 name, such as `dependabot/uv/...`. The bump type comes from the
@@ -244,6 +246,15 @@ name, such as `dependabot/uv/...`. The bump type comes from the
 `dependabot/fetch-metadata` action reads. A block in any other shape is not
 read, and the PR waits for a person. A grouped PR merges only if every
 package in it is allowed.
+
+Dependabot leaves `update-type` out of a security update's entries, and
+out of some entries of ordinary groups. An entry without it needs no bump
+type where its dependency type allows all three and its `dependency-version`
+is a stable release number, such as `8.23.4`, once the cooldown below has
+passed. Elsewhere it waits for a person, as do a bump
+between commit SHAs, whose version is a SHA, a pre-release such as `0.66b3`,
+which Dependabot also writes with no `update-type`, and an `update-type` the
+job does not know.
 
 `always_ask` and the bump limits apply only to the packages Dependabot names
 in that block, not to other packages a lockfile update moves along with them.
@@ -269,6 +280,21 @@ leaves it out of the Dependabot cooldown and enforces the wait elsewhere.
 inspect_scout, for example, gives anthropic, google-genai, openai and
 inspect-swe a 6-hour cooldown through uv's `exclude-newer-package`. To make
 such a package wait for a person instead, add it to `always_ask`.
+
+Security updates skip Dependabot's cooldown, and for npm nothing else
+enforces one. The missing `update-type` cannot show why Dependabot opened a
+PR, so the job waits on every PR with an entry that lacks it: such a PR merges
+only once the push that produced its head is 7 days old. The seven-day wait
+applies to any otherwise eligible PR with a missing update-type, including
+security updates. Until then each run logs
+`missing update-type: 7-day cooldown until <time> UTC`. Everything the head
+locks was published before that push, transitive packages included, so it is
+then at least 7 days old too, with no registry call and no rule per package
+manager.
+The push time comes from the branch's activity record, which the job already
+trusts for who pushed, never from the commit's date, which its author sets.
+A rebase by Dependabot is a new push and starts the wait again. A person can
+merge such a PR sooner.
 
 ## Rollout
 

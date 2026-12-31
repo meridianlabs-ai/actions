@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -73,8 +74,20 @@ def commit(sha=SHA, msg=GROUPED_MESSAGE, parents=(OLD_SHA,)):
     return {"sha": sha, "commit": {"message": msg}, "parents": [{"sha": p} for p in parents]}
 
 
-def push(after=SHA, actor=dm.DEPENDABOT, kind="push", before=OLD_SHA):
-    return {"activity_type": kind, "actor": {"login": actor} if actor else None, "before": before, "after": after}
+# When Dependabot's push produced the head, by the activity record, and the
+# time the job runs unless a test says otherwise.
+PUSHED = datetime(2026, 12, 21, 18, 6, 13, tzinfo=UTC)
+NOW = PUSHED + timedelta(hours=1)
+
+
+def push(after=SHA, actor=dm.DEPENDABOT, kind="push", before=OLD_SHA, at=PUSHED):
+    return {
+        "activity_type": kind,
+        "actor": {"login": actor} if actor else None,
+        "before": before,
+        "after": after,
+        "timestamp": at.isoformat().replace("+00:00", "Z"),
+    }
 
 
 def compare(*commits, behind_by=0):
@@ -83,13 +96,13 @@ def compare(*commits, behind_by=0):
     return {"ahead_by": len(commits), "behind_by": behind_by, "commits": list(commits)}
 
 
-def skip(p, commits, policy, activity=None, behind_by=0):
+def skip(p, commits, policy, activity=None, behind_by=0, now=NOW):
     """skip_reason, for a head `commits` ahead of the default branch, with the
     branch created by Dependabot at the PR's head unless `activity` says
     otherwise."""
     if activity is None:
         activity = [push(p["head"]["sha"], kind="branch_creation", before="0" * 40)]
-    return dm.skip_reason(p, compare(*commits, behind_by=behind_by), activity, policy)
+    return dm.skip_reason(p, compare(*commits, behind_by=behind_by), activity, policy, now)
 
 
 def pr(number=822, ref="dependabot/uv/python-packages-0a0afc6848", sha=SHA, labels=()):
@@ -316,12 +329,191 @@ def test_unknown_dependency_type_segment():
     )
 
 
+# The head commit message of inspect_scout pr 1027 (2026-12-22), trimmed: a
+# security update, whose entries have no update-type.
+SECURITY_MESSAGE = """build: bump parse5 and jsdom in /docs/_extensions/meridianlabs-ai/inspect-docs/resources/excalidraw
+
+---
+updated-dependencies:
+- dependency-name: parse5
+  dependency-version: 8.1.1
+  dependency-type: indirect
+- dependency-name: jsdom
+  dependency-version: 31.3.0
+  dependency-type: direct:production
+...
+
+Signed-off-by: dependabot[bot] <support@github.com>
+"""
+
+
+SECURITY_PR = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+COOLDOWN_REASON = "missing update-type: 7-day cooldown until 2026-12-28 18:06 UTC"
+
+
+@pytest.mark.parametrize(
+    "now, reason",
+    [
+        (PUSHED + timedelta(days=7) - timedelta(seconds=1), COOLDOWN_REASON),
+        (PUSHED + timedelta(days=7), None),
+    ],
+)
+def test_security_update_waits_7_days_from_the_push(now, reason):
+    assert skip(SECURITY_PR, [commit(msg=SECURITY_MESSAGE)], POLICY, now=now) == reason
+
+
+def test_a_later_push_of_the_head_restarts_the_cooldown():
+    # A rebase force-pushes a new head; the wait counts from that push.
+    activity = [
+        push(SHA, kind="force_push", at=PUSHED + timedelta(days=6)),
+        push(OLD_SHA, kind="branch_creation", before="0" * 40, at=PUSHED),
+    ]
+    now = PUSHED + timedelta(days=8)
+    assert skip(SECURITY_PR, [commit(msg=SECURITY_MESSAGE)], POLICY, activity, now=now) == (
+        "missing update-type: 7-day cooldown until 2027-01-03 18:06 UTC"
+    )
+
+
+def test_security_update_whose_head_push_is_not_recorded_waits():
+    activity = [push(OLD_SHA, kind="branch_creation", before="0" * 40)]
+    now = PUSHED + timedelta(days=30)
+    assert skip(SECURITY_PR, [commit(msg=SECURITY_MESSAGE)], POLICY, activity, now=now) == (
+        "branch not pushed only by Dependabot (pushed by: dependabot[bot])"
+    )
+
+
+def test_version_update_has_no_cooldown_wait():
+    assert skip(pr(), [commit()], POLICY, now=PUSHED) is None
+
+
+def test_pre_release_without_update_type_waits():
+    # From inspect_scout pr 1030: Dependabot writes no update-type for a
+    # pre-release in an ordinary version-update group.
+    msg = message(("pandas", "patch")).replace(
+        "...\n",
+        "- dependency-name: opentelemetry-instrumentation\n"
+        "  dependency-version: 0.66b3\n"
+        "  dependency-type: indirect\n"
+        "  dependency-group: python-packages\n...\n",
+    )
+    assert skip(pr(), [commit(msg=msg)], POLICY, now=PUSHED + timedelta(days=30)) == (
+        "opentelemetry-instrumentation: unknown bump not allowed for uv"
+    )
+
+
 def test_missing_update_type_is_not_allowed():
-    # Dependabot omits update-type for a bump between commit SHAs.
-    msg = message(("pandas", "patch"), ("some-git-dep", None))
+    # Dependabot omits update-type for a bump between commit SHAs, and writes
+    # the SHA as the version.
+    msg = message(("pandas", "patch"), ("some-git-dep", None)).replace(
+        "- dependency-name: some-git-dep\n",
+        "- dependency-name: some-git-dep\n  dependency-version: 3600437e862510966101566e3d02213d6f7e7fc7\n",
+    )
     assert skip(pr(), [commit(msg=msg)], POLICY) == (
         "some-git-dep: unknown bump not allowed for uv"
     )
+
+
+@pytest.mark.parametrize("version_line", ["", "  dependency-version: 2026\n", "  dependency-version: 3600437\n"])
+def test_missing_update_type_without_a_release_number_waits(version_line):
+    msg = SECURITY_MESSAGE.replace("  dependency-version: 8.1.1\n", version_line)
+    p = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+    assert skip(p, [commit(msg=msg)], POLICY) == "parse5: unknown bump not allowed for npm_and_yarn"
+
+
+def test_missing_update_type_waits_when_a_bump_is_not_allowed():
+    policy = dm.load_policy(policy_text({"npm_and_yarn": ["patch", "minor"]}))
+    p = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+    assert skip(p, [commit(msg=SECURITY_MESSAGE)], policy) == (
+        "parse5: unknown bump not allowed for npm_and_yarn; jsdom: unknown bump not allowed for npm_and_yarn"
+    )
+
+
+def test_missing_update_type_waits_for_always_ask():
+    policy = dm.load_policy(policy_text({"npm_and_yarn": ["patch", "minor", "major"]}, ["jsdom"]))
+    p = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+    assert skip(p, [commit(msg=SECURITY_MESSAGE)], policy) == "jsdom is in always_ask"
+
+
+def test_missing_update_type_waits_for_github_actions():
+    p = pr(ref="dependabot/github_actions/github-actions-7477375a64")
+    msg = message(("pnpm/action-setup", None))
+    assert skip(p, [commit(msg=msg)], POLICY) == "pnpm/action-setup: unknown bump not allowed for github_actions"
+
+
+# The head commit message of UKGovernmentBEIS/inspect_ai commit e446103e
+# (pr 6121), trimmed: an ordinary group whose entry with Python extras has no
+# update-type.
+EXTRAS_MESSAGE = """chore(deps): bump the build-toolchain group
+
+---
+updated-dependencies:
+- dependency-name: setuptools
+  dependency-version: 84.2.0
+  dependency-type: direct:production
+  update-type: version-update:semver-minor
+  dependency-group: build-toolchain
+- dependency-name: setuptools-scm[toml]
+  dependency-version: 10.3.4
+  dependency-type: direct:production
+  dependency-group: build-toolchain
+...
+
+Signed-off-by: dependabot[bot] <support@github.com>
+"""
+
+
+@pytest.mark.parametrize("dep_type", ["uv", "pip"])
+@pytest.mark.parametrize("listed", ["setuptools-scm", "setuptools_scm", "setuptools-scm[toml]"])
+def test_always_ask_holds_a_name_with_extras(dep_type, listed):
+    policy = dm.load_policy(policy_text({dep_type: ["patch", "minor", "major"]}, [listed]))
+    p = pr(ref=f"dependabot/{dep_type}/scripts/build-dist/build-toolchain-2518744e3d")
+    assert skip(p, [commit(msg=EXTRAS_MESSAGE)], policy, now=PUSHED + timedelta(days=7)) == (
+        "setuptools-scm[toml] is in always_ask"
+    )
+
+
+# The pyjwt entry of UKGovernmentBEIS/inspect_ai commit abecfe14 (pr 7142),
+# whose lockfile requests pyjwt[crypto]: Dependabot names the bare
+# distribution and writes no update-type.
+def pyjwt_message(name="pyjwt"):
+    return (
+        "chore(deps): bump pyjwt\n\n---\nupdated-dependencies:\n"
+        f"- dependency-name: {name}\n  dependency-version: 2.15.0\n"
+        "  dependency-type: indirect\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\n"
+    )
+
+
+@pytest.mark.parametrize("dep_type", ["uv", "pip"])
+@pytest.mark.parametrize(
+    ("listed", "name"),
+    [
+        ("pyjwt[crypto]", "pyjwt"),
+        ("pyjwt [crypto]", "pyjwt"),
+        ("PyJWT[crypto,dev]", "pyjwt[dev,crypto]"),
+        ("pyjwt[crypto]", "pyjwt[cli]"),
+    ],
+)
+def test_always_ask_entry_with_extras_holds_the_distribution(dep_type, listed, name):
+    policy = dm.load_policy(policy_text({dep_type: ["patch", "minor", "major"]}, [listed]))
+    p = pr(ref=f"dependabot/{dep_type}/pyjwt-2.15.0")
+    assert skip(p, [commit(msg=pyjwt_message(name))], policy, now=PUSHED + timedelta(days=7)) == (
+        f"{name} is in always_ask"
+    )
+
+
+def test_scoped_npm_name_in_always_ask():
+    policy = dm.load_policy(policy_text({"npm_and_yarn": ["patch", "minor", "major"]}, ["@types/node"]))
+    p = pr(ref="dependabot/npm_and_yarn/types/node-22.0.0")
+    msg = message(('"@types/node"', "patch"))
+    assert skip(p, [commit(msg=msg)], policy) == "@types/node is in always_ask"
+
+
+def test_unrecognized_update_type_waits():
+    msg = message(("pandas", None)).replace(
+        "  dependency-type: direct:production\n",
+        "  dependency-type: direct:production\n  update-type: version-update:semver-other\n",
+    )
+    assert skip(pr(), [commit(msg=msg)], POLICY) == "pandas: unknown bump not allowed for uv"
 
 
 def test_commit_without_metadata():
