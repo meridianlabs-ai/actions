@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -73,8 +74,20 @@ def commit(sha=SHA, msg=GROUPED_MESSAGE, parents=(OLD_SHA,)):
     return {"sha": sha, "commit": {"message": msg}, "parents": [{"sha": p} for p in parents]}
 
 
-def push(after=SHA, actor=dm.DEPENDABOT, kind="push", before=OLD_SHA):
-    return {"activity_type": kind, "actor": {"login": actor} if actor else None, "before": before, "after": after}
+# When Dependabot's push produced the head, by the activity record, and the
+# time the job runs unless a test says otherwise.
+PUSHED = datetime(2026, 12, 21, 18, 6, 13, tzinfo=UTC)
+NOW = PUSHED + timedelta(hours=1)
+
+
+def push(after=SHA, actor=dm.DEPENDABOT, kind="push", before=OLD_SHA, at=PUSHED):
+    return {
+        "activity_type": kind,
+        "actor": {"login": actor} if actor else None,
+        "before": before,
+        "after": after,
+        "timestamp": at.isoformat().replace("+00:00", "Z"),
+    }
 
 
 def compare(*commits, behind_by=0):
@@ -83,13 +96,13 @@ def compare(*commits, behind_by=0):
     return {"ahead_by": len(commits), "behind_by": behind_by, "commits": list(commits)}
 
 
-def skip(p, commits, policy, activity=None, behind_by=0):
+def skip(p, commits, policy, activity=None, behind_by=0, now=NOW):
     """skip_reason, for a head `commits` ahead of the default branch, with the
     branch created by Dependabot at the PR's head unless `activity` says
     otherwise."""
     if activity is None:
         activity = [push(p["head"]["sha"], kind="branch_creation", before="0" * 40)]
-    return dm.skip_reason(p, compare(*commits, behind_by=behind_by), activity, policy)
+    return dm.skip_reason(p, compare(*commits, behind_by=behind_by), activity, policy, now)
 
 
 def pr(number=822, ref="dependabot/uv/python-packages-0a0afc6848", sha=SHA, labels=()):
@@ -334,9 +347,58 @@ Signed-off-by: dependabot[bot] <support@github.com>
 """
 
 
-def test_security_update_merges_when_every_bump_is_allowed():
-    p = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
-    assert skip(p, [commit(msg=SECURITY_MESSAGE)], POLICY) is None
+SECURITY_PR = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+COOLDOWN_REASON = "security update in the 7-day cooldown until 2026-12-28 18:06 UTC"
+
+
+@pytest.mark.parametrize(
+    "now, reason",
+    [
+        (PUSHED + timedelta(days=7) - timedelta(seconds=1), COOLDOWN_REASON),
+        (PUSHED + timedelta(days=7), None),
+    ],
+)
+def test_security_update_waits_7_days_from_the_push(now, reason):
+    assert skip(SECURITY_PR, [commit(msg=SECURITY_MESSAGE)], POLICY, now=now) == reason
+
+
+def test_a_later_push_of_the_head_restarts_the_cooldown():
+    # A rebase force-pushes a new head; the wait counts from that push.
+    activity = [
+        push(SHA, kind="force_push", at=PUSHED + timedelta(days=6)),
+        push(OLD_SHA, kind="branch_creation", before="0" * 40, at=PUSHED),
+    ]
+    now = PUSHED + timedelta(days=8)
+    assert skip(SECURITY_PR, [commit(msg=SECURITY_MESSAGE)], POLICY, activity, now=now) == (
+        "security update in the 7-day cooldown until 2027-01-03 18:06 UTC"
+    )
+
+
+def test_security_update_whose_head_push_is_not_recorded_waits():
+    activity = [push(OLD_SHA, kind="branch_creation", before="0" * 40)]
+    now = PUSHED + timedelta(days=30)
+    assert skip(SECURITY_PR, [commit(msg=SECURITY_MESSAGE)], POLICY, activity, now=now) == (
+        "branch not pushed only by Dependabot (pushed by: dependabot[bot])"
+    )
+
+
+def test_version_update_has_no_cooldown_wait():
+    assert skip(pr(), [commit()], POLICY, now=PUSHED) is None
+
+
+def test_pre_release_without_update_type_waits():
+    # From inspect_scout pr 1030: Dependabot writes no update-type for a
+    # pre-release in an ordinary version-update group.
+    msg = message(("pandas", "patch")).replace(
+        "...\n",
+        "- dependency-name: opentelemetry-instrumentation\n"
+        "  dependency-version: 0.66b3\n"
+        "  dependency-type: indirect\n"
+        "  dependency-group: python-packages\n...\n",
+    )
+    assert skip(pr(), [commit(msg=msg)], POLICY, now=PUSHED + timedelta(days=30)) == (
+        "opentelemetry-instrumentation: unknown bump not allowed for uv"
+    )
 
 
 def test_missing_update_type_is_not_allowed():

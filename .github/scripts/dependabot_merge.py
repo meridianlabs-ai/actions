@@ -7,9 +7,10 @@ repository's settings. It skips the repository when the rules require no
 status checks, no approval or no block on non-fast-forward updates, when an
 approval rule neither dismisses stale approvals nor requires approval of the
 last push, when branches must be up to date before merging, when it has a
-merge queue, or when squash merging is off. Otherwise it makes sure the `no-auto-merge` label exists, and looks at
-every open PR that `dependabot[bot]` opened against the default branch. A PR
-is left alone when:
+merge queue, or when squash merging is off. Otherwise it makes sure the
+`no-auto-merge` label exists, and looks at every open PR that
+`dependabot[bot]` opened against the default branch. A PR is left alone
+when:
 
   - it closed while the job worked through earlier PRs;
   - it carries the `no-auto-merge` label;
@@ -23,9 +24,11 @@ is left alone when:
   - the policy file (.github/dependabot-merge-policy.json) does not allow
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
-    block of the head commit's message (an entry without one passes only
-    when its version is a release number, not a commit SHA, and the policy
-    allows every bump type), and a package in `always_ask` never merges. A block not in the shape Dependabot writes is not read.
+    block of the head commit's message, and a package in `always_ask` never
+    merges. An entry without a bump type, a security update, passes only
+    when its version is a stable release number, the policy allows every
+    bump type, and the push that produced the head is 7 days old. A block
+    not in the shape Dependabot writes is not read.
 
 Any other PR is approved at its head commit, unless the App already approved
 that commit, and merged (squash, pinned to that commit). So an eligible PR
@@ -49,6 +52,7 @@ import subprocess
 import sys
 import urllib.parse
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 DEPENDABOT = "dependabot[bot]"
@@ -60,9 +64,11 @@ BUMPS = {
     "version-update:semver-minor": "minor",
     "version-update:semver-major": "major",
 }
-# A release number as Dependabot writes dependency-version (8.23.4,
-# 1.0.0rc1, 2.0.0-beta.2), never a commit SHA, which has no dot.
-RELEASE_RE = re.compile(r"\d+(?:\.\d+)+(?:[.+-]?[0-9A-Za-z]+)*")
+# A stable release number as Dependabot writes dependency-version (8.23.4),
+# not a pre-release (0.66b3) or a commit SHA, which has no dot.
+RELEASE_RE = re.compile(r"\d+(?:\.\d+)+")
+# Dependabot's cooldown, which its security updates skip.
+COOLDOWN = timedelta(days=7)
 # Check-run conclusions GitHub counts as passing for a required check.
 PASSING = frozenset({"success", "neutral", "skipped"})
 BRANCH_RE = re.compile(r"dependabot/([^/]+)/")
@@ -205,7 +211,9 @@ def approved_at(reviews: list[dict], sha: str) -> bool:
     )
 
 
-def skip_reason(pr: dict, compare: dict, activity: list[dict], policy: Policy) -> str | None:
+def skip_reason(
+    pr: dict, compare: dict, activity: list[dict], policy: Policy, now: datetime
+) -> str | None:
     """Why the job leaves this PR alone, or None when it acts on it. `compare`
     is GitHub's comparison of the default branch with the PR's head."""
     sha = pr["head"]["sha"]
@@ -235,7 +243,16 @@ def skip_reason(pr: dict, compare: dict, activity: list[dict], policy: Policy) -
     if deps is None:
         return "the head commit has no readable updated-dependencies block"
     reasons = [reason for dep in deps if (reason := dependency_reason(dep, branch.group(1), policy))]
-    return "; ".join(reasons) or None
+    if reasons:
+        return "; ".join(reasons)
+    # An entry without update-type is a security update, which skips
+    # Dependabot's cooldown. Everything the head locks was published before
+    # the push that produced it, by the activity record, not the commit date.
+    if any("update-type" not in dep for dep in deps):
+        pushed = max(datetime.fromisoformat(a["timestamp"]) for a in activity if a["after"] == sha)
+        if now < pushed + COOLDOWN:
+            return f"security update in the 7-day cooldown until {pushed + COOLDOWN:%Y-%m-%d %H:%M} UTC"
+    return None
 
 
 def required_checks(rules: list[dict]) -> list[tuple[str, int | None]]:
@@ -320,7 +337,7 @@ def handle_pr(repo: str, n: int, branch: str, required, policy: Policy, live: bo
         for page in gh_pages(f"repos/{repo}/activity?ref={ref}&per_page=100")
         for a in page
     ]
-    reason = skip_reason(pr, compare, activity, policy)
+    reason = skip_reason(pr, compare, activity, policy, datetime.now(UTC))
     if reason:
         log(f"{repo}#{n} skip: {reason}")
         return

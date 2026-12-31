@@ -247,9 +247,11 @@ package in it is allowed.
 
 Dependabot leaves `update-type` out of a security update's entries. Such an
 entry needs no bump type where its dependency type allows all three and its
-`dependency-version` is a release number, such as `8.23.4`. Elsewhere it
-waits for a person, as do a bump between commit SHAs, whose version is a
-SHA, and an `update-type` the job does not know.
+`dependency-version` is a stable release number, such as `8.23.4`, once the
+cooldown below has passed. Elsewhere it waits for a person, as do a bump
+between commit SHAs, whose version is a SHA, a pre-release such as `0.66b3`,
+which Dependabot also writes with no `update-type`, and an `update-type` the
+job does not know.
 
 `always_ask` and the bump limits apply only to the packages Dependabot names
 in that block, not to other packages a lockfile update moves along with them.
@@ -275,6 +277,17 @@ leaves it out of the Dependabot cooldown and enforces the wait elsewhere.
 inspect_scout, for example, gives anthropic, google-genai, openai and
 inspect-swe a 6-hour cooldown through uv's `exclude-newer-package`. To make
 such a package wait for a person instead, add it to `always_ask`.
+
+Security updates skip Dependabot's cooldown, and for npm nothing else
+enforces one, so the job waits instead: a PR with a security update merges
+only once the push that produced its head is 7 days old. Until then each run
+logs a skip that says when it can merge. Everything the head locks was
+published before that push, transitive packages included, so it is then at
+least 7 days old too, with no registry call and no rule per package manager.
+The push time comes from the branch's activity record, which the job already
+trusts for who pushed, never from the commit's date, which its author sets.
+A rebase by Dependabot is a new push and starts the wait again. A person can
+merge a security fix sooner.
 
 ## Rollout
 
