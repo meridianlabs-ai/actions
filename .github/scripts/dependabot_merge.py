@@ -132,10 +132,11 @@ def is_str_list(value) -> bool:
 
 
 def normalized(name: str) -> str:
-    """A package name without Python extras (setuptools-scm[toml] is
+    """A package name without Python extras or the whitespace PEP 508 allows
+    around them (setuptools-scm[toml] and setuptools-scm [toml] are
     setuptools-scm), compared case-, `-`, `_` and `.`-insensitively, as pip
-    and uv compare distributions. An npm name cannot contain `[`."""
-    return re.sub(r"[-_.]+", "-", name.partition("[")[0]).lower()
+    and uv compare distributions. An npm name cannot contain `[` or spaces."""
+    return re.sub(r"[-_.]+", "-", name.partition("[")[0].strip()).lower()
 
 
 def load_policy(text: str) -> Policy:

@@ -486,7 +486,12 @@ def pyjwt_message(name="pyjwt"):
 @pytest.mark.parametrize("dep_type", ["uv", "pip"])
 @pytest.mark.parametrize(
     ("listed", "name"),
-    [("pyjwt[crypto]", "pyjwt"), ("PyJWT[crypto,dev]", "pyjwt[dev,crypto]"), ("pyjwt[crypto]", "pyjwt[cli]")],
+    [
+        ("pyjwt[crypto]", "pyjwt"),
+        ("pyjwt [crypto]", "pyjwt"),
+        ("PyJWT[crypto,dev]", "pyjwt[dev,crypto]"),
+        ("pyjwt[crypto]", "pyjwt[cli]"),
+    ],
 )
 def test_always_ask_entry_with_extras_holds_the_distribution(dep_type, listed, name):
     policy = dm.load_policy(policy_text({dep_type: ["patch", "minor", "major"]}, [listed]))
