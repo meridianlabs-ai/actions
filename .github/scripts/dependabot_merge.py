@@ -23,8 +23,9 @@ is left alone when:
   - the policy file (.github/dependabot-merge-policy.json) does not allow
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
-    block of the head commit's message, and a package in `always_ask` never
-    merges. A block not in the shape Dependabot writes is not read.
+    block of the head commit's message (an entry without one passes only
+    where the policy allows every bump type), and a package in `always_ask`
+    never merges. A block not in the shape Dependabot writes is not read.
 
 Any other PR is approved at its head commit, unless the App already approved
 that commit, and merged (squash, pinned to that commit). So an eligible PR
@@ -177,9 +178,14 @@ def pushed_only_by_dependabot(activity: list[dict], sha: str) -> bool:
 def dependency_reason(dep: dict, dep_type: str, policy: Policy) -> str | None:
     name = dep["dependency-name"]
     bump = BUMPS.get(dep.get("update-type", ""))
+    allowed = policy.allow.get(dep_type, frozenset())
     if normalized(name) in policy.always_ask:
         return f"{name} is in always_ask"
-    if bump not in policy.allow.get(dep_type, frozenset()):
+    # A security update's entry has no update-type; it needs no size when
+    # every size is allowed.
+    if "update-type" not in dep and allowed == frozenset(BUMPS.values()):
+        return None
+    if bump not in allowed:
         return f"{name}: {bump or 'unknown'} bump not allowed for {dep_type}"
     return None
 

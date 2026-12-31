@@ -5,10 +5,10 @@ meridianlabs-ai/agents, and runs live here.
 
 ## Goal
 
-Routine Dependabot version bumps across Meridian repos merge without a
-person, once the repo's required CI checks pass. One scheduled job in this
-repo does it for every participating repo, so no repo needs its own workflow
-file or config to take part. A bump merges only when the merge policy allows
+Routine Dependabot version and security updates across Meridian repos merge
+without a person, once the repo's required CI checks pass. One scheduled job
+in this repo does it for every participating repo, so no repo needs its own
+workflow file or config to take part. A bump merges only when the merge policy allows
 it and the required checks pass. Anything else stays open for a person.
 
 Out of scope: GitHub Actions bumps (see [Identity](#identity-and-credentials))
@@ -18,7 +18,7 @@ and inspect_ai on UKGovernmentBEIS.
 
 ```mermaid
 flowchart LR
-    D[Dependabot<br/><i>opens version-bump PRs</i>]
+    D[Dependabot<br/><i>opens update PRs</i>]
     subgraph actions [actions repo]
         J[Scheduled job<br/><i>hourly, holds the App key</i>]
     end
@@ -244,6 +244,11 @@ name, such as `dependabot/uv/...`. The bump type comes from the
 `dependabot/fetch-metadata` action reads. A block in any other shape is not
 read, and the PR waits for a person. A grouped PR merges only if every
 package in it is allowed.
+
+Dependabot leaves `update-type` out of a security update's entries and out
+of a bump between commit SHAs. Such an entry needs no bump type where its
+dependency type allows all three; elsewhere it waits for a person, as does
+an `update-type` the job does not know.
 
 `always_ask` and the bump limits apply only to the packages Dependabot names
 in that block, not to other packages a lockfile update moves along with them.

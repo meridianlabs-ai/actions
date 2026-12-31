@@ -316,12 +316,60 @@ def test_unknown_dependency_type_segment():
     )
 
 
-def test_missing_update_type_is_not_allowed():
-    # Dependabot omits update-type for a bump between commit SHAs.
+# The head commit message of inspect_scout pr 1027 (2026-12-22), trimmed: a
+# security update, whose entries have no update-type.
+SECURITY_MESSAGE = """build: bump parse5 and jsdom in /docs/_extensions/meridianlabs-ai/inspect-docs/resources/excalidraw
+
+---
+updated-dependencies:
+- dependency-name: parse5
+  dependency-version: 8.1.1
+  dependency-type: indirect
+- dependency-name: jsdom
+  dependency-version: 31.3.0
+  dependency-type: direct:production
+...
+
+Signed-off-by: dependabot[bot] <support@github.com>
+"""
+
+
+@pytest.mark.parametrize(
+    "p, msg",
+    [
+        (pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5"), SECURITY_MESSAGE),
+        # Dependabot also omits update-type for a bump between commit SHAs.
+        (pr(), message(("pandas", "patch"), ("some-git-dep", None))),
+    ],
+)
+def test_missing_update_type_merges_when_every_bump_is_allowed(p, msg):
+    assert skip(p, [commit(msg=msg)], POLICY) is None
+
+
+def test_missing_update_type_waits_when_a_bump_is_not_allowed():
+    policy = dm.load_policy(policy_text({"uv": ["patch", "minor"]}))
     msg = message(("pandas", "patch"), ("some-git-dep", None))
-    assert skip(pr(), [commit(msg=msg)], POLICY) == (
-        "some-git-dep: unknown bump not allowed for uv"
+    assert skip(pr(), [commit(msg=msg)], policy) == "some-git-dep: unknown bump not allowed for uv"
+
+
+def test_missing_update_type_waits_for_always_ask():
+    policy = dm.load_policy(policy_text({"uv": ["patch", "minor", "major"]}, ["some-git-dep"]))
+    msg = message(("some-git-dep", None))
+    assert skip(pr(), [commit(msg=msg)], policy) == "some-git-dep is in always_ask"
+
+
+def test_missing_update_type_waits_for_github_actions():
+    p = pr(ref="dependabot/github_actions/github-actions-7477375a64")
+    msg = message(("pnpm/action-setup", None))
+    assert skip(p, [commit(msg=msg)], POLICY) == "pnpm/action-setup: unknown bump not allowed for github_actions"
+
+
+def test_unrecognized_update_type_waits():
+    msg = message(("pandas", None)).replace(
+        "  dependency-type: direct:production\n",
+        "  dependency-type: direct:production\n  update-type: version-update:semver-other\n",
     )
+    assert skip(pr(), [commit(msg=msg)], POLICY) == "pandas: unknown bump not allowed for uv"
 
 
 def test_commit_without_metadata():
