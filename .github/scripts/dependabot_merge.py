@@ -25,10 +25,11 @@ when:
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
     block of the head commit's message, and a package in `always_ask` never
-    merges. An entry without a bump type, a security update, passes only
-    when its version is a stable release number, the policy allows every
-    bump type, and the push that produced the head is 7 days old. A block
-    not in the shape Dependabot writes is not read.
+    merges, by its name with or without Python extras. An entry without a
+    bump type, as in a security update, passes only when its version is a
+    stable release number, the policy allows every bump type, and the push
+    that produced the head is 7 days old. A block not in the shape
+    Dependabot writes is not read.
 
 Any other PR is approved at its head commit, unless the App already approved
 that commit, and merged (squash, pinned to that commit). So an eligible PR
@@ -188,11 +189,12 @@ def dependency_reason(dep: dict, dep_type: str, policy: Policy) -> str | None:
     name = dep["dependency-name"]
     bump = BUMPS.get(dep.get("update-type", ""))
     allowed = policy.allow.get(dep_type, frozenset())
-    if normalized(name) in policy.always_ask:
+    # Dependabot names a Python dependency with its extras (setuptools-scm[toml]).
+    if {normalized(name), normalized(name.partition("[")[0])} & policy.always_ask:
         return f"{name} is in always_ask"
-    # A security update's entry has no update-type; it needs no size when
-    # every size is allowed. A bump between commit SHAs has none either, and
-    # waits.
+    # An entry without update-type, as in a security update, needs no size
+    # when every size is allowed. A bump between commit SHAs has none either,
+    # and waits.
     if (
         "update-type" not in dep
         and allowed == frozenset(BUMPS.values())
@@ -245,13 +247,14 @@ def skip_reason(
     reasons = [reason for dep in deps if (reason := dependency_reason(dep, branch.group(1), policy))]
     if reasons:
         return "; ".join(reasons)
-    # An entry without update-type is a security update, which skips
-    # Dependabot's cooldown. Everything the head locks was published before
-    # the push that produced it, by the activity record, not the commit date.
+    # An entry without update-type may be a security update, which skips
+    # Dependabot's cooldown, so it waits out one here. Everything the head
+    # locks was published before the push that produced it, by the activity
+    # record, not the commit date.
     if any("update-type" not in dep for dep in deps):
         pushed = max(datetime.fromisoformat(a["timestamp"]) for a in activity if a["after"] == sha)
         if now < pushed + COOLDOWN:
-            return f"security update in the 7-day cooldown until {pushed + COOLDOWN:%Y-%m-%d %H:%M} UTC"
+            return f"missing update-type: 7-day cooldown until {pushed + COOLDOWN:%Y-%m-%d %H:%M} UTC"
     return None
 
 

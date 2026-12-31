@@ -348,7 +348,7 @@ Signed-off-by: dependabot[bot] <support@github.com>
 
 
 SECURITY_PR = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
-COOLDOWN_REASON = "security update in the 7-day cooldown until 2026-12-28 18:06 UTC"
+COOLDOWN_REASON = "missing update-type: 7-day cooldown until 2026-12-28 18:06 UTC"
 
 
 @pytest.mark.parametrize(
@@ -370,7 +370,7 @@ def test_a_later_push_of_the_head_restarts_the_cooldown():
     ]
     now = PUSHED + timedelta(days=8)
     assert skip(SECURITY_PR, [commit(msg=SECURITY_MESSAGE)], POLICY, activity, now=now) == (
-        "security update in the 7-day cooldown until 2027-01-03 18:06 UTC"
+        "missing update-type: 7-day cooldown until 2027-01-03 18:06 UTC"
     )
 
 
@@ -438,6 +438,45 @@ def test_missing_update_type_waits_for_github_actions():
     p = pr(ref="dependabot/github_actions/github-actions-7477375a64")
     msg = message(("pnpm/action-setup", None))
     assert skip(p, [commit(msg=msg)], POLICY) == "pnpm/action-setup: unknown bump not allowed for github_actions"
+
+
+# The head commit message of UKGovernmentBEIS/inspect_ai commit e446103e
+# (pr 6121), trimmed: an ordinary group whose entry with Python extras has no
+# update-type.
+EXTRAS_MESSAGE = """chore(deps): bump the build-toolchain group
+
+---
+updated-dependencies:
+- dependency-name: setuptools
+  dependency-version: 84.2.0
+  dependency-type: direct:production
+  update-type: version-update:semver-minor
+  dependency-group: build-toolchain
+- dependency-name: setuptools-scm[toml]
+  dependency-version: 10.3.4
+  dependency-type: direct:production
+  dependency-group: build-toolchain
+...
+
+Signed-off-by: dependabot[bot] <support@github.com>
+"""
+
+
+@pytest.mark.parametrize("dep_type", ["uv", "pip"])
+@pytest.mark.parametrize("listed", ["setuptools-scm", "setuptools_scm", "setuptools-scm[toml]"])
+def test_always_ask_holds_a_name_with_extras(dep_type, listed):
+    policy = dm.load_policy(policy_text({dep_type: ["patch", "minor", "major"]}, [listed]))
+    p = pr(ref=f"dependabot/{dep_type}/scripts/build-dist/build-toolchain-2518744e3d")
+    assert skip(p, [commit(msg=EXTRAS_MESSAGE)], policy, now=PUSHED + timedelta(days=7)) == (
+        "setuptools-scm[toml] is in always_ask"
+    )
+
+
+def test_scoped_npm_name_in_always_ask():
+    policy = dm.load_policy(policy_text({"npm_and_yarn": ["patch", "minor", "major"]}, ["@types/node"]))
+    p = pr(ref="dependabot/npm_and_yarn/types/node-22.0.0")
+    msg = message(('"@types/node"', "patch"))
+    assert skip(p, [commit(msg=msg)], policy) == "@types/node is in always_ask"
 
 
 def test_unrecognized_update_type_waits():
