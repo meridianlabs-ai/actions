@@ -24,8 +24,8 @@ is left alone when:
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
     block of the head commit's message (an entry without one passes only
-    where the policy allows every bump type), and a package in `always_ask`
-    never merges. A block not in the shape Dependabot writes is not read.
+    when its version is a release number, not a commit SHA, and the policy
+    allows every bump type), and a package in `always_ask` never merges. A block not in the shape Dependabot writes is not read.
 
 Any other PR is approved at its head commit, unless the App already approved
 that commit, and merged (squash, pinned to that commit). So an eligible PR
@@ -60,6 +60,9 @@ BUMPS = {
     "version-update:semver-minor": "minor",
     "version-update:semver-major": "major",
 }
+# A release number as Dependabot writes dependency-version (8.23.4,
+# 1.0.0rc1, 2.0.0-beta.2), never a commit SHA, which has no dot.
+RELEASE_RE = re.compile(r"\d+(?:\.\d+)+(?:[.+-]?[0-9A-Za-z]+)*")
 # Check-run conclusions GitHub counts as passing for a required check.
 PASSING = frozenset({"success", "neutral", "skipped"})
 BRANCH_RE = re.compile(r"dependabot/([^/]+)/")
@@ -182,8 +185,13 @@ def dependency_reason(dep: dict, dep_type: str, policy: Policy) -> str | None:
     if normalized(name) in policy.always_ask:
         return f"{name} is in always_ask"
     # A security update's entry has no update-type; it needs no size when
-    # every size is allowed.
-    if "update-type" not in dep and allowed == frozenset(BUMPS.values()):
+    # every size is allowed. A bump between commit SHAs has none either, and
+    # waits.
+    if (
+        "update-type" not in dep
+        and allowed == frozenset(BUMPS.values())
+        and RELEASE_RE.fullmatch(dep.get("dependency-version", ""))
+    ):
         return None
     if bump not in allowed:
         return f"{name}: {bump or 'unknown'} bump not allowed for {dep_type}"

@@ -334,28 +334,42 @@ Signed-off-by: dependabot[bot] <support@github.com>
 """
 
 
-@pytest.mark.parametrize(
-    "p, msg",
-    [
-        (pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5"), SECURITY_MESSAGE),
-        # Dependabot also omits update-type for a bump between commit SHAs.
-        (pr(), message(("pandas", "patch"), ("some-git-dep", None))),
-    ],
-)
-def test_missing_update_type_merges_when_every_bump_is_allowed(p, msg):
-    assert skip(p, [commit(msg=msg)], POLICY) is None
+def test_security_update_merges_when_every_bump_is_allowed():
+    p = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+    assert skip(p, [commit(msg=SECURITY_MESSAGE)], POLICY) is None
+
+
+def test_missing_update_type_is_not_allowed():
+    # Dependabot omits update-type for a bump between commit SHAs, and writes
+    # the SHA as the version.
+    msg = message(("pandas", "patch"), ("some-git-dep", None)).replace(
+        "- dependency-name: some-git-dep\n",
+        "- dependency-name: some-git-dep\n  dependency-version: 3600437e862510966101566e3d02213d6f7e7fc7\n",
+    )
+    assert skip(pr(), [commit(msg=msg)], POLICY) == (
+        "some-git-dep: unknown bump not allowed for uv"
+    )
+
+
+@pytest.mark.parametrize("version_line", ["", "  dependency-version: 2026\n", "  dependency-version: 3600437\n"])
+def test_missing_update_type_without_a_release_number_waits(version_line):
+    msg = SECURITY_MESSAGE.replace("  dependency-version: 8.1.1\n", version_line)
+    p = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+    assert skip(p, [commit(msg=msg)], POLICY) == "parse5: unknown bump not allowed for npm_and_yarn"
 
 
 def test_missing_update_type_waits_when_a_bump_is_not_allowed():
-    policy = dm.load_policy(policy_text({"uv": ["patch", "minor"]}))
-    msg = message(("pandas", "patch"), ("some-git-dep", None))
-    assert skip(pr(), [commit(msg=msg)], policy) == "some-git-dep: unknown bump not allowed for uv"
+    policy = dm.load_policy(policy_text({"npm_and_yarn": ["patch", "minor"]}))
+    p = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+    assert skip(p, [commit(msg=SECURITY_MESSAGE)], policy) == (
+        "parse5: unknown bump not allowed for npm_and_yarn; jsdom: unknown bump not allowed for npm_and_yarn"
+    )
 
 
 def test_missing_update_type_waits_for_always_ask():
-    policy = dm.load_policy(policy_text({"uv": ["patch", "minor", "major"]}, ["some-git-dep"]))
-    msg = message(("some-git-dep", None))
-    assert skip(pr(), [commit(msg=msg)], policy) == "some-git-dep is in always_ask"
+    policy = dm.load_policy(policy_text({"npm_and_yarn": ["patch", "minor", "major"]}, ["jsdom"]))
+    p = pr(ref="dependabot/npm_and_yarn/docs/x/multi-24f4a1c6d5")
+    assert skip(p, [commit(msg=SECURITY_MESSAGE)], policy) == "jsdom is in always_ask"
 
 
 def test_missing_update_type_waits_for_github_actions():

@@ -245,10 +245,11 @@ name, such as `dependabot/uv/...`. The bump type comes from the
 read, and the PR waits for a person. A grouped PR merges only if every
 package in it is allowed.
 
-Dependabot leaves `update-type` out of a security update's entries and out
-of a bump between commit SHAs. Such an entry needs no bump type where its
-dependency type allows all three; elsewhere it waits for a person, as does
-an `update-type` the job does not know.
+Dependabot leaves `update-type` out of a security update's entries. Such an
+entry needs no bump type where its dependency type allows all three and its
+`dependency-version` is a release number, such as `8.23.4`. Elsewhere it
+waits for a person, as do a bump between commit SHAs, whose version is a
+SHA, and an `update-type` the job does not know.
 
 `always_ask` and the bump limits apply only to the packages Dependabot names
 in that block, not to other packages a lockfile update moves along with them.
