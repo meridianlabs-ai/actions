@@ -25,11 +25,11 @@ when:
     every package it updates: the dependency type comes from the branch name
     (dependabot/<type>/...), the bump type from the `updated-dependencies`
     block of the head commit's message, and a package in `always_ask` never
-    merges, by its name with or without Python extras. An entry without a
-    bump type, as in a security update, passes only when its version is a
-    stable release number, the policy allows every bump type, and the push
-    that produced the head is 7 days old. A block not in the shape
-    Dependabot writes is not read.
+    merges, matched by name without Python extras on either side.
+    An entry without a bump type, as in a security update, passes only when
+    its version is a stable release number, the policy allows every bump
+    type, and the push that produced the head is 7 days old. A block not in
+    the shape Dependabot writes is not read.
 
 Any other PR is approved at its head commit, unless the App already approved
 that commit, and merged (squash, pinned to that commit). So an eligible PR
@@ -132,9 +132,10 @@ def is_str_list(value) -> bool:
 
 
 def normalized(name: str) -> str:
-    """A package name compared case-, `-`, `_` and `.`-insensitively, as pip
-    and uv compare them."""
-    return re.sub(r"[-_.]+", "-", name).lower()
+    """A package name without Python extras (setuptools-scm[toml] is
+    setuptools-scm), compared case-, `-`, `_` and `.`-insensitively, as pip
+    and uv compare distributions. An npm name cannot contain `[`."""
+    return re.sub(r"[-_.]+", "-", name.partition("[")[0]).lower()
 
 
 def load_policy(text: str) -> Policy:
@@ -189,8 +190,7 @@ def dependency_reason(dep: dict, dep_type: str, policy: Policy) -> str | None:
     name = dep["dependency-name"]
     bump = BUMPS.get(dep.get("update-type", ""))
     allowed = policy.allow.get(dep_type, frozenset())
-    # Dependabot names a Python dependency with its extras (setuptools-scm[toml]).
-    if {normalized(name), normalized(name.partition("[")[0])} & policy.always_ask:
+    if normalized(name) in policy.always_ask:
         return f"{name} is in always_ask"
     # An entry without update-type, as in a security update, needs no size
     # when every size is allowed. A bump between commit SHAs has none either,

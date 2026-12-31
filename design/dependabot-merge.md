@@ -235,9 +235,9 @@ A dependency type left out of `allow` never merges on its own;
 `github_actions` waits for a person until the App has Workflows: write.
 Every bump type merges for Python and npm. To make major bumps wait for a
 person in every repo, change `["patch", "minor", "major"]` to `["patch", "minor"]`. To
-hold back one package, add its name to `always_ask`. A Python name there also
-holds the package where Dependabot names it with extras, so `setuptools-scm`
-holds `setuptools-scm[toml]`.
+hold back one package, add its name to `always_ask`. Python names compare
+without their extras on both sides, so `setuptools-scm` holds
+`setuptools-scm[toml]`, and `pyjwt[crypto]` holds `pyjwt` and `pyjwt[cli]`.
 
 **How the job reads a PR.** The dependency type comes from Dependabot's branch
 name, such as `dependabot/uv/...`. The bump type comes from the

@@ -472,6 +472,30 @@ def test_always_ask_holds_a_name_with_extras(dep_type, listed):
     )
 
 
+# The pyjwt entry of UKGovernmentBEIS/inspect_ai commit abecfe14 (pr 7142),
+# whose lockfile requests pyjwt[crypto]: Dependabot names the bare
+# distribution and writes no update-type.
+def pyjwt_message(name="pyjwt"):
+    return (
+        "chore(deps): bump pyjwt\n\n---\nupdated-dependencies:\n"
+        f"- dependency-name: {name}\n  dependency-version: 2.15.0\n"
+        "  dependency-type: indirect\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\n"
+    )
+
+
+@pytest.mark.parametrize("dep_type", ["uv", "pip"])
+@pytest.mark.parametrize(
+    ("listed", "name"),
+    [("pyjwt[crypto]", "pyjwt"), ("PyJWT[crypto,dev]", "pyjwt[dev,crypto]"), ("pyjwt[crypto]", "pyjwt[cli]")],
+)
+def test_always_ask_entry_with_extras_holds_the_distribution(dep_type, listed, name):
+    policy = dm.load_policy(policy_text({dep_type: ["patch", "minor", "major"]}, [listed]))
+    p = pr(ref=f"dependabot/{dep_type}/pyjwt-2.15.0")
+    assert skip(p, [commit(msg=pyjwt_message(name))], policy, now=PUSHED + timedelta(days=7)) == (
+        f"{name} is in always_ask"
+    )
+
+
 def test_scoped_npm_name_in_always_ask():
     policy = dm.load_policy(policy_text({"npm_and_yarn": ["patch", "minor", "major"]}, ["@types/node"]))
     p = pr(ref="dependabot/npm_and_yarn/types/node-22.0.0")
